@@ -1,12 +1,15 @@
-use std::path::Path;
+use super::{Finding, Resource};
 
-use full_moon::ast::Ast;
-
-use super::Finding;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RuleMetadata {
+    pub id: &'static str,
+    pub slug: &'static str,
+    pub title: &'static str,
+}
 
 pub trait Rule: Send + Sync {
-    fn id(&self) -> &'static str;
-    fn analyze(&self, path: &Path, ast: &Ast) -> Vec<Finding>;
+    fn metadata(&self) -> RuleMetadata;
+    fn analyze(&self, resource: &Resource) -> Vec<Finding>;
 }
 
 #[derive(Default)]
@@ -25,14 +28,18 @@ impl RuleRegistry {
         self.rules.push(Box::new(rule));
     }
 
-    pub fn analyze(&self, path: &Path, ast: &Ast) -> Vec<Finding> {
+    pub fn analyze(&self, resource: &Resource) -> Vec<Finding> {
         self.rules
             .iter()
-            .flat_map(|rule| rule.analyze(path, ast))
+            .flat_map(|rule| rule.analyze(resource))
             .collect()
     }
 
     pub fn ids(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.rules.iter().map(|rule| rule.id())
+        self.rules.iter().map(|rule| rule.metadata().id)
+    }
+
+    pub fn metadata(&self) -> impl Iterator<Item = RuleMetadata> + '_ {
+        self.rules.iter().map(|rule| rule.metadata())
     }
 }

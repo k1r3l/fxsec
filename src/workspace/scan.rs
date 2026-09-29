@@ -7,7 +7,7 @@ use anyhow::{Result, bail};
 use walkdir::WalkDir;
 
 use crate::{
-    analysis::{Finding, RuleRegistry},
+    analysis::{Finding, Resource, RuleRegistry, SourceFile},
     frontend::lua::parse_source,
 };
 
@@ -44,6 +44,7 @@ pub fn run(root: &Path, rules: &RuleRegistry) -> Result<ScanReport> {
         parse_errors: Vec::new(),
         findings: Vec::new(),
     };
+    let mut files = Vec::new();
 
     let walker = WalkDir::new(root)
         .into_iter()
@@ -61,7 +62,7 @@ pub fn run(root: &Path, rules: &RuleRegistry) -> Result<ScanReport> {
         match parse_source(&source) {
             Ok(parsed) => {
                 report.files_parsed += 1;
-                report.findings.extend(rules.analyze(path, &parsed.ast));
+                files.push(SourceFile::new(path.to_path_buf(), parsed.ast));
             }
             Err(errors) => report.parse_errors.push(FileError {
                 path: path.to_path_buf(),
@@ -72,6 +73,9 @@ pub fn run(root: &Path, rules: &RuleRegistry) -> Result<ScanReport> {
             }),
         }
     }
+
+    let resource = Resource::new(root.to_path_buf(), files);
+    report.findings.extend(rules.analyze(&resource));
 
     report.findings.sort_by(|left, right| {
         left.location

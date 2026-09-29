@@ -75,7 +75,7 @@ pub fn run_cli() -> Result<()> {
             fail_on,
         } => {
             let report = run(&path, &rules)?;
-            print_report(&report, format)?;
+            print_report(&report, &rules, format)?;
 
             if !report.parse_errors.is_empty() {
                 std::process::exit(2);
@@ -88,7 +88,7 @@ pub fn run_cli() -> Result<()> {
     Ok(())
 }
 
-fn print_report(report: &ScanReport, format: Format) -> Result<()> {
+fn print_report(report: &ScanReport, rules: &RuleRegistry, format: Format) -> Result<()> {
     match format {
         Format::Text => {
             for finding in &report.findings {
@@ -115,7 +115,7 @@ fn print_report(report: &ScanReport, format: Format) -> Result<()> {
             );
         }
         Format::Json => println!("{}", report_as_json(report)),
-        Format::Sarif => println!("{}", report_as_sarif(report)),
+        Format::Sarif => println!("{}", report_as_sarif(report, rules)),
     }
     Ok(())
 }
@@ -160,7 +160,7 @@ fn report_as_json(report: &ScanReport) -> String {
     )
 }
 
-fn report_as_sarif(report: &ScanReport) -> String {
+fn report_as_sarif(report: &ScanReport, rules: &RuleRegistry) -> String {
     let results = report
         .findings
         .iter()
@@ -177,9 +177,21 @@ fn report_as_sarif(report: &ScanReport) -> String {
         })
         .collect::<Vec<_>>()
         .join(",");
+    let rule_definitions = rules
+        .metadata()
+        .map(|rule| {
+            format!(
+                r#"{{"id":{},"name":{},"shortDescription":{{"text":{}}}}}"#,
+                json_string(rule.id),
+                json_string(rule.slug),
+                json_string(rule.title),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",");
     format!(
-        r#"{{"$schema":"https://json.schemastore.org/sarif-2.1.0.json","version":"2.1.0","runs":[{{"tool":{{"driver":{{"name":"fxsec"}}}},"results":[{}]}}]}}"#,
-        results
+        r#"{{"$schema":"https://json.schemastore.org/sarif-2.1.0.json","version":"2.1.0","runs":[{{"tool":{{"driver":{{"name":"fxsec","rules":[{}]}}}},"results":[{}]}}]}}"#,
+        rule_definitions, results
     )
 }
 
