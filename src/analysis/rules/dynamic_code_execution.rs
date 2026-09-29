@@ -21,6 +21,7 @@ use crate::analysis::{Finding, Location, Resource, Rule, RuleMetadata, Severity}
 
 const RULE_ID: &str = "FXSEC001";
 const MAX_CONSTANT_STRING_BYTES: usize = 256;
+const MAX_CONSTANT_EXPRESSION_DEPTH: usize = 64;
 
 pub struct DynamicCodeExecutionRule;
 
@@ -50,6 +51,7 @@ impl DynamicCodeExecutionRule {
             resolver: BuiltinResolver::default(),
             branch_depth: 0,
             suppressed_escape_positions: HashSet::new(),
+            reported_protected_calls: HashSet::new(),
             http_callback_bodies: HashSet::new(),
         };
         visitor.visit_ast(ast);
@@ -63,6 +65,7 @@ struct DynamicCodeExecutionVisitor<'a> {
     resolver: BuiltinResolver,
     branch_depth: usize,
     suppressed_escape_positions: HashSet<(usize, usize)>,
+    reported_protected_calls: HashSet<(usize, usize)>,
     http_callback_bodies: HashSet<usize>,
 }
 
@@ -142,8 +145,9 @@ impl Visitor for DynamicCodeExecutionVisitor<'_> {
         self.branch_depth = self.branch_depth.saturating_sub(1);
     }
 
-    fn visit_if(&mut self, _: &If) {
+    fn visit_if(&mut self, statement: &If) {
         self.branch_depth += 1;
+        self.suppress_non_escaping_references(statement.condition());
     }
 
     fn visit_if_end(&mut self, _: &If) {
@@ -206,6 +210,19 @@ impl Visitor for DynamicCodeExecutionVisitor<'_> {
 
     fn visit_function_call(&mut self, call: &FunctionCall) {
         self.record_http_callback(call);
+        if static_call_target(call).as_deref() == Some("type")
+            && let Some(FunctionArgs::Parentheses { arguments, .. }) = first_call_arguments(call)
+        {
+            for argument in arguments.iter() {
+                self.suppress_non_escaping_references(argument);
+            }
+        }
+        if let Some((builtin, protected_call, callback)) =
+            self.resolver.protected_call_from_call(call)
+        {
+            self.report_protected_call_call(builtin, protected_call, callback);
+            return;
+        }
         let Some(builtin) = self.resolver.resolve_call(call) else {
             if self.resolver.is_unknown_environment_invocation(call) {
                 let position = call.start_position().unwrap_or_default();
@@ -278,14 +295,29 @@ impl DynamicCodeExecutionVisitor<'_> {
         expressions: impl Iterator<Item = &'a Expression>,
     ) {
         for expression in expressions {
-            if matches!(
-                self.resolver.resolve_expression(expression),
-                Some(Binding::Builtin(_) | Binding::MaybeBuiltin(_))
-            ) {
-                let position = expression.start_position().unwrap_or_default();
-                self.suppressed_escape_positions
-                    .insert((position.line(), position.character()));
+            self.suppress_non_escaping_references(expression);
+        }
+    }
+
+    fn suppress_non_escaping_references(&mut self, expression: &Expression) {
+        if matches!(
+            self.resolver.resolve_expression(expression),
+            Some(Binding::Builtin(_) | Binding::MaybeBuiltin(_))
+        ) {
+            let position = expression.start_position().unwrap_or_default();
+            self.suppressed_escape_positions
+                .insert((position.line(), position.character()));
+        }
+
+        match expression {
+            Expression::BinaryOperator { lhs, rhs, .. } => {
+                self.suppress_non_escaping_references(lhs);
+                self.suppress_non_escaping_references(rhs);
             }
+            Expression::Parentheses { expression, .. } => {
+                self.suppress_non_escaping_references(expression);
+            }
+            _ => {}
         }
     }
 
@@ -295,10 +327,23 @@ impl DynamicCodeExecutionVisitor<'_> {
         else {
             return;
         };
-        let callback_position = callback.start_position().unwrap_or_default();
-        self.suppressed_escape_positions
-            .insert((callback_position.line(), callback_position.character()));
+        self.report_protected_call_call(builtin, call, callback);
+    }
+
+    fn report_protected_call_call(
+        &mut self,
+        builtin: BuiltinReference,
+        call: &FunctionCall,
+        callback: &Expression,
+    ) {
         let position = call.start_position().unwrap_or_default();
+        if !self
+            .reported_protected_calls
+            .insert((position.line(), position.character()))
+        {
+            return;
+        }
+        self.suppress_non_escaping_references(callback);
         self.findings.push(Finding {
             rule_id: RULE_ID,
             severity: if builtin.obfuscated { Severity::Critical } else { Severity::Medium },
@@ -362,7 +407,21 @@ enum Binding {
     Constant(ConstantString),
     HttpResponse,
     Environment,
+    MaybeEnvironment,
     Shadow,
+}
+
+impl Binding {
+    fn as_builtin(&self) -> Option<BuiltinReference> {
+        match self {
+            Self::Builtin(reference) | Self::MaybeBuiltin(reference) => Some(*reference),
+            Self::Constant(_)
+            | Self::HttpResponse
+            | Self::Environment
+            | Self::MaybeEnvironment
+            | Self::Shadow => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -528,15 +587,7 @@ impl BuiltinResolver {
             for suffix in call.suffixes() {
                 if matches!(suffix, Suffix::Call(_)) {
                     if invoked_rawget {
-                        return match value {
-                            Binding::Builtin(reference) | Binding::MaybeBuiltin(reference) => {
-                                Some(reference)
-                            }
-                            Binding::Constant(_)
-                            | Binding::HttpResponse
-                            | Binding::Environment
-                            | Binding::Shadow => None,
-                        };
+                        return value.as_builtin();
                     }
                     invoked_rawget = true;
                 }
@@ -552,19 +603,11 @@ impl BuiltinResolver {
                     value = self.resolve_index(value, name.token().to_string(), false)?;
                 }
                 Suffix::Index(full_moon::ast::Index::Brackets { expression, .. }) => {
-                    let key = self.resolve_constant_string(expression)?;
-                    value = self.resolve_index(value, key.value, key.obfuscated)?;
+                    let keys = self.resolve_constant_candidates(expression)?;
+                    value = self.resolve_index_candidates(value, keys)?;
                 }
                 Suffix::Call(_) => {
-                    return match value {
-                        Binding::Builtin(reference) | Binding::MaybeBuiltin(reference) => {
-                            Some(reference)
-                        }
-                        Binding::Constant(_)
-                        | Binding::HttpResponse
-                        | Binding::Environment
-                        | Binding::Shadow => None,
-                    };
+                    return value.as_builtin();
                 }
                 #[allow(unreachable_patterns)]
                 _ => return None,
@@ -601,8 +644,8 @@ impl BuiltinResolver {
                     value = self.resolve_index(value, name.token().to_string(), false)?;
                 }
                 Suffix::Index(full_moon::ast::Index::Brackets { expression, .. }) => {
-                    let key = self.resolve_constant_string(expression)?;
-                    value = self.resolve_index(value, key.value, key.obfuscated)?;
+                    let keys = self.resolve_constant_candidates(expression)?;
+                    value = self.resolve_index_candidates(value, keys)?;
                 }
                 Suffix::Call(_) => return None,
                 #[allow(unreachable_patterns)]
@@ -623,6 +666,12 @@ impl BuiltinResolver {
 
     fn resolve_name(&self, name: &str) -> Option<Binding> {
         for scope in self.scopes.iter().rev() {
+            if let Some(binding) = scope.deferred_writes.get(name) {
+                return match binding {
+                    Binding::Shadow => None,
+                    known => Some(known.clone()),
+                };
+            }
             if let Some(binding) = scope.bindings.get(name) {
                 return match binding {
                     Binding::Shadow => None,
@@ -662,11 +711,44 @@ impl BuiltinResolver {
                     indirect: true,
                 })
             }),
+            Binding::MaybeEnvironment => dynamic_builtin(&key).map(|builtin| {
+                Binding::MaybeBuiltin(BuiltinReference {
+                    builtin,
+                    obfuscated,
+                    possible: true,
+                    indirect: true,
+                })
+            }),
             Binding::Builtin(_)
             | Binding::MaybeBuiltin(_)
             | Binding::Constant(_)
             | Binding::HttpResponse
             | Binding::Shadow => None,
+        }
+    }
+
+    fn resolve_index_candidates(
+        &self,
+        value: Binding,
+        keys: Vec<ConstantString>,
+    ) -> Option<Binding> {
+        let possible_key = keys.len() > 1;
+        let mut resolved = keys
+            .into_iter()
+            .filter_map(|key| self.resolve_index(value.clone(), key.value, key.obfuscated));
+        let first = resolved.next()?;
+        let has_multiple_targets = resolved.next().is_some();
+
+        match first {
+            Binding::Builtin(reference) | Binding::MaybeBuiltin(reference)
+                if possible_key || has_multiple_targets =>
+            {
+                Some(Binding::MaybeBuiltin(BuiltinReference {
+                    possible: true,
+                    ..reference
+                }))
+            }
+            other => Some(other),
         }
     }
 
@@ -678,8 +760,8 @@ impl BuiltinResolver {
             return None;
         };
         let environment = self.resolve_expression(arguments.iter().next()?)?;
-        let key = self.resolve_constant_string(arguments.iter().nth(1)?)?;
-        self.resolve_index(environment, key.value, key.obfuscated)
+        let keys = self.resolve_constant_candidates(arguments.iter().nth(1)?)?;
+        self.resolve_index_candidates(environment, keys)
     }
 
     fn protected_call_result(&self, expression: &Expression) -> Option<BuiltinReference> {
@@ -694,23 +776,26 @@ impl BuiltinResolver {
         let Expression::FunctionCall(call) = expression else {
             return None;
         };
+        self.protected_call_from_call(call)
+    }
+
+    fn protected_call_from_call<'a>(
+        &self,
+        call: &'a FunctionCall,
+    ) -> Option<(BuiltinReference, &'a FunctionCall, &'a Expression)> {
         let (helper, callback) = protected_call::callback_argument(call)?;
         if self.is_shadowed(helper) {
             return None;
         }
-        match self.resolve_expression(callback)? {
-            Binding::Builtin(reference) | Binding::MaybeBuiltin(reference) => {
-                Some((reference, call, callback))
-            }
-            Binding::Constant(_)
-            | Binding::HttpResponse
-            | Binding::Environment
-            | Binding::Shadow => None,
-        }
+        self.resolve_expression(callback)?
+            .as_builtin()
+            .map(|reference| (reference, call, callback))
     }
 
     fn is_unknown_environment_invocation(&self, call: &FunctionCall) -> bool {
-        let Some(Binding::Environment) = self.resolve_prefix(call.prefix()) else {
+        let Some(Binding::Environment | Binding::MaybeEnvironment) =
+            self.resolve_prefix(call.prefix())
+        else {
             return false;
         };
         let mut indexed_with_unknown_key = false;
@@ -748,8 +833,30 @@ impl BuiltinResolver {
             | Binding::MaybeBuiltin(_)
             | Binding::HttpResponse
             | Binding::Environment
+            | Binding::MaybeEnvironment
             | Binding::Shadow => None,
         })
+    }
+
+    fn resolve_constant_candidates(&self, expression: &Expression) -> Option<Vec<ConstantString>> {
+        if let Some(value) = self.resolve_constant_string(expression) {
+            return Some(vec![value]);
+        }
+
+        match expression {
+            Expression::BinaryOperator {
+                lhs,
+                binop: BinOp::And(_) | BinOp::Or(_),
+                rhs,
+            } => merge_constant_candidates(
+                self.resolve_constant_candidates(lhs),
+                self.resolve_constant_candidates(rhs),
+            ),
+            Expression::Parentheses { expression, .. } => {
+                self.resolve_constant_candidates(expression)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -769,6 +876,28 @@ fn merge_optional_bindings(left: Option<Binding>, right: Option<Binding>) -> Opt
         }
         (Some(left), Some(right)) => Some(merge_bindings(left, right)),
     }
+}
+
+fn merge_constant_candidates(
+    left: Option<Vec<ConstantString>>,
+    right: Option<Vec<ConstantString>>,
+) -> Option<Vec<ConstantString>> {
+    let mut values = left.unwrap_or_default();
+    values.extend(right.unwrap_or_default());
+    if values.is_empty() {
+        return None;
+    }
+
+    values.sort_by(|left, right| left.value.cmp(&right.value));
+    values.dedup_by(|left, right| {
+        if left.value == right.value {
+            left.obfuscated |= right.obfuscated;
+            true
+        } else {
+            false
+        }
+    });
+    Some(values)
 }
 
 fn mark_indirect_binding(value: Binding) -> Binding {
@@ -809,6 +938,11 @@ fn merge_bindings(left: Binding, right: Binding) -> Binding {
                 ..reference
             })
         }
+        (Binding::Environment, Binding::Environment) => Binding::Environment,
+        (Binding::Environment, _)
+        | (_, Binding::Environment)
+        | (Binding::MaybeEnvironment, _)
+        | (_, Binding::MaybeEnvironment) => Binding::MaybeEnvironment,
         (Binding::Constant(left), Binding::Constant(right)) if left.value == right.value => {
             Binding::Constant(ConstantString {
                 value: left.value,
@@ -843,7 +977,7 @@ fn obfuscated_global_lookup_message(target: &str) -> String {
 
 fn possible_dynamic_execution_message(target: &str) -> String {
     format!(
-        "Call may resolve to builtin `{target}` after a conditional reassignment. Review the reachable control-flow paths and supplied source."
+        "Call may resolve to builtin `{target}` on one or more reachable control-flow paths. Review the supplied source and trust boundary."
     )
 }
 
@@ -858,6 +992,14 @@ pub(super) fn first_call_arguments(call: &FunctionCall) -> Option<&FunctionArgs>
 /// Recognizes `_G[string.char(...)]` lookups for dynamic-execution builtins.
 /// The character codes are decoded from AST number literals rather than source text.
 pub(super) fn constant_string(expression: &Expression) -> Option<ConstantString> {
+    constant_string_at_depth(expression, 0)
+}
+
+fn constant_string_at_depth(expression: &Expression, depth: usize) -> Option<ConstantString> {
+    if depth > MAX_CONSTANT_EXPRESSION_DEPTH {
+        return None;
+    }
+
     match expression {
         Expression::String(token) => {
             let TokenType::StringLiteral { literal, .. } = token.token().token_type() else {
@@ -865,27 +1007,33 @@ pub(super) fn constant_string(expression: &Expression) -> Option<ConstantString>
             };
             decode_lua_string(&literal.to_string())
         }
-        Expression::Parentheses { expression, .. } => constant_string(expression),
+        Expression::Parentheses { expression, .. } => {
+            constant_string_at_depth(expression, depth + 1)
+        }
         Expression::BinaryOperator {
             lhs,
             binop: BinOp::TwoDots(_),
             rhs,
-        } => join_constant_strings(constant_string(lhs)?, constant_string(rhs)?, true),
-        Expression::FunctionCall(call) => constant_string_call(call),
+        } => join_constant_strings(
+            constant_string_at_depth(lhs, depth + 1)?,
+            constant_string_at_depth(rhs, depth + 1)?,
+            true,
+        ),
+        Expression::FunctionCall(call) => constant_string_call(call, depth + 1),
         _ => None,
     }
 }
 
-fn constant_string_call(call: &FunctionCall) -> Option<ConstantString> {
+fn constant_string_call(call: &FunctionCall, depth: usize) -> Option<ConstantString> {
     match static_call_target(call).as_deref() {
         Some("string.char") => constant_string_char(call),
-        Some("table.concat") => constant_table_concat(call),
-        Some("tostring") => constant_tostring(call),
-        _ => constant_string_reverse(call),
+        Some("table.concat") => constant_table_concat(call, depth),
+        Some("tostring") => constant_tostring(call, depth),
+        _ => constant_string_reverse(call, depth),
     }
 }
 
-fn constant_tostring(call: &FunctionCall) -> Option<ConstantString> {
+fn constant_tostring(call: &FunctionCall, depth: usize) -> Option<ConstantString> {
     let FunctionArgs::Parentheses { arguments, .. } = first_call_arguments(call)? else {
         return None;
     };
@@ -895,7 +1043,7 @@ fn constant_tostring(call: &FunctionCall) -> Option<ConstantString> {
     let argument = arguments.iter().next()?;
     match argument {
         Expression::Number(number) => bounded_constant(number.token().to_string(), true),
-        Expression::String(_) => constant_string(argument),
+        Expression::String(_) => constant_string_at_depth(argument, depth + 1),
         _ => None,
     }
 }
@@ -921,7 +1069,7 @@ fn constant_string_char(call: &FunctionCall) -> Option<ConstantString> {
     })
 }
 
-fn constant_table_concat(call: &FunctionCall) -> Option<ConstantString> {
+fn constant_table_concat(call: &FunctionCall, depth: usize) -> Option<ConstantString> {
     let FunctionArgs::Parentheses { arguments, .. } = first_call_arguments(call)? else {
         return None;
     };
@@ -929,7 +1077,7 @@ fn constant_table_concat(call: &FunctionCall) -> Option<ConstantString> {
         return None;
     };
     let separator = match arguments.iter().nth(1) {
-        Some(expression) => constant_string(expression)?.value,
+        Some(expression) => constant_string_at_depth(expression, depth + 1)?.value,
         None => String::new(),
     };
     let mut parts = Vec::new();
@@ -937,16 +1085,16 @@ fn constant_table_concat(call: &FunctionCall) -> Option<ConstantString> {
         let Field::NoKey(expression) = field else {
             return None;
         };
-        parts.push(constant_string(expression)?.value);
+        parts.push(constant_string_at_depth(expression, depth + 1)?.value);
     }
     bounded_constant(parts.join(&separator), true)
 }
 
-fn constant_string_reverse(call: &FunctionCall) -> Option<ConstantString> {
+fn constant_string_reverse(call: &FunctionCall, depth: usize) -> Option<ConstantString> {
     let Prefix::Expression(expression) = call.prefix() else {
         return None;
     };
-    let source = constant_string(expression)?;
+    let source = constant_string_at_depth(expression, depth + 1)?;
     let mut suffixes = call.suffixes();
     let Some(Suffix::Call(Call::MethodCall(method))) = suffixes.next() else {
         return None;
@@ -1145,6 +1293,19 @@ mod tests {
     }
 
     #[test]
+    fn handles_deep_constant_candidates_without_crashing() {
+        let source = format!(
+            "_G[{}'load'{}](payload)",
+            "(".repeat(super::MAX_CONSTANT_EXPRESSION_DEPTH + 1),
+            ")".repeat(super::MAX_CONSTANT_EXPRESSION_DEPTH + 1),
+        );
+
+        let findings = analyze(&source);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, Severity::Medium);
+    }
+
+    #[test]
     fn classifies_local_resource_source_as_medium_risk() {
         let findings = analyze("load(LoadResourceFile('resource', 'config.lua'))");
 
@@ -1207,6 +1368,56 @@ mod tests {
         assert!(findings.iter().any(|finding| {
             finding.severity == Severity::Medium && finding.message.contains("may resolve")
         }));
+    }
+
+    #[test]
+    fn resolves_an_environment_alias_through_boolean_fallbacks() {
+        let findings = analyze("local env = _ENV or _G\nenv.load(payload)");
+
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, Severity::Medium);
+    }
+
+    #[test]
+    fn preserves_a_possible_environment_after_a_conditional_write() {
+        let findings = analyze("local env = _ENV\nif enabled then env = {} end\nenv.load(payload)");
+
+        assert!(findings.iter().any(|finding| {
+            finding.severity == Severity::Medium && finding.message.contains("may resolve")
+        }));
+    }
+
+    #[test]
+    fn resolves_multiple_constant_environment_keys_as_possible_builtins() {
+        let findings = analyze("_G[flag and 'load' or 'loadstring'](payload)");
+
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, Severity::Medium);
+        assert!(findings[0].message.contains("may resolve"));
+    }
+
+    #[test]
+    fn observes_deferred_writes_inside_the_current_branch() {
+        let findings = analyze(
+            "local loader = load\nif enabled then\n  loader = safe_loader\n  loader(payload)\nend",
+        );
+
+        assert!(findings.is_empty());
+    }
+
+    #[test]
+    fn does_not_report_builtin_compatibility_shims_as_escapes() {
+        let findings =
+            analyze("local loadstring = loadstring or load\nlocal loader = safe_loader or load");
+
+        assert!(findings.is_empty());
+    }
+
+    #[test]
+    fn does_not_report_builtin_presence_checks_as_escapes() {
+        let findings = analyze("if load then end\nlocal available = type(load) == 'function'");
+
+        assert!(findings.is_empty());
     }
 
     #[test]
@@ -1293,6 +1504,18 @@ mod tests {
         );
         assert_eq!(findings.len(), 1);
         assert!(findings[0].message.starts_with("Protected call invokes"));
+    }
+
+    #[test]
+    fn reports_an_unassigned_protected_builtin_call_once() {
+        let findings = analyze("pcall(load, payload)");
+
+        assert_eq!(findings.len(), 1);
+        assert!(
+            findings[0]
+                .message
+                .contains("Protected call invokes builtin `load`")
+        );
     }
 
     #[test]

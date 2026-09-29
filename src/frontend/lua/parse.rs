@@ -5,6 +5,7 @@ use full_moon::{LuaVersion, ast::Ast, parse_fallible};
 const PARSER_STACK_BYTES: usize = 16 * 1024 * 1024;
 const MAX_LUA_SOURCE_BYTES: usize = 512 * 1024;
 const MAX_DELIMITER_NESTING: usize = 512;
+const MAX_CONCAT_OPERATORS: usize = 512;
 
 #[derive(Debug)]
 pub struct ParsedFile {
@@ -76,6 +77,7 @@ fn enforce_source_limits(source: &str) -> Result<(), Vec<ParseError>> {
 
     let bytes = source.as_bytes();
     let mut depth = 0usize;
+    let mut concat_operators = 0usize;
     let mut index = 0usize;
 
     while index < bytes.len() {
@@ -96,6 +98,10 @@ fn enforce_source_limits(source: &str) -> Result<(), Vec<ParseError>> {
                 depth += 1;
                 index += 1;
             }
+            b'.' if bytes.get(index + 1) == Some(&b'.') => {
+                concat_operators += 1;
+                index += 2;
+            }
             b']' | b')' | b'}' => {
                 depth = depth.saturating_sub(1);
                 index += 1;
@@ -106,6 +112,11 @@ fn enforce_source_limits(source: &str) -> Result<(), Vec<ParseError>> {
         if depth > MAX_DELIMITER_NESTING {
             return Err(limit_error(format!(
                 "source exceeds the {MAX_DELIMITER_NESTING}-level delimiter nesting limit"
+            )));
+        }
+        if concat_operators > MAX_CONCAT_OPERATORS {
+            return Err(limit_error(format!(
+                "source exceeds the {MAX_CONCAT_OPERATORS}-operator concatenation limit"
             )));
         }
     }
@@ -206,5 +217,18 @@ mod tests {
 
         let errors = parse_source(&source).expect_err("input exceeds the source-size limit");
         assert!(errors[0].message.contains("parsing limit"));
+    }
+
+    #[test]
+    fn rejects_excessive_concatenation_before_parsing() {
+        let source = format!(
+            "local value = {}",
+            std::iter::repeat_n("'x'", super::MAX_CONCAT_OPERATORS + 2)
+                .collect::<Vec<_>>()
+                .join(" .. "),
+        );
+
+        let errors = parse_source(&source).expect_err("input exceeds the concatenation limit");
+        assert!(errors[0].message.contains("concatenation limit"));
     }
 }
