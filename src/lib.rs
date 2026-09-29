@@ -1,2 +1,4 @@
-pub mod parse;
-pub mod scan;
+pub mod analysis;
+pub mod cli;
+pub mod frontend;
+pub mod workspace;

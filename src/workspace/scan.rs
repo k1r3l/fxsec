@@ -1,0 +1,92 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Result, bail};
+use walkdir::WalkDir;
+
+use crate::{
+    analysis::{Finding, RuleRegistry},
+    frontend::lua::parse_source,
+};
+
+#[derive(Debug)]
+pub struct FileError {
+    pub path: PathBuf,
+    pub errors: Vec<String>,
+}
+
+#[derive(Debug)]
+pub struct ScanReport {
+    pub files_scanned: usize,
+    pub files_parsed: usize,
+    pub parse_errors: Vec<FileError>,
+    pub findings: Vec<Finding>,
+}
+
+impl ScanReport {
+    pub fn has_findings_at_or_above(&self, severity: crate::analysis::Severity) -> bool {
+        self.findings
+            .iter()
+            .any(|finding| finding.severity >= severity)
+    }
+}
+
+pub fn run(root: &Path, rules: &RuleRegistry) -> Result<ScanReport> {
+    if !root.exists() {
+        bail!("Path does not exist: {}", root.display());
+    }
+
+    let mut report = ScanReport {
+        files_scanned: 0,
+        files_parsed: 0,
+        parse_errors: Vec::new(),
+        findings: Vec::new(),
+    };
+
+    let walker = WalkDir::new(root)
+        .into_iter()
+        .filter_entry(|entry| !is_ignored_directory(entry.path()))
+        .filter_map(Result::ok);
+
+    for entry in walker {
+        let path = entry.path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("lua") {
+            continue;
+        }
+
+        report.files_scanned += 1;
+        let source = fs::read_to_string(path)?;
+        match parse_source(&source) {
+            Ok(parsed) => {
+                report.files_parsed += 1;
+                report.findings.extend(rules.analyze(path, &parsed.ast));
+            }
+            Err(errors) => report.parse_errors.push(FileError {
+                path: path.to_path_buf(),
+                errors: errors
+                    .into_iter()
+                    .map(|error| format!("{}:{}: {}", error.line, error.column, error.message))
+                    .collect(),
+            }),
+        }
+    }
+
+    report.findings.sort_by(|left, right| {
+        left.location
+            .path
+            .cmp(&right.location.path)
+            .then(left.location.line.cmp(&right.location.line))
+            .then(left.location.column.cmp(&right.location.column))
+            .then(left.rule_id.cmp(right.rule_id))
+    });
+    Ok(report)
+}
+
+fn is_ignored_directory(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some(".git" | "node_modules" | "target")
+    )
+}
