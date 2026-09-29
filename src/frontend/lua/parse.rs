@@ -1,4 +1,10 @@
+use std::thread;
+
 use full_moon::{LuaVersion, ast::Ast, parse_fallible};
+
+const PARSER_STACK_BYTES: usize = 16 * 1024 * 1024;
+const MAX_LUA_SOURCE_BYTES: usize = 512 * 1024;
+const MAX_DELIMITER_NESTING: usize = 512;
 
 #[derive(Debug)]
 pub struct ParsedFile {
@@ -13,6 +19,31 @@ pub struct ParseError {
 }
 
 pub fn parse_source(source: &str) -> Result<ParsedFile, Vec<ParseError>> {
+    enforce_source_limits(source)?;
+
+    let source = source.to_owned();
+    let parser = thread::Builder::new()
+        .name("fxsec-lua-parser".to_owned())
+        .stack_size(PARSER_STACK_BYTES)
+        .spawn(move || parse_source_inner(&source))
+        .map_err(|error| {
+            vec![ParseError {
+                message: format!("could not start Lua parser: {error}"),
+                line: 1,
+                column: 1,
+            }]
+        })?;
+
+    parser.join().map_err(|_| {
+        vec![ParseError {
+            message: "Lua parser terminated unexpectedly".to_owned(),
+            line: 1,
+            column: 1,
+        }]
+    })?
+}
+
+fn parse_source_inner(source: &str) -> Result<ParsedFile, Vec<ParseError>> {
     let result = parse_fallible(source, LuaVersion::cfxlua());
     let errors = result
         .errors()
@@ -36,6 +67,113 @@ pub fn parse_source(source: &str) -> Result<ParsedFile, Vec<ParseError>> {
     }
 }
 
+fn enforce_source_limits(source: &str) -> Result<(), Vec<ParseError>> {
+    if source.len() > MAX_LUA_SOURCE_BYTES {
+        return Err(limit_error(format!(
+            "source exceeds the {MAX_LUA_SOURCE_BYTES}-byte parsing limit"
+        )));
+    }
+
+    let bytes = source.as_bytes();
+    let mut depth = 0usize;
+    let mut index = 0usize;
+
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\'' | b'\"' | b'`' => index = skip_quoted(bytes, index),
+            b'-' if bytes.get(index + 1) == Some(&b'-') => {
+                index = skip_comment(bytes, index + 2);
+            }
+            b'[' => {
+                if let Some((equals, content_start)) = long_bracket_start(bytes, index) {
+                    index = skip_long_bracket(bytes, content_start, equals);
+                } else {
+                    depth += 1;
+                    index += 1;
+                }
+            }
+            b'(' | b'{' => {
+                depth += 1;
+                index += 1;
+            }
+            b']' | b')' | b'}' => {
+                depth = depth.saturating_sub(1);
+                index += 1;
+            }
+            _ => index += 1,
+        }
+
+        if depth > MAX_DELIMITER_NESTING {
+            return Err(limit_error(format!(
+                "source exceeds the {MAX_DELIMITER_NESTING}-level delimiter nesting limit"
+            )));
+        }
+    }
+
+    Ok(())
+}
+
+fn limit_error(message: String) -> Vec<ParseError> {
+    vec![ParseError {
+        message,
+        line: 1,
+        column: 1,
+    }]
+}
+
+fn skip_quoted(bytes: &[u8], start: usize) -> usize {
+    let quote = bytes[start];
+    let mut index = start + 1;
+    while index < bytes.len() {
+        if bytes[index] == b'\\' {
+            index += 2;
+        } else if bytes[index] == quote {
+            return index + 1;
+        } else {
+            index += 1;
+        }
+    }
+    bytes.len()
+}
+
+fn skip_comment(bytes: &[u8], start: usize) -> usize {
+    if let Some((equals, content_start)) = long_bracket_start(bytes, start) {
+        skip_long_bracket(bytes, content_start, equals)
+    } else {
+        bytes[start..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(bytes.len(), |offset| start + offset + 1)
+    }
+}
+
+fn long_bracket_start(bytes: &[u8], start: usize) -> Option<(usize, usize)> {
+    if bytes.get(start) != Some(&b'[') {
+        return None;
+    }
+
+    let mut index = start + 1;
+    while bytes.get(index) == Some(&b'=') {
+        index += 1;
+    }
+    (bytes.get(index) == Some(&b'[')).then_some((index - start - 1, index + 1))
+}
+
+fn skip_long_bracket(bytes: &[u8], mut index: usize, equals: usize) -> usize {
+    while index < bytes.len() {
+        if bytes[index] == b']'
+            && bytes
+                .get(index + 1..index + 1 + equals)
+                .is_some_and(|markers| markers.iter().all(|marker| *marker == b'='))
+            && bytes.get(index + 1 + equals) == Some(&b']')
+        {
+            return index + equals + 2;
+        }
+        index += 1;
+    }
+    bytes.len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::parse_source;
@@ -48,5 +186,25 @@ mod tests {
     #[test]
     fn reports_invalid_programs() {
         assert!(parse_source("local =").is_err());
+    }
+
+    #[test]
+    fn rejects_excessive_delimiter_nesting_before_parsing() {
+        let source = format!(
+            "local value = {}true{}",
+            "(".repeat(super::MAX_DELIMITER_NESTING + 1),
+            ")".repeat(super::MAX_DELIMITER_NESTING + 1),
+        );
+
+        let errors = parse_source(&source).expect_err("input exceeds the nesting limit");
+        assert!(errors[0].message.contains("delimiter nesting limit"));
+    }
+
+    #[test]
+    fn rejects_sources_larger_than_the_parser_budget() {
+        let source = "-".repeat(super::MAX_LUA_SOURCE_BYTES + 1);
+
+        let errors = parse_source(&source).expect_err("input exceeds the source-size limit");
+        assert!(errors[0].message.contains("parsing limit"));
     }
 }
