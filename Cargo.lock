@@ -196,6 +196,8 @@ dependencies = [
 name = "fxsec"
 version = "0.0.1"
 dependencies = [
+ "anstream",
+ "anstyle",
  "anyhow",
  "clap",
  "full_moon",

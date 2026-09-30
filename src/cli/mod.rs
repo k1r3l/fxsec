@@ -1,5 +1,7 @@
 use std::path::PathBuf;
 
+use anstream::ColorChoice;
+use anstyle::{AnsiColor, Style};
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
@@ -27,6 +29,8 @@ enum Command {
         format: Format,
         #[arg(long, value_enum)]
         fail_on: Option<SeverityArg>,
+        #[arg(long, value_enum, default_value_t = ColorArg::Auto)]
+        color: ColorArg,
         #[arg(long, default_value_t = ScanLimits::DEFAULT_MAX_FILE_BYTES)]
         max_file_bytes: usize,
         #[arg(long, default_value_t = ScanLimits::DEFAULT_MAX_DELIMITER_NESTING)]
@@ -51,6 +55,23 @@ enum SeverityArg {
     Medium,
     High,
     Critical,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum ColorArg {
+    Auto,
+    Always,
+    Never,
+}
+
+impl From<ColorArg> for ColorChoice {
+    fn from(value: ColorArg) -> Self {
+        match value {
+            ColorArg::Auto => Self::Auto,
+            ColorArg::Always => Self::Always,
+            ColorArg::Never => Self::Never,
+        }
+    }
 }
 
 impl From<SeverityArg> for Severity {
@@ -79,10 +100,14 @@ pub fn run_cli() -> Result<()> {
             path,
             format,
             fail_on,
+            color,
             max_file_bytes,
             max_delimiter_nesting,
             max_concat_operators,
         } => {
+            if matches!(format, Format::Text) {
+                ColorChoice::from(color).write_global();
+            }
             let limits = ScanLimits {
                 max_file_bytes,
                 max_delimiter_nesting,
@@ -106,8 +131,10 @@ fn print_report(report: &ScanReport, rules: &RuleRegistry, format: Format) -> Re
     match format {
         Format::Text => {
             for finding in &report.findings {
-                println!(
-                    "{}:{}:{}: {} [{}] {}",
+                let severity = severity_style(finding.severity);
+                let dim = Style::new().dimmed();
+                anstream::println!(
+                    "{}:{}:{}: {severity}{}{severity:#} {dim}[{}]{dim:#} {}",
                     finding.location.path.display(),
                     finding.location.line,
                     finding.location.column,
@@ -118,20 +145,55 @@ fn print_report(report: &ScanReport, rules: &RuleRegistry, format: Format) -> Re
             }
             for file_error in &report.parse_errors {
                 for error in &file_error.errors {
-                    eprintln!("{}: {error}", file_error.path.display());
+                    anstream::eprintln!("{}: {error}", file_error.path.display());
                 }
             }
-            println!(
-                "{}/{} files; {} finding(s)",
+            anstream::eprintln!(
+                "{}/{} files; {} finding(s) [{}]",
                 report.files_parsed,
                 report.files_scanned,
-                report.findings.len()
+                report.findings.len(),
+                severity_summary(report),
             );
         }
         Format::Json => println!("{}", report_as_json(report)),
         Format::Sarif => println!("{}", report_as_sarif(report, rules)),
     }
     Ok(())
+}
+
+fn severity_style(severity: Severity) -> Style {
+    match severity {
+        Severity::Critical => Style::new()
+            .bold()
+            .fg_color(Some(AnsiColor::BrightRed.into())),
+        Severity::High => Style::new().bold().fg_color(Some(AnsiColor::Red.into())),
+        Severity::Medium => Style::new().bold().fg_color(Some(AnsiColor::Yellow.into())),
+        Severity::Low => Style::new().fg_color(Some(AnsiColor::Cyan.into())),
+        Severity::Info => Style::new().fg_color(Some(AnsiColor::BrightBlack.into())),
+    }
+}
+
+fn severity_summary(report: &ScanReport) -> String {
+    [
+        Severity::Critical,
+        Severity::High,
+        Severity::Medium,
+        Severity::Low,
+        Severity::Info,
+    ]
+    .into_iter()
+    .map(|severity| {
+        let count = report
+            .findings
+            .iter()
+            .filter(|finding| finding.severity == severity)
+            .count();
+        let style = severity_style(severity);
+        format!("{style}{count} {}{style:#}", severity.as_str())
+    })
+    .collect::<Vec<_>>()
+    .join(", ")
 }
 
 fn report_as_json(report: &ScanReport) -> String {
