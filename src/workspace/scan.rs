@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
 };
@@ -20,6 +21,7 @@ pub struct FileError {
 
 #[derive(Debug)]
 pub struct ScanReport {
+    pub resources_scanned: usize,
     pub files_scanned: usize,
     pub files_parsed: usize,
     pub parse_errors: Vec<FileError>,
@@ -48,12 +50,14 @@ pub fn run_with_limits(
     }
 
     let mut report = ScanReport {
+        resources_scanned: 0,
         files_scanned: 0,
         files_parsed: 0,
         parse_errors: Vec::new(),
         findings: Vec::new(),
     };
     let mut files = Vec::new();
+    let mut resource_roots = HashSet::new();
 
     let walker = WalkDir::new(root)
         .into_iter()
@@ -62,6 +66,11 @@ pub fn run_with_limits(
 
     for entry in walker {
         let path = entry.path();
+        if is_resource_manifest(path)
+            && let Some(parent) = path.parent()
+        {
+            resource_roots.insert(parent.to_path_buf());
+        }
         if path.extension().and_then(|extension| extension.to_str()) != Some("lua") {
             continue;
         }
@@ -94,6 +103,8 @@ pub fn run_with_limits(
         }
     }
 
+    report.resources_scanned = resource_roots.len();
+
     let resource = Resource::new(root.to_path_buf(), files);
     report.findings.extend(rules.analyze(&resource));
 
@@ -113,4 +124,25 @@ fn is_ignored_directory(path: &Path) -> bool {
         path.file_name().and_then(|name| name.to_str()),
         Some(".git" | "node_modules" | "target")
     )
+}
+
+fn is_resource_manifest(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some("fxmanifest.lua" | "__resource.lua")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::is_resource_manifest;
+
+    #[test]
+    fn recognizes_current_and_legacy_resource_manifests() {
+        assert!(is_resource_manifest(Path::new("fxmanifest.lua")));
+        assert!(is_resource_manifest(Path::new("__resource.lua")));
+        assert!(!is_resource_manifest(Path::new("manifest.lua")));
+    }
 }

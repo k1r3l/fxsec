@@ -167,7 +167,8 @@ fn print_report(
                 }
             }
             anstream::eprintln!(
-                "{}/{} files parsed; {} finding(s) [{}]; {} file(s) not analyzed",
+                "{} resource(s); {}/{} files parsed; {} finding(s) [{}]; {} file(s) not analyzed",
+                report.resources_scanned,
                 report.files_parsed,
                 report.files_scanned,
                 report.findings.len(),
@@ -272,8 +273,8 @@ fn report_as_json(report: &ScanReport) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        r#"{{"files_scanned":{},"files_parsed":{},"parse_errors":[{}],"findings":[{}]}}"#,
-        report.files_scanned, report.files_parsed, parse_errors, findings
+        r#"{{"resources_scanned":{},"files_scanned":{},"files_parsed":{},"parse_errors":[{}],"findings":[{}]}}"#,
+        report.resources_scanned, report.files_scanned, report.files_parsed, parse_errors, findings
     )
 }
 
