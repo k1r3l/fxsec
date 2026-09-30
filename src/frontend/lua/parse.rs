@@ -2,10 +2,9 @@ use std::thread;
 
 use full_moon::{LuaVersion, ast::Ast, parse_fallible};
 
+use crate::scan_limits::ScanLimits;
+
 const PARSER_STACK_BYTES: usize = 16 * 1024 * 1024;
-const MAX_LUA_SOURCE_BYTES: usize = 512 * 1024;
-const MAX_DELIMITER_NESTING: usize = 512;
-const MAX_CONCAT_OPERATORS: usize = 512;
 
 #[derive(Debug)]
 pub struct ParsedFile {
@@ -20,7 +19,14 @@ pub struct ParseError {
 }
 
 pub fn parse_source(source: &str) -> Result<ParsedFile, Vec<ParseError>> {
-    enforce_source_limits(source)?;
+    parse_source_with_limits(source, ScanLimits::default())
+}
+
+pub fn parse_source_with_limits(
+    source: &str,
+    limits: ScanLimits,
+) -> Result<ParsedFile, Vec<ParseError>> {
+    enforce_source_limits(source, limits)?;
 
     let source = source.to_owned();
     let parser = thread::Builder::new()
@@ -68,10 +74,11 @@ fn parse_source_inner(source: &str) -> Result<ParsedFile, Vec<ParseError>> {
     }
 }
 
-fn enforce_source_limits(source: &str) -> Result<(), Vec<ParseError>> {
-    if source.len() > MAX_LUA_SOURCE_BYTES {
+fn enforce_source_limits(source: &str, limits: ScanLimits) -> Result<(), Vec<ParseError>> {
+    if source.len() > limits.max_file_bytes {
         return Err(limit_error(format!(
-            "source exceeds the {MAX_LUA_SOURCE_BYTES}-byte parsing limit"
+            "not analyzed (limit): source exceeds the {}-byte file-size limit",
+            limits.max_file_bytes
         )));
     }
 
@@ -109,14 +116,16 @@ fn enforce_source_limits(source: &str) -> Result<(), Vec<ParseError>> {
             _ => index += 1,
         }
 
-        if depth > MAX_DELIMITER_NESTING {
+        if depth > limits.max_delimiter_nesting {
             return Err(limit_error(format!(
-                "source exceeds the {MAX_DELIMITER_NESTING}-level delimiter nesting limit"
+                "not analyzed (limit): source exceeds the {}-level delimiter nesting limit",
+                limits.max_delimiter_nesting
             )));
         }
-        if concat_operators > MAX_CONCAT_OPERATORS {
+        if concat_operators > limits.max_concat_operators {
             return Err(limit_error(format!(
-                "source exceeds the {MAX_CONCAT_OPERATORS}-operator concatenation limit"
+                "not analyzed (limit): source exceeds the {}-operator concatenation limit",
+                limits.max_concat_operators
             )));
         }
     }
@@ -187,7 +196,9 @@ fn skip_long_bracket(bytes: &[u8], mut index: usize, equals: usize) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_source;
+    use crate::scan_limits::ScanLimits;
+
+    use super::{parse_source, parse_source_with_limits};
 
     #[test]
     fn accepts_cfxlua_syntax() {
@@ -203,8 +214,8 @@ mod tests {
     fn rejects_excessive_delimiter_nesting_before_parsing() {
         let source = format!(
             "local value = {}true{}",
-            "(".repeat(super::MAX_DELIMITER_NESTING + 1),
-            ")".repeat(super::MAX_DELIMITER_NESTING + 1),
+            "(".repeat(ScanLimits::DEFAULT_MAX_DELIMITER_NESTING + 1),
+            ")".repeat(ScanLimits::DEFAULT_MAX_DELIMITER_NESTING + 1),
         );
 
         let errors = parse_source(&source).expect_err("input exceeds the nesting limit");
@@ -213,22 +224,33 @@ mod tests {
 
     #[test]
     fn rejects_sources_larger_than_the_parser_budget() {
-        let source = "-".repeat(super::MAX_LUA_SOURCE_BYTES + 1);
+        let source = "-".repeat(ScanLimits::DEFAULT_MAX_FILE_BYTES + 1);
 
         let errors = parse_source(&source).expect_err("input exceeds the source-size limit");
-        assert!(errors[0].message.contains("parsing limit"));
+        assert!(errors[0].message.contains("file-size limit"));
     }
 
     #[test]
     fn rejects_excessive_concatenation_before_parsing() {
         let source = format!(
             "local value = {}",
-            std::iter::repeat_n("'x'", super::MAX_CONCAT_OPERATORS + 2)
+            std::iter::repeat_n("'x'", ScanLimits::DEFAULT_MAX_CONCAT_OPERATORS + 2)
                 .collect::<Vec<_>>()
                 .join(" .. "),
         );
 
         let errors = parse_source(&source).expect_err("input exceeds the concatenation limit");
         assert!(errors[0].message.contains("concatenation limit"));
+    }
+
+    #[test]
+    fn accepts_a_larger_file_when_the_scan_budget_is_raised() {
+        let source = "-".repeat(128);
+        let limits = ScanLimits {
+            max_file_bytes: 128,
+            ..ScanLimits::default()
+        };
+
+        assert!(parse_source_with_limits(&source, limits).is_ok());
     }
 }

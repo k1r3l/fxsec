@@ -1,3 +1,4 @@
 pub mod scan;
 
-pub use scan::{FileError, ScanReport, run};
+pub use crate::scan_limits::ScanLimits;
+pub use scan::{FileError, ScanReport, run, run_with_limits};

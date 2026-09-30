@@ -5,7 +5,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::{
     analysis::{RuleRegistry, Severity},
-    workspace::{ScanReport, run},
+    workspace::{ScanLimits, ScanReport, run_with_limits},
 };
 
 #[derive(Parser)]
@@ -27,6 +27,12 @@ enum Command {
         format: Format,
         #[arg(long, value_enum)]
         fail_on: Option<SeverityArg>,
+        #[arg(long, default_value_t = ScanLimits::DEFAULT_MAX_FILE_BYTES)]
+        max_file_bytes: usize,
+        #[arg(long, default_value_t = ScanLimits::DEFAULT_MAX_DELIMITER_NESTING)]
+        max_delimiter_nesting: usize,
+        #[arg(long, default_value_t = ScanLimits::DEFAULT_MAX_CONCAT_OPERATORS)]
+        max_concat_operators: usize,
     },
     Rules,
 }
@@ -73,8 +79,16 @@ pub fn run_cli() -> Result<()> {
             path,
             format,
             fail_on,
+            max_file_bytes,
+            max_delimiter_nesting,
+            max_concat_operators,
         } => {
-            let report = run(&path, &rules)?;
+            let limits = ScanLimits {
+                max_file_bytes,
+                max_delimiter_nesting,
+                max_concat_operators,
+            };
+            let report = run_with_limits(&path, &rules, limits)?;
             print_report(&report, &rules, format)?;
 
             if !report.parse_errors.is_empty() {

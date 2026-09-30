@@ -8,7 +8,8 @@ use walkdir::WalkDir;
 
 use crate::{
     analysis::{Finding, Resource, RuleRegistry, SourceFile},
-    frontend::lua::parse_source,
+    frontend::lua::parse_source_with_limits,
+    scan_limits::ScanLimits,
 };
 
 #[derive(Debug)]
@@ -34,6 +35,14 @@ impl ScanReport {
 }
 
 pub fn run(root: &Path, rules: &RuleRegistry) -> Result<ScanReport> {
+    run_with_limits(root, rules, ScanLimits::default())
+}
+
+pub fn run_with_limits(
+    root: &Path,
+    rules: &RuleRegistry,
+    limits: ScanLimits,
+) -> Result<ScanReport> {
     if !root.exists() {
         bail!("Path does not exist: {}", root.display());
     }
@@ -58,8 +67,19 @@ pub fn run(root: &Path, rules: &RuleRegistry) -> Result<ScanReport> {
         }
 
         report.files_scanned += 1;
+        let file_size = entry.metadata()?.len();
+        if file_size > limits.max_file_bytes as u64 {
+            report.parse_errors.push(FileError {
+                path: path.to_path_buf(),
+                errors: vec![format!(
+                    "not analyzed (limit): source exceeds the {}-byte file-size limit",
+                    limits.max_file_bytes
+                )],
+            });
+            continue;
+        }
         let source = fs::read_to_string(path)?;
-        match parse_source(&source) {
+        match parse_source_with_limits(&source, limits) {
             Ok(parsed) => {
                 report.files_parsed += 1;
                 files.push(SourceFile::new(path.to_path_buf(), parsed.ast));
