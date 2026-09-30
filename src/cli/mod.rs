@@ -35,7 +35,12 @@ enum Command {
         color: ColorArg,
         #[arg(long, default_value_t = DEFAULT_MAX_PARSE_DIAGNOSTICS)]
         max_parse_errors: usize,
-        #[arg(long, default_value_t = ScanLimits::DEFAULT_MAX_FILE_BYTES)]
+        #[arg(
+            long,
+            default_value = "1MiB",
+            value_parser = parse_byte_size,
+            help = "Maximum Lua source size per file (for example: 1MiB, 500MB)"
+        )]
         max_file_bytes: usize,
         #[arg(long, default_value_t = ScanLimits::DEFAULT_MAX_DELIMITER_NESTING)]
         max_delimiter_nesting: usize,
@@ -88,6 +93,38 @@ impl From<SeverityArg> for Severity {
             SeverityArg::Critical => Self::Critical,
         }
     }
+}
+
+fn parse_byte_size(value: &str) -> std::result::Result<usize, String> {
+    let normalized = value
+        .chars()
+        .filter(|character| !character.is_ascii_whitespace())
+        .collect::<String>();
+    let number_end = normalized
+        .find(|character: char| character.is_ascii_alphabetic())
+        .unwrap_or(normalized.len());
+    let (number, unit) = normalized.split_at(number_end);
+    let amount = number
+        .parse::<u128>()
+        .map_err(|_| format!("`{value}` is not a valid byte size"))?;
+    let multiplier = match unit.to_ascii_uppercase().as_str() {
+        "" | "B" => 1,
+        "KB" => 1_000,
+        "MB" => 1_000_000,
+        "GB" => 1_000_000_000,
+        "KIB" => 1024,
+        "MIB" => 1024 * 1024,
+        "GIB" => 1024 * 1024 * 1024,
+        _ => {
+            return Err(format!(
+                "`{value}` has an unsupported size unit; use B, KB, MB, GB, KiB, MiB, or GiB"
+            ));
+        }
+    };
+    amount
+        .checked_mul(multiplier)
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .ok_or_else(|| format!("`{value}` exceeds the supported byte-size range"))
 }
 
 pub fn run_cli() -> Result<()> {
@@ -346,12 +383,20 @@ fn json_string(value: &str) -> String {
 mod tests {
     use crate::analysis::Severity;
 
-    use super::sarif_level;
+    use super::{parse_byte_size, sarif_level};
 
     #[test]
     fn maps_fxsec_severities_to_sarif_levels() {
         assert_eq!(sarif_level(Severity::Info), "note");
         assert_eq!(sarif_level(Severity::Medium), "warning");
         assert_eq!(sarif_level(Severity::Critical), "error");
+    }
+
+    #[test]
+    fn parses_human_readable_byte_sizes() {
+        assert_eq!(parse_byte_size("1mb"), Ok(1_000_000));
+        assert_eq!(parse_byte_size("1MiB"), Ok(1024 * 1024));
+        assert_eq!(parse_byte_size("500 MiB"), Ok(500 * 1024 * 1024));
+        assert!(parse_byte_size("1tb").is_err());
     }
 }
