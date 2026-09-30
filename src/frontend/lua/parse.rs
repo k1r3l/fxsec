@@ -28,7 +28,7 @@ pub fn parse_source_with_limits(
 ) -> Result<ParsedFile, Vec<ParseError>> {
     enforce_source_limits(source, limits)?;
 
-    let source = source.to_owned();
+    let source = normalize_cfx_optional_indexes(source);
     let parser = thread::Builder::new()
         .name("fxsec-lua-parser".to_owned())
         .stack_size(PARSER_STACK_BYTES)
@@ -48,6 +48,42 @@ pub fn parse_source_with_limits(
             column: 1,
         }]
     })?
+}
+
+/// Full Moon currently accepts CfxLua's `?.` safe navigation but not `?[index]`.
+/// For AST-only analysis, ordinary indexing preserves the relevant expression shape;
+/// replacing `?` with a space keeps every subsequent source position unchanged.
+fn normalize_cfx_optional_indexes(source: &str) -> String {
+    let mut normalized = source.as_bytes().to_vec();
+    let mut changed = false;
+    let mut index = 0usize;
+
+    while index < normalized.len() {
+        match normalized[index] {
+            b'\'' | b'\"' | b'`' => index = skip_quoted(&normalized, index),
+            b'-' if normalized.get(index + 1) == Some(&b'-') => {
+                index = skip_comment(&normalized, index + 2);
+            }
+            b'[' => {
+                index = long_bracket_start(&normalized, index)
+                    .map_or(index + 1, |(equals, content_start)| {
+                        skip_long_bracket(&normalized, content_start, equals)
+                    });
+            }
+            b'?' if normalized.get(index + 1) == Some(&b'[') => {
+                normalized[index] = b' ';
+                changed = true;
+                index += 1;
+            }
+            _ => index += 1,
+        }
+    }
+
+    if changed {
+        String::from_utf8(normalized).unwrap_or_else(|_| source.to_owned())
+    } else {
+        source.to_owned()
+    }
 }
 
 fn parse_source_inner(source: &str) -> Result<ParsedFile, Vec<ParseError>> {
@@ -203,6 +239,11 @@ mod tests {
     #[test]
     fn accepts_cfxlua_syntax() {
         assert!(parse_source("local message = `hello ${name}`").is_ok());
+    }
+
+    #[test]
+    fn accepts_cfxlua_optional_bracket_navigation() {
+        assert!(parse_source("local item = data?.vehicles?[class]?.pickItem?[name]").is_ok());
     }
 
     #[test]

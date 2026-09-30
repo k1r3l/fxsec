@@ -10,6 +10,8 @@ use crate::{
     workspace::{ScanLimits, ScanReport, run_with_limits},
 };
 
+const DEFAULT_MAX_PARSE_DIAGNOSTICS: usize = 3;
+
 #[derive(Parser)]
 #[command(
     name = "fxsec",
@@ -31,6 +33,8 @@ enum Command {
         fail_on: Option<SeverityArg>,
         #[arg(long, value_enum, default_value_t = ColorArg::Auto)]
         color: ColorArg,
+        #[arg(long, default_value_t = DEFAULT_MAX_PARSE_DIAGNOSTICS)]
+        max_parse_errors: usize,
         #[arg(long, default_value_t = ScanLimits::DEFAULT_MAX_FILE_BYTES)]
         max_file_bytes: usize,
         #[arg(long, default_value_t = ScanLimits::DEFAULT_MAX_DELIMITER_NESTING)]
@@ -101,6 +105,7 @@ pub fn run_cli() -> Result<()> {
             format,
             fail_on,
             color,
+            max_parse_errors,
             max_file_bytes,
             max_delimiter_nesting,
             max_concat_operators,
@@ -114,7 +119,7 @@ pub fn run_cli() -> Result<()> {
                 max_concat_operators,
             };
             let report = run_with_limits(&path, &rules, limits)?;
-            print_report(&report, &rules, format)?;
+            print_report(&report, &rules, format, max_parse_errors)?;
 
             if !report.parse_errors.is_empty() {
                 std::process::exit(2);
@@ -127,7 +132,12 @@ pub fn run_cli() -> Result<()> {
     Ok(())
 }
 
-fn print_report(report: &ScanReport, rules: &RuleRegistry, format: Format) -> Result<()> {
+fn print_report(
+    report: &ScanReport,
+    rules: &RuleRegistry,
+    format: Format,
+    max_parse_errors: usize,
+) -> Result<()> {
     match format {
         Format::Text => {
             for finding in &report.findings {
@@ -144,22 +154,53 @@ fn print_report(report: &ScanReport, rules: &RuleRegistry, format: Format) -> Re
                 );
             }
             for file_error in &report.parse_errors {
-                for error in &file_error.errors {
-                    anstream::eprintln!("{}: {error}", file_error.path.display());
+                for error in file_error.errors.iter().take(max_parse_errors) {
+                    anstream::eprintln!("{}", compact_parse_error(&file_error.path, error));
+                }
+                let hidden = file_error.errors.len().saturating_sub(max_parse_errors);
+                if hidden > 0 {
+                    anstream::eprintln!(
+                        "{}: {hidden} additional parser diagnostic(s) hidden; use --max-parse-errors {} to show them",
+                        file_error.path.display(),
+                        file_error.errors.len(),
+                    );
                 }
             }
             anstream::eprintln!(
-                "{}/{} files; {} finding(s) [{}]",
+                "{}/{} files parsed; {} finding(s) [{}]; {} file(s) not analyzed",
                 report.files_parsed,
                 report.files_scanned,
                 report.findings.len(),
                 severity_summary(report),
+                report.parse_errors.len(),
             );
         }
         Format::Json => println!("{}", report_as_json(report)),
         Format::Sarif => println!("{}", report_as_sarif(report, rules)),
     }
     Ok(())
+}
+
+fn compact_parse_error(path: &std::path::Path, error: &str) -> String {
+    let first_line = error.lines().next().unwrap_or(error);
+    if has_location_prefix(first_line) {
+        format!("{}:{first_line}", path.display())
+    } else {
+        format!("{}: {first_line}", path.display())
+    }
+}
+
+fn has_location_prefix(message: &str) -> bool {
+    let mut fields = message.splitn(3, ':');
+    fields
+        .next()
+        .and_then(|line| line.parse::<usize>().ok())
+        .zip(
+            fields
+                .next()
+                .and_then(|column| column.parse::<usize>().ok()),
+        )
+        .is_some()
 }
 
 fn severity_style(severity: Severity) -> Style {
