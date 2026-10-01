@@ -25,6 +25,7 @@ impl RuleRegistry {
     pub fn with_default_rules() -> Self {
         let mut registry = Self::default();
         registry.register(super::rules::DynamicCodeExecutionRule);
+        registry.register(super::rules::InsecureFxmanifestRule);
         registry
     }
 

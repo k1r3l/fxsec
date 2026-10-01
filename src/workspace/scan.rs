@@ -8,7 +8,7 @@ use anyhow::{Result, bail};
 use walkdir::WalkDir;
 
 use crate::{
-    analysis::{Finding, Resource, RuleRegistry, SourceFile},
+    analysis::{Finding, Resource, ResourceManifest, RuleRegistry, SourceFile},
     frontend::lua::parse_source_with_limits,
     scan_limits::ScanLimits,
 };
@@ -57,6 +57,7 @@ pub fn run_with_limits(
         findings: Vec::new(),
     };
     let mut files = Vec::new();
+    let mut manifests = Vec::new();
     let mut resource_roots = HashSet::new();
 
     let walker = WalkDir::new(root)
@@ -91,6 +92,15 @@ pub fn run_with_limits(
         match parse_source_with_limits(&source, limits) {
             Ok(parsed) => {
                 report.files_parsed += 1;
+                if is_resource_manifest(path)
+                    && let Some(resource_root) = path.parent()
+                {
+                    manifests.push(ResourceManifest::new(
+                        resource_root.to_path_buf(),
+                        path.to_path_buf(),
+                        parsed.ast.clone(),
+                    ));
+                }
                 files.push(SourceFile::new(path.to_path_buf(), parsed.ast));
             }
             Err(errors) => report.parse_errors.push(FileError {
@@ -105,7 +115,7 @@ pub fn run_with_limits(
 
     report.resources_scanned = resource_roots.len();
 
-    let resource = Resource::new(root.to_path_buf(), files);
+    let resource = Resource::new(root.to_path_buf(), files).with_manifests(manifests);
     report.findings.extend(rules.analyze(&resource));
 
     report.findings.sort_by(|left, right| {
