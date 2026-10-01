@@ -154,6 +154,7 @@ fn literal_paths(arguments: &FunctionArgs, call: &FunctionCall) -> Vec<ManifestP
         FunctionArgs::Parentheses { arguments, .. } => arguments
             .iter()
             .filter_map(literal_expression_path)
+            .collect(),
         _ => Vec::new(),
     }
 }
