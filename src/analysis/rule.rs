@@ -5,6 +5,10 @@ pub struct RuleMetadata {
     pub id: &'static str,
     pub slug: &'static str,
     pub title: &'static str,
+    pub description: &'static str,
+    /// Human-readable severity range. Rules whose severity depends on context should not expose a
+    /// misleading single default severity.
+    pub severity: &'static str,
 }
 
 pub trait Rule: Send + Sync {
@@ -33,10 +37,6 @@ impl RuleRegistry {
             .iter()
             .flat_map(|rule| rule.analyze(resource))
             .collect()
-    }
-
-    pub fn ids(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.rules.iter().map(|rule| rule.metadata().id)
     }
 
     pub fn metadata(&self) -> impl Iterator<Item = RuleMetadata> + '_ {

@@ -31,6 +31,8 @@ impl Rule for DynamicCodeExecutionRule {
             id: RULE_ID,
             slug: "dynamic-code-execution",
             title: "Dynamic Lua code execution",
+            description: "Detects dynamic Lua compilation through load, loadstring, dofile, aliases, protected calls, and global environment lookups.",
+            severity: "low-critical",
         }
     }
 

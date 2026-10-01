@@ -6,7 +6,7 @@ use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::{
-    analysis::{RuleRegistry, Severity},
+    analysis::{RuleMetadata, RuleRegistry, Severity},
     workspace::{ScanLimits, ScanReport, run_with_limits},
 };
 
@@ -133,9 +133,7 @@ pub fn run_cli() -> Result<()> {
 
     match cli.command {
         Command::Rules => {
-            for id in rules.ids() {
-                println!("{id}");
-            }
+            println!("{}", format_rules(rules.metadata()));
         }
         Command::Scan {
             path,
@@ -167,6 +165,19 @@ pub fn run_cli() -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn format_rules(rules: impl IntoIterator<Item = RuleMetadata>) -> String {
+    rules
+        .into_iter()
+        .map(|rule| {
+            format!(
+                "{}  {}\n  {}\n  {}\n  Severity: {}",
+                rule.id, rule.slug, rule.title, rule.description, rule.severity
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 fn print_report(
@@ -336,10 +347,11 @@ fn report_as_sarif(report: &ScanReport, rules: &RuleRegistry) -> String {
         .metadata()
         .map(|rule| {
             format!(
-                r#"{{"id":{},"name":{},"shortDescription":{{"text":{}}}}}"#,
+                r#"{{"id":{},"name":{},"shortDescription":{{"text":{}}},"fullDescription":{{"text":{}}}}}"#,
                 json_string(rule.id),
                 json_string(rule.slug),
                 json_string(rule.title),
+                json_string(rule.description),
             )
         })
         .collect::<Vec<_>>()
@@ -383,7 +395,8 @@ fn json_string(value: &str) -> String {
 mod tests {
     use crate::analysis::Severity;
 
-    use super::{parse_byte_size, sarif_level};
+    use super::{format_rules, parse_byte_size, sarif_level};
+    use crate::analysis::RuleRegistry;
 
     #[test]
     fn maps_fxsec_severities_to_sarif_levels() {
@@ -398,5 +411,15 @@ mod tests {
         assert_eq!(parse_byte_size("1MiB"), Ok(1024 * 1024));
         assert_eq!(parse_byte_size("500 MiB"), Ok(500 * 1024 * 1024));
         assert!(parse_byte_size("1tb").is_err());
+    }
+
+    #[test]
+    fn lists_rule_metadata_with_context() {
+        let output = format_rules(RuleRegistry::with_default_rules().metadata());
+
+        assert_eq!(
+            output,
+            "FXSEC001  dynamic-code-execution\n  Dynamic Lua code execution\n  Detects dynamic Lua compilation through load, loadstring, dofile, aliases, protected calls, and global environment lookups.\n  Severity: low-critical"
+        );
     }
 }
