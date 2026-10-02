@@ -2,11 +2,6 @@ use full_moon::ast::{Call, Expression, FunctionArgs, FunctionCall, Suffix};
 
 use crate::analysis::Severity;
 
-/// A local, syntax-only assessment of the source passed to a dynamic execution builtin.
-///
-/// It deliberately does not infer values through variables or functions. In particular,
-/// `LoadResourceFile` and the builtin itself can be shadowed; resolving that requires richer
-/// semantic analysis.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum DynamicExecutionRisk {
     StaticLiteral,

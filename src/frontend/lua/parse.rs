@@ -50,9 +50,6 @@ pub fn parse_source_with_limits(
     })?
 }
 
-/// Full Moon currently accepts CfxLua's `?.` safe navigation but not `?[index]`.
-/// For AST-only analysis, ordinary indexing preserves the relevant expression shape;
-/// replacing `?` with a space keeps every subsequent source position unchanged.
 fn normalize_cfx_optional_indexes(source: &str) -> String {
     let mut normalized = source.as_bytes().to_vec();
     let mut changed = false;

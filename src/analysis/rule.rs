@@ -6,8 +6,6 @@ pub struct RuleMetadata {
     pub slug: &'static str,
     pub title: &'static str,
     pub description: &'static str,
-    /// Human-readable severity range. Rules whose severity depends on context should not expose a
-    /// misleading single default severity.
     pub severity: &'static str,
 }
 

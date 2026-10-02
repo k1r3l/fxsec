@@ -31,7 +31,7 @@ impl Rule for DynamicCodeExecutionRule {
             id: RULE_ID,
             slug: "dynamic-code-execution",
             title: "Dynamic Lua code execution",
-            description: "Detects dynamic Lua compilation through load, loadstring, dofile, aliases, protected calls, and global environment lookups.",
+            description: "Detects dynamic Lua compilation and operating-system command execution through load, loadstring, dofile, os.execute, io.popen, aliases, protected calls, and global environment lookups.",
             severity: "low-critical",
         }
     }
@@ -253,20 +253,24 @@ impl Visitor for DynamicCodeExecutionVisitor<'_> {
             severity: if builtin.obfuscated {
                 Severity::Critical
             } else if builtin.possible {
-                risk.severity().max(Severity::Medium)
+                risk.severity()
+                    .max(builtin.minimum_severity())
+                    .max(Severity::Medium)
             } else {
-                risk.severity().max(if builtin.indirect {
-                    Severity::Medium
-                } else {
-                    Severity::Info
-                })
+                risk.severity()
+                    .max(builtin.minimum_severity())
+                    .max(if builtin.indirect {
+                        Severity::Medium
+                    } else {
+                        Severity::Info
+                    })
             },
             message: if builtin.obfuscated {
-                obfuscated_global_lookup_message(builtin.name())
+                obfuscated_global_lookup_message(builtin)
             } else if builtin.possible {
-                possible_dynamic_execution_message(builtin.name())
+                possible_dynamic_execution_message(builtin)
             } else {
-                dynamic_execution_message(builtin.name(), risk, builtin.indirect)
+                dynamic_execution_message(builtin, risk, builtin.indirect)
             },
             location: Location {
                 path: self.path.to_path_buf(),
@@ -348,10 +352,15 @@ impl DynamicCodeExecutionVisitor<'_> {
         self.suppress_non_escaping_references(callback);
         self.findings.push(Finding {
             rule_id: RULE_ID,
-            severity: if builtin.obfuscated { Severity::Critical } else { Severity::Medium },
+            severity: if builtin.obfuscated {
+                Severity::Critical
+            } else {
+                builtin.minimum_severity().max(Severity::Medium)
+            },
             message: format!(
-                "Protected call invokes builtin `{}` to compile dynamic Lua code. Review the origin and trust boundary of the supplied source.",
-                builtin.name()
+                "Protected call invokes builtin `{}` to perform {}. Review the origin and trust boundary of the supplied input.",
+                builtin.name(),
+                builtin.action()
             ),
             location: Location {
                 path: self.path.to_path_buf(),
@@ -367,6 +376,8 @@ enum DynamicBuiltin {
     Load,
     LoadString,
     DoFile,
+    OsExecute,
+    IoPopen,
 }
 
 impl DynamicBuiltin {
@@ -375,6 +386,29 @@ impl DynamicBuiltin {
             Self::Load => "load",
             Self::LoadString => "loadstring",
             Self::DoFile => "dofile",
+            Self::OsExecute => "os.execute",
+            Self::IoPopen => "io.popen",
+        }
+    }
+
+    fn action(self) -> &'static str {
+        match self {
+            Self::Load | Self::LoadString | Self::DoFile => "dynamic Lua code compilation",
+            Self::OsExecute | Self::IoPopen => "operating-system command execution",
+        }
+    }
+
+    fn minimum_severity(self) -> Severity {
+        match self {
+            Self::Load | Self::LoadString | Self::DoFile => Severity::Info,
+            Self::OsExecute | Self::IoPopen => Severity::High,
+        }
+    }
+
+    fn concealment_action(self) -> &'static str {
+        match self {
+            Self::Load | Self::LoadString | Self::DoFile => "dynamic Lua code execution",
+            Self::OsExecute | Self::IoPopen => "operating-system command execution",
         }
     }
 }
@@ -384,6 +418,28 @@ fn dynamic_builtin(target: &str) -> Option<DynamicBuiltin> {
         "load" => Some(DynamicBuiltin::Load),
         "loadstring" => Some(DynamicBuiltin::LoadString),
         "dofile" => Some(DynamicBuiltin::DoFile),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum BuiltinNamespace {
+    Os,
+    Io,
+}
+
+fn builtin_namespace(name: &str) -> Option<BuiltinNamespace> {
+    match name {
+        "os" => Some(BuiltinNamespace::Os),
+        "io" => Some(BuiltinNamespace::Io),
+        _ => None,
+    }
+}
+
+fn namespace_builtin(namespace: BuiltinNamespace, key: &str) -> Option<DynamicBuiltin> {
+    match (namespace, key) {
+        (BuiltinNamespace::Os, "execute") => Some(DynamicBuiltin::OsExecute),
+        (BuiltinNamespace::Io, "popen") => Some(DynamicBuiltin::IoPopen),
         _ => None,
     }
 }
@@ -400,6 +456,18 @@ impl BuiltinReference {
     fn name(self) -> &'static str {
         self.builtin.name()
     }
+
+    fn action(self) -> &'static str {
+        self.builtin.action()
+    }
+
+    fn minimum_severity(self) -> Severity {
+        self.builtin.minimum_severity()
+    }
+
+    fn concealment_action(self) -> &'static str {
+        self.builtin.concealment_action()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -410,6 +478,7 @@ enum Binding {
     HttpResponse,
     Environment,
     MaybeEnvironment,
+    Namespace(BuiltinNamespace),
     Shadow,
 }
 
@@ -421,6 +490,7 @@ impl Binding {
             | Self::HttpResponse
             | Self::Environment
             | Self::MaybeEnvironment
+            | Self::Namespace(_)
             | Self::Shadow => None,
         }
     }
@@ -693,6 +763,9 @@ impl BuiltinResolver {
         if matches!(name, "_G" | "_ENV") {
             return Some(Binding::Environment);
         }
+        if let Some(namespace) = builtin_namespace(name) {
+            return Some(Binding::Namespace(namespace));
+        }
         None
     }
 
@@ -705,19 +778,29 @@ impl BuiltinResolver {
 
     fn resolve_index(&self, value: Binding, key: String, obfuscated: bool) -> Option<Binding> {
         match value {
-            Binding::Environment => dynamic_builtin(&key).map(|builtin| {
-                Binding::Builtin(BuiltinReference {
-                    builtin,
-                    obfuscated,
-                    possible: false,
-                    indirect: true,
+            Binding::Environment => dynamic_builtin(&key)
+                .map(|builtin| {
+                    Binding::Builtin(BuiltinReference {
+                        builtin,
+                        obfuscated,
+                        possible: false,
+                        indirect: true,
+                    })
                 })
-            }),
+                .or_else(|| builtin_namespace(&key).map(Binding::Namespace)),
             Binding::MaybeEnvironment => dynamic_builtin(&key).map(|builtin| {
                 Binding::MaybeBuiltin(BuiltinReference {
                     builtin,
                     obfuscated,
                     possible: true,
+                    indirect: true,
+                })
+            }),
+            Binding::Namespace(namespace) => namespace_builtin(namespace, &key).map(|builtin| {
+                Binding::Builtin(BuiltinReference {
+                    builtin,
+                    obfuscated,
+                    possible: false,
                     indirect: true,
                 })
             }),
@@ -836,6 +919,7 @@ impl BuiltinResolver {
             | Binding::HttpResponse
             | Binding::Environment
             | Binding::MaybeEnvironment
+            | Binding::Namespace(_)
             | Binding::Shadow => None,
         })
     }
@@ -941,6 +1025,9 @@ fn merge_bindings(left: Binding, right: Binding) -> Binding {
             })
         }
         (Binding::Environment, Binding::Environment) => Binding::Environment,
+        (Binding::Namespace(left), Binding::Namespace(right)) if left == right => {
+            Binding::Namespace(left)
+        }
         (Binding::Environment, _)
         | (_, Binding::Environment)
         | (Binding::MaybeEnvironment, _)
@@ -956,7 +1043,7 @@ fn merge_bindings(left: Binding, right: Binding) -> Binding {
 }
 
 fn dynamic_execution_message(
-    target: &str,
+    builtin: BuiltinReference,
     risk: risk::DynamicExecutionRisk,
     indirect: bool,
 ) -> String {
@@ -966,20 +1053,25 @@ fn dynamic_execution_message(
         ""
     };
     format!(
-        "Call to builtin `{target}` performs dynamic Lua code compilation. {invocation}{}",
+        "Call to builtin `{}` performs {}. {invocation}{}",
+        builtin.name(),
+        builtin.action(),
         risk.reason()
     )
 }
 
-fn obfuscated_global_lookup_message(target: &str) -> String {
+fn obfuscated_global_lookup_message(builtin: BuiltinReference) -> String {
     format!(
-        "Obfuscated global lookup resolves builtin `{target}`. This pattern conceals dynamic Lua code execution."
+        "Obfuscated global lookup resolves builtin `{}`. This pattern conceals {}.",
+        builtin.name(),
+        builtin.concealment_action()
     )
 }
 
-fn possible_dynamic_execution_message(target: &str) -> String {
+fn possible_dynamic_execution_message(builtin: BuiltinReference) -> String {
     format!(
-        "Call may resolve to builtin `{target}` on one or more reachable control-flow paths. Review the supplied source and trust boundary."
+        "Call may resolve to builtin `{}` on one or more reachable control-flow paths. Review the supplied input and trust boundary.",
+        builtin.name()
     )
 }
 
@@ -991,8 +1083,6 @@ pub(super) fn first_call_arguments(call: &FunctionCall) -> Option<&FunctionArgs>
     })
 }
 
-/// Recognizes `_G[string.char(...)]` lookups for dynamic-execution builtins.
-/// The character codes are decoded from AST number literals rather than source text.
 pub(super) fn constant_string(expression: &Expression) -> Option<ConstantString> {
     constant_string_at_depth(expression, 0)
 }
@@ -1270,6 +1360,44 @@ mod tests {
 
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].severity, Severity::Medium);
+    }
+
+    #[test]
+    fn detects_os_execute_as_high_risk_command_execution() {
+        let findings = analyze("os.execute(command)");
+
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, Severity::High);
+        assert!(findings[0].message.contains("`os.execute`"));
+        assert!(findings[0].message.contains("operating-system command"));
+    }
+
+    #[test]
+    fn detects_io_popen_through_an_alias() {
+        let findings = analyze("local spawn = io.popen\nspawn(command)");
+
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, Severity::High);
+        assert!(findings[0].message.contains("`io.popen`"));
+    }
+
+    #[test]
+    fn detects_system_command_execution_through_global_environment() {
+        let findings = analyze("_G.os.execute(command)\n_ENV.io.popen(command)");
+
+        assert_eq!(findings.len(), 2);
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.severity == Severity::High)
+        );
+    }
+
+    #[test]
+    fn ignores_shadowed_system_command_namespace() {
+        let findings = analyze("local os = {}\nos.execute(command)");
+
+        assert!(findings.is_empty());
     }
 
     #[test]

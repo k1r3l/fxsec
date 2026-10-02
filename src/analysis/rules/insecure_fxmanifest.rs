@@ -10,8 +10,6 @@ use crate::analysis::{Finding, Location, Resource, Rule, RuleMetadata, Severity}
 
 const RULE_ID: &str = "FXSEC002";
 
-/// Detects server-side Lua sources that are unintentionally distributed to clients through
-/// the `files` manifest directive.
 pub struct InsecureFxmanifestRule;
 
 impl Rule for InsecureFxmanifestRule {

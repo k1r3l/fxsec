@@ -2,10 +2,6 @@ use std::path::{Path, PathBuf};
 
 use full_moon::ast::Ast;
 
-/// Parsed Lua files belonging to one scan target.
-///
-/// Today a scan root is one resource boundary. Keeping all parsed files here lets rules that need
-/// cross-file facts evolve without reparsing or reaching into the workspace layer.
 #[derive(Debug)]
 pub struct Resource {
     root: PathBuf,
@@ -40,7 +36,6 @@ impl Resource {
     }
 }
 
-/// A parsed `fxmanifest.lua` or legacy `__resource.lua` and its resource boundary.
 #[derive(Debug)]
 pub struct ResourceManifest {
     resource_root: PathBuf,

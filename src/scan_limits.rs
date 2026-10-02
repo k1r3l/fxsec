@@ -1,4 +1,3 @@
-/// Resource-wide budgets that keep untrusted Lua input from exhausting the scanner.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ScanLimits {
     pub max_file_bytes: usize,

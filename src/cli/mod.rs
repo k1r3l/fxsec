@@ -419,7 +419,7 @@ mod tests {
 
         assert_eq!(
             output,
-            "FXSEC001  dynamic-code-execution\n  Dynamic Lua code execution\n  Detects dynamic Lua compilation through load, loadstring, dofile, aliases, protected calls, and global environment lookups.\n  Severity: low-critical\n\nFXSEC002  insecure-fxmanifest-exposure\n  Server-side file exposed through fxmanifest\n  Detects server-side Lua paths declared in the client-distributed `files` fxmanifest directive.\n  Severity: low-high"
+            "FXSEC001  dynamic-code-execution\n  Dynamic Lua code execution\n  Detects dynamic Lua compilation and operating-system command execution through load, loadstring, dofile, os.execute, io.popen, aliases, protected calls, and global environment lookups.\n  Severity: low-critical\n\nFXSEC002  insecure-fxmanifest-exposure\n  Server-side file exposed through fxmanifest\n  Detects server-side Lua paths declared in the client-distributed `files` fxmanifest directive.\n  Severity: low-high"
         );
     }
 }
