@@ -211,18 +211,14 @@ fn manifest_finding(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        fs,
-        path::PathBuf,
-        time::{SystemTime, UNIX_EPOCH},
-    };
+    use std::path::PathBuf;
 
     use crate::{
-        analysis::{Resource, ResourceFile, ResourceManifest, Rule, Severity},
-        frontend::lua::parse_source,
+        analysis::{RuleRegistry, Severity},
+        workspace::run,
     };
 
-    use super::{ClientSecretLeakRule, detect_secret};
+    use super::detect_secret;
 
     #[test]
     fn detects_discord_webhooks_with_valid_identifier_and_token() {
@@ -246,59 +242,61 @@ mod tests {
     }
 
     #[test]
-    fn reports_a_credential_only_when_its_file_is_client_visible() {
-        let root = std::env::temp_dir().join(format!(
-            "fxsec-secret-rule-{}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("system time should be after epoch")
-                .as_nanos()
-        ));
-        fs::create_dir_all(&root).expect("temporary resource directory should be created");
-        let exposed = root.join("client.lua");
-        let server_only = root.join("server.lua");
-        fs::write(
-            &exposed,
-            "FIVEMANAGE_LOGS_API_KEY = 'a-real-fivemanage-token'",
-        )
-        .expect("client fixture should be written");
-        fs::write(
-            &server_only,
-            "FIVEMANAGE_LOGS_API_KEY = 'a-real-fivemanage-token'",
-        )
-        .expect("server fixture should be written");
+    fn reports_credentials_leaked_by_the_positive_fixture_resource() {
+        let root = fixture_path("positive/fxsec_secrets_test");
+        let report = run(&root, &RuleRegistry::with_default_rules())
+            .expect("positive secrets fixture should scan successfully");
+        let findings = report
+            .findings
+            .iter()
+            .filter(|finding| finding.rule_id == super::RULE_ID)
+            .collect::<Vec<_>>();
 
-        let ast = parse_source("client_script 'client.lua'\nserver_script 'server.lua'")
-            .expect("manifest should parse")
-            .ast;
-        let manifest = ResourceManifest::new(root.clone(), root.join("fxmanifest.lua"), ast);
-        let resource = Resource::new(root.clone(), Vec::new())
-            .with_manifests(vec![manifest])
-            .with_file_index(vec![
-                ResourceFile::new(exposed, "client.lua".to_owned(), 49),
-                ResourceFile::new(server_only, "server.lua".to_owned(), 49),
-            ]);
-
-        assert_eq!(resource.manifests()[0].model().client.len(), 1);
-        assert!(!resource.manifests()[0].model().server_only);
-        assert!(crate::analysis::manifest_glob_matches(
-            "client.lua",
-            "client.lua"
-        ));
+        assert_eq!(findings.len(), 3);
         assert!(
-            resource
-                .read_file_limited("client.lua", super::MAX_SECRET_FILE_BYTES)
-                .is_some()
+            findings
+                .iter()
+                .all(|finding| finding.severity == Severity::Critical)
         );
-        assert!(detect_secret("FIVEMANAGE_LOGS_API_KEY = 'a-real-fivemanage-token'").is_some());
-        let findings = ClientSecretLeakRule.analyze(&resource);
-        assert_eq!(findings.len(), 1);
-        assert_eq!(findings[0].severity, Severity::Critical);
-        assert_eq!(
-            findings[0].location.path,
-            PathBuf::from(root.join("client.lua"))
+        assert!(
+            findings
+                .iter()
+                .any(|finding| { finding.location.path.ends_with("client/telemetry.lua") })
         );
+        assert!(
+            findings
+                .iter()
+                .any(|finding| { finding.location.path.ends_with("shared/config.lua") })
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|finding| { finding.location.path.ends_with("web/runtime-config.js") })
+        );
+        assert!(
+            findings
+                .iter()
+                .all(|finding| !finding.location.path.ends_with("server/config.lua"))
+        );
+    }
 
-        fs::remove_dir_all(root).expect("temporary resource directory should be removed");
+    #[test]
+    fn ignores_credentials_in_the_server_only_fixture_resource() {
+        let root = fixture_path("negative/fxsec_secrets_server_only");
+        let report = run(&root, &RuleRegistry::with_default_rules())
+            .expect("server-only secrets fixture should scan successfully");
+
+        assert!(
+            report
+                .findings
+                .iter()
+                .all(|finding| finding.rule_id != super::RULE_ID)
+        );
+    }
+
+    fn fixture_path(path: &str) -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures")
+            .join(path)
     }
 }
