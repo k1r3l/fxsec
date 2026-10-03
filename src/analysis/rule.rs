@@ -24,6 +24,7 @@ impl RuleRegistry {
         let mut registry = Self::default();
         registry.register(super::rules::DynamicCodeExecutionRule);
         registry.register(super::rules::InsecureFxmanifestRule);
+        registry.register(super::rules::ClientSecretLeakRule);
         registry
     }
 

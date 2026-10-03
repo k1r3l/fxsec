@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -200,6 +201,58 @@ pub struct ManifestModel {
     pub data_files: Vec<ManifestEntry>,
     pub unresolved: Vec<ManifestEntry>,
     pub server_only: bool,
+}
+
+pub fn normalize_manifest_path(path: &str) -> String {
+    path.trim_start_matches("./").replace('\\', "/")
+}
+
+pub fn manifest_glob_matches(pattern: &str, path: &str) -> bool {
+    fn matches(
+        pattern: &[u8],
+        path: &[u8],
+        pattern_index: usize,
+        path_index: usize,
+        memo: &mut HashMap<(usize, usize), bool>,
+    ) -> bool {
+        if let Some(result) = memo.get(&(pattern_index, path_index)) {
+            return *result;
+        }
+        let result = if pattern_index == pattern.len() {
+            path_index == path.len()
+        } else if pattern[pattern_index] == b'*' {
+            if pattern.get(pattern_index + 1) == Some(&b'*') {
+                let next = pattern_index + 2;
+                if pattern.get(next) == Some(&b'/') {
+                    matches(pattern, path, next + 1, path_index, memo)
+                        || (path_index < path.len()
+                            && matches(pattern, path, pattern_index, path_index + 1, memo))
+                } else {
+                    (path_index..=path.len())
+                        .any(|next_path| matches(pattern, path, next, next_path, memo))
+                }
+            } else {
+                matches(pattern, path, pattern_index + 1, path_index, memo)
+                    || (path_index < path.len()
+                        && path[path_index] != b'/'
+                        && matches(pattern, path, pattern_index, path_index + 1, memo))
+            }
+        } else {
+            path_index < path.len()
+                && pattern[pattern_index] == path[path_index]
+                && matches(pattern, path, pattern_index + 1, path_index + 1, memo)
+        };
+        memo.insert((pattern_index, path_index), result);
+        result
+    }
+
+    matches(
+        normalize_manifest_path(pattern).as_bytes(),
+        path.as_bytes(),
+        0,
+        0,
+        &mut HashMap::new(),
+    )
 }
 
 impl ManifestModel {

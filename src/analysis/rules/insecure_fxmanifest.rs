@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::analysis::{
     Finding, Location, ManifestEntry, ManifestSection, Resource, Rule, RuleMetadata, Severity,
+    manifest_glob_matches,
 };
 
 const RULE_ID: &str = "FXSEC002";
@@ -14,8 +15,8 @@ impl Rule for InsecureFxmanifestRule {
             id: RULE_ID,
             slug: "insecure-fxmanifest-exposure",
             title: "Server-side file exposed through fxmanifest",
-            description: "Detects server-side files or secrets exposed through client-downloadable fxmanifest entries.",
-            severity: "info-critical",
+            description: "Detects server-side files exposed through client-downloadable fxmanifest entries.",
+            severity: "info-high",
         }
     }
 
@@ -27,8 +28,6 @@ impl Rule for InsecureFxmanifestRule {
             .collect()
     }
 }
-
-const MAX_SECRET_FILE_BYTES: usize = 1_048_576;
 
 fn analyze_manifest(
     resource: &Resource,
@@ -88,7 +87,6 @@ fn analyze_manifest(
                 }
             }
         }
-        findings.extend(secret_findings(resource, manifest, &client));
     }
 
     for entry in model.ui_pages.iter().chain(model.data_files.iter()) {
@@ -147,82 +145,13 @@ fn expand_entry(resource: &Resource, entry: &ManifestEntry) -> Vec<String> {
     if is_external_path(&entry.value) {
         return Vec::new();
     }
-    let pattern = normalize_manifest_path(&entry.value);
     resource
         .file_index()
         .iter()
         .map(|file| file.relative_path())
-        .filter(|path| glob_matches(&pattern, path))
+        .filter(|path| manifest_glob_matches(&entry.value, path))
         .map(ToOwned::to_owned)
         .collect()
-}
-
-fn secret_findings(
-    resource: &Resource,
-    manifest: &crate::analysis::ResourceManifest,
-    client: &HashMap<&ManifestEntry, Vec<String>>,
-) -> Vec<Finding> {
-    let mut entries_by_path = HashMap::new();
-    for (entry, paths) in client {
-        for path in paths {
-            entries_by_path.entry(path).or_insert(*entry);
-        }
-    }
-    entries_by_path
-        .into_iter()
-        .filter_map(|(path, entry)| {
-            let file = resource.file_index().iter().find(|file| file.relative_path() == path)?;
-            if file.size() > MAX_SECRET_FILE_BYTES as u64 {
-                return Some(finding(
-                    manifest,
-                    entry,
-                    Severity::Info,
-                    format!("Client-visible file `{path}` was not inspected for secrets because it exceeds the {MAX_SECRET_FILE_BYTES}-byte limit."),
-                ));
-            }
-            let bytes = resource.read_file_limited(&path, MAX_SECRET_FILE_BYTES)?;
-            let text = std::str::from_utf8(&bytes).ok()?;
-            let (line, column, kind) = find_secret(text)?;
-            Some(Finding {
-                rule_id: RULE_ID,
-                severity: Severity::Critical,
-                message: format!("Client-visible file `{path}` contains a likely {kind}. Move the secret to server-only configuration and rotate it."),
-                location: Location {
-                    path: file.path().to_path_buf(),
-                    line,
-                    column,
-                    end_line: None,
-                    end_column: None,
-                },
-            })
-        })
-        .collect()
-}
-
-fn find_secret(text: &str) -> Option<(usize, usize, &'static str)> {
-    const MARKERS: [(&str, &str); 5] = [
-        ("https://discord.com/api/webhooks/", "Discord webhook"),
-        ("https://discordapp.com/api/webhooks/", "Discord webhook"),
-        ("mysql://", "database connection string"),
-        ("postgres://", "database connection string"),
-        ("mongodb://", "database connection string"),
-    ];
-    for (line_index, line) in text.lines().enumerate() {
-        let lower = line.to_ascii_lowercase();
-        for (marker, kind) in MARKERS {
-            if let Some(column) = lower.find(marker) {
-                return Some((line_index + 1, column + 1, kind));
-            }
-        }
-        for marker in ["api_key", "apikey", "access_token", "client_secret"] {
-            if let Some(column) = lower.find(marker) {
-                if line[column..].contains('=') {
-                    return Some((line_index + 1, column + 1, "API credential"));
-                }
-            }
-        }
-    }
-    None
 }
 
 fn finding(
@@ -245,10 +174,6 @@ fn finding(
     }
 }
 
-fn normalize_manifest_path(path: &str) -> String {
-    path.trim_start_matches("./").replace('\\', "/")
-}
-
 fn is_external_path(path: &str) -> bool {
     path.starts_with('@') || path.contains("://")
 }
@@ -262,47 +187,6 @@ fn section_name(section: ManifestSection) -> &'static str {
         ManifestSection::UiPage => "ui_page",
         ManifestSection::DataFile => "data_file",
     }
-}
-
-fn glob_matches(pattern: &str, path: &str) -> bool {
-    fn matches(
-        pattern: &[u8],
-        path: &[u8],
-        p: usize,
-        s: usize,
-        memo: &mut HashMap<(usize, usize), bool>,
-    ) -> bool {
-        if let Some(result) = memo.get(&(p, s)) {
-            return *result;
-        }
-        let result = if p == pattern.len() {
-            s == path.len()
-        } else if pattern[p] == b'*' {
-            if pattern.get(p + 1) == Some(&b'*') {
-                let next = p + 2;
-                if pattern.get(next) == Some(&b'/') {
-                    matches(pattern, path, next + 1, s, memo)
-                        || (s < path.len() && matches(pattern, path, p, s + 1, memo))
-                } else {
-                    (s..=path.len()).any(|next_s| matches(pattern, path, next, next_s, memo))
-                }
-            } else {
-                matches(pattern, path, p + 1, s, memo)
-                    || (s < path.len() && path[s] != b'/' && matches(pattern, path, p, s + 1, memo))
-            }
-        } else {
-            s < path.len() && pattern[p] == path[s] && matches(pattern, path, p + 1, s + 1, memo)
-        };
-        memo.insert((p, s), result);
-        result
-    }
-    matches(
-        pattern.as_bytes(),
-        path.as_bytes(),
-        0,
-        0,
-        &mut HashMap::new(),
-    )
 }
 
 fn looks_like_server_path(path: &str) -> bool {
@@ -448,14 +332,6 @@ mod tests {
         assert_eq!(manifest.model().data_files.len(), 1);
         assert_eq!(manifest.model().data_files[0].value, "metas/handling.meta");
         assert!(manifest.model().unresolved.is_empty());
-    }
-
-    #[test]
-    fn identifies_high_confidence_secret_markers_without_returning_the_secret() {
-        let secret = "https://discord.com/api/webhooks/123456/token-value";
-        let (_, _, kind) = super::find_secret(secret).expect("webhook should be detected");
-
-        assert_eq!(kind, "Discord webhook");
     }
 
     fn analyze_manifest_source<const N: usize>(
