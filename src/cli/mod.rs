@@ -292,13 +292,15 @@ fn report_as_json(report: &ScanReport) -> String {
         .iter()
         .map(|finding| {
             format!(
-                r#"{{"rule_id":{},"severity":{},"message":{},"location":{{"path":{},"line":{},"column":{}}}}}"#,
+                r#"{{"rule_id":{},"severity":{},"message":{},"location":{{"path":{},"line":{},"column":{},"end_line":{},"end_column":{}}}}}"#,
                 json_string(finding.rule_id),
                 json_string(finding.severity.as_str()),
                 json_string(&finding.message),
                 json_string(&finding.location.path.to_string_lossy()),
                 finding.location.line,
                 finding.location.column,
+                json_optional_usize(finding.location.end_line),
+                json_optional_usize(finding.location.end_column),
             )
         })
         .collect::<Vec<_>>()
@@ -331,14 +333,23 @@ fn report_as_sarif(report: &ScanReport, rules: &RuleRegistry) -> String {
         .findings
         .iter()
         .map(|finding| {
+            let region = match (finding.location.end_line, finding.location.end_column) {
+                (Some(end_line), Some(end_column)) => format!(
+                    r#""startLine":{},"startColumn":{},"endLine":{},"endColumn":{}"#,
+                    finding.location.line, finding.location.column, end_line, end_column
+                ),
+                _ => format!(
+                    r#""startLine":{},"startColumn":{}"#,
+                    finding.location.line, finding.location.column
+                ),
+            };
             format!(
-                r#"{{"ruleId":{},"level":{},"message":{{"text":{}}},"locations":[{{"physicalLocation":{{"artifactLocation":{{"uri":{}}},"region":{{"startLine":{},"startColumn":{}}}}}}}]}}"#,
+                r#"{{"ruleId":{},"level":{},"message":{{"text":{}}},"locations":[{{"physicalLocation":{{"artifactLocation":{{"uri":{}}},"region":{{{}}}}}}}]}}"#,
                 json_string(finding.rule_id),
                 json_string(sarif_level(finding.severity)),
                 json_string(&finding.message),
                 json_string(&finding.location.path.to_string_lossy().replace('\\', "/")),
-                finding.location.line,
-                finding.location.column,
+                region,
             )
         })
         .collect::<Vec<_>>()
@@ -368,6 +379,10 @@ fn sarif_level(severity: Severity) -> &'static str {
         Severity::Medium => "warning",
         Severity::High | Severity::Critical => "error",
     }
+}
+
+fn json_optional_usize(value: Option<usize>) -> String {
+    value.map_or_else(|| "null".to_owned(), |value| value.to_string())
 }
 
 fn json_string(value: &str) -> String {
@@ -419,7 +434,7 @@ mod tests {
 
         assert_eq!(
             output,
-            "FXSEC001  dynamic-code-execution\n  Dynamic Lua code execution\n  Detects dynamic Lua compilation and operating-system command execution through load, loadstring, dofile, os.execute, io.popen, aliases, protected calls, and global environment lookups.\n  Severity: low-critical\n\nFXSEC002  insecure-fxmanifest-exposure\n  Server-side file exposed through fxmanifest\n  Detects server-side Lua paths declared in the client-distributed `files` fxmanifest directive.\n  Severity: low-high"
+            "FXSEC001  dynamic-code-execution\n  Dynamic Lua code execution\n  Detects dynamic Lua compilation and operating-system command execution through load, loadstring, dofile, os.execute, io.popen, aliases, protected calls, and global environment lookups.\n  Severity: low-critical\n\nFXSEC002  insecure-fxmanifest-exposure\n  Server-side file exposed through fxmanifest\n  Detects server-side files or secrets exposed through client-downloadable fxmanifest entries.\n  Severity: info-critical"
         );
     }
 }

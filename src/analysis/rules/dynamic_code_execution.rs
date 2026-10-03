@@ -206,6 +206,8 @@ impl Visitor for DynamicCodeExecutionVisitor<'_> {
                 path: self.path.to_path_buf(),
                 line: position.line(),
                 column: position.character(),
+                end_line: None,
+                end_column: None,
             },
         });
     }
@@ -236,6 +238,8 @@ impl Visitor for DynamicCodeExecutionVisitor<'_> {
                         path: self.path.to_path_buf(),
                         line: position.line(),
                         column: position.character(),
+                        end_line: None,
+                        end_column: None,
                     },
                 });
             }
@@ -276,6 +280,8 @@ impl Visitor for DynamicCodeExecutionVisitor<'_> {
                 path: self.path.to_path_buf(),
                 line: position.line(),
                 column: position.character(),
+                end_line: None,
+                end_column: None,
             },
         });
     }
@@ -366,6 +372,8 @@ impl DynamicCodeExecutionVisitor<'_> {
                 path: self.path.to_path_buf(),
                 line: position.line(),
                 column: position.character(),
+                end_line: None,
+                end_column: None,
             },
         });
     }

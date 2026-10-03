@@ -1,4 +1,4 @@
-use super::{Finding, Resource};
+use super::{Finding, Resource, Workspace};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RuleMetadata {
@@ -31,10 +31,15 @@ impl RuleRegistry {
         self.rules.push(Box::new(rule));
     }
 
-    pub fn analyze(&self, resource: &Resource) -> Vec<Finding> {
+    pub fn analyze(&self, workspace: &Workspace) -> Vec<Finding> {
         self.rules
             .iter()
-            .flat_map(|rule| rule.analyze(resource))
+            .flat_map(|rule| {
+                workspace
+                    .resources()
+                    .iter()
+                    .flat_map(|resource| rule.analyze(resource))
+            })
             .collect()
     }
 

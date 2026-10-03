@@ -1,5 +1,4 @@
 use std::{
-    collections::HashSet,
     fs,
     path::{Path, PathBuf},
 };
@@ -8,7 +7,9 @@ use anyhow::{Result, bail};
 use walkdir::WalkDir;
 
 use crate::{
-    analysis::{Finding, Resource, ResourceManifest, RuleRegistry, SourceFile},
+    analysis::{
+        Finding, Resource, ResourceFile, ResourceManifest, RuleRegistry, SourceFile, Workspace,
+    },
     frontend::lua::parse_source_with_limits,
     scan_limits::ScanLimits,
 };
@@ -56,29 +57,58 @@ pub fn run_with_limits(
         parse_errors: Vec::new(),
         findings: Vec::new(),
     };
-    let mut files = Vec::new();
-    let mut manifests = Vec::new();
-    let mut resource_roots = HashSet::new();
+    let resource_roots = WalkDir::new(root)
+        .into_iter()
+        .filter_entry(|entry| !is_ignored_directory(entry.path()))
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_file() && is_resource_manifest(entry.path()))
+        .filter_map(|entry| entry.path().parent().map(Path::to_path_buf))
+        .collect::<Vec<_>>();
+
+    let mut resource_roots = resource_roots;
+    resource_roots.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
+    resource_roots.dedup();
+    report.resources_scanned = resource_roots.len();
+
+    let mut resource_files = (0..resource_roots.len())
+        .map(|_| Vec::new())
+        .collect::<Vec<_>>();
+    let mut file_indexes = (0..resource_roots.len())
+        .map(|_| Vec::new())
+        .collect::<Vec<_>>();
+    let mut manifests = (0..resource_roots.len()).map(|_| None).collect::<Vec<_>>();
+    let mut orphan_files = Vec::new();
 
     let walker = WalkDir::new(root)
         .into_iter()
         .filter_entry(|entry| !is_ignored_directory(entry.path()))
-        .filter_map(Result::ok);
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_file());
 
     for entry in walker {
         let path = entry.path();
-        if is_resource_manifest(path)
-            && let Some(parent) = path.parent()
-        {
-            resource_roots.insert(parent.to_path_buf());
+        let owner = resource_roots
+            .iter()
+            .position(|resource_root| path.starts_with(resource_root));
+        let metadata = entry.metadata()?;
+        if let Some(index) = owner {
+            let relative_path = path
+                .strip_prefix(&resource_roots[index])
+                .expect("resource owner is a path prefix")
+                .to_string_lossy()
+                .replace('\\', "/");
+            file_indexes[index].push(ResourceFile::new(
+                path.to_path_buf(),
+                relative_path,
+                metadata.len(),
+            ));
         }
+
         if path.extension().and_then(|extension| extension.to_str()) != Some("lua") {
             continue;
         }
-
         report.files_scanned += 1;
-        let file_size = entry.metadata()?.len();
-        if file_size > limits.max_file_bytes as u64 {
+        if metadata.len() > limits.max_file_bytes as u64 {
             report.parse_errors.push(FileError {
                 path: path.to_path_buf(),
                 errors: vec![format!(
@@ -88,20 +118,23 @@ pub fn run_with_limits(
             });
             continue;
         }
+
         let source = fs::read_to_string(path)?;
         match parse_source_with_limits(&source, limits) {
             Ok(parsed) => {
                 report.files_parsed += 1;
-                if is_resource_manifest(path)
-                    && let Some(resource_root) = path.parent()
-                {
-                    manifests.push(ResourceManifest::new(
-                        resource_root.to_path_buf(),
-                        path.to_path_buf(),
-                        parsed.ast.clone(),
-                    ));
+                if let Some(index) = owner {
+                    if is_resource_manifest(path) {
+                        manifests[index] = Some(ResourceManifest::new(
+                            resource_roots[index].clone(),
+                            path.to_path_buf(),
+                            parsed.ast.clone(),
+                        ));
+                    }
+                    resource_files[index].push(SourceFile::new(path.to_path_buf(), parsed.ast));
+                } else {
+                    orphan_files.push(SourceFile::new(path.to_path_buf(), parsed.ast));
                 }
-                files.push(SourceFile::new(path.to_path_buf(), parsed.ast));
             }
             Err(errors) => report.parse_errors.push(FileError {
                 path: path.to_path_buf(),
@@ -113,10 +146,21 @@ pub fn run_with_limits(
         }
     }
 
-    report.resources_scanned = resource_roots.len();
+    let mut resources = resource_roots
+        .into_iter()
+        .enumerate()
+        .map(|(index, resource_root)| {
+            Resource::new(resource_root, std::mem::take(&mut resource_files[index]))
+                .with_manifests(manifests[index].take().into_iter().collect())
+                .with_file_index(std::mem::take(&mut file_indexes[index]))
+        })
+        .collect::<Vec<_>>();
+    if !orphan_files.is_empty() {
+        resources.push(Resource::new(root.to_path_buf(), orphan_files));
+    }
 
-    let resource = Resource::new(root.to_path_buf(), files).with_manifests(manifests);
-    report.findings.extend(rules.analyze(&resource));
+    let workspace = Workspace::new(root.to_path_buf(), resources);
+    report.findings.extend(rules.analyze(&workspace));
 
     report.findings.sort_by(|left, right| {
         left.location

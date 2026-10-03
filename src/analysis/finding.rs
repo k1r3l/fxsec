@@ -26,6 +26,8 @@ pub struct Location {
     pub path: PathBuf,
     pub line: usize,
     pub column: usize,
+    pub end_line: Option<usize>,
+    pub end_column: Option<usize>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
