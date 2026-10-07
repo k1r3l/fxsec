@@ -52,6 +52,7 @@ impl Resource {
 
     pub fn with_manifests(mut self, manifests: Vec<ResourceManifest>) -> Self {
         self.manifests = manifests;
+        self.classify_source_files();
         self
     }
 
@@ -84,6 +85,14 @@ impl Resource {
         fs::read(file.path())
             .ok()
             .filter(|contents| contents.len() <= max_bytes)
+    }
+
+    fn classify_source_files(&mut self) {
+        let root = &self.root;
+        let manifests = &self.manifests;
+        for source in &mut self.files {
+            source.execution_side = classify_execution_side(root, manifests, source.path());
+        }
     }
 }
 
@@ -126,11 +135,16 @@ impl ResourceManifest {
 pub struct SourceFile {
     path: PathBuf,
     ast: Ast,
+    execution_side: ExecutionSide,
 }
 
 impl SourceFile {
     pub fn new(path: PathBuf, ast: Ast) -> Self {
-        Self { path, ast }
+        Self {
+            path,
+            ast,
+            execution_side: ExecutionSide::Unknown,
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -140,6 +154,68 @@ impl SourceFile {
     pub fn ast(&self) -> &Ast {
         &self.ast
     }
+
+    pub fn execution_side(&self) -> ExecutionSide {
+        self.execution_side
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ExecutionSide {
+    Client,
+    Server,
+    Shared,
+    #[default]
+    Unknown,
+}
+
+fn classify_execution_side(
+    resource_root: &Path,
+    manifests: &[ResourceManifest],
+    source_path: &Path,
+) -> ExecutionSide {
+    if is_resource_manifest_path(source_path) {
+        return ExecutionSide::Unknown;
+    }
+    let Ok(relative_path) = source_path.strip_prefix(resource_root) else {
+        return ExecutionSide::Unknown;
+    };
+    let relative_path = normalize_manifest_path(&relative_path.to_string_lossy());
+
+    if manifests
+        .iter()
+        .any(|manifest| manifest_entries_match(&manifest.model().shared, &relative_path))
+    {
+        return ExecutionSide::Shared;
+    }
+    if manifests
+        .iter()
+        .any(|manifest| manifest_entries_match(&manifest.model().server, &relative_path))
+    {
+        return ExecutionSide::Server;
+    }
+    if manifests
+        .iter()
+        .any(|manifest| manifest_entries_match(&manifest.model().client, &relative_path))
+    {
+        return ExecutionSide::Client;
+    }
+    ExecutionSide::Unknown
+}
+
+fn manifest_entries_match(entries: &[ManifestEntry], relative_path: &str) -> bool {
+    entries.iter().any(|entry| {
+        !entry.value.starts_with('@')
+            && !entry.value.contains("://")
+            && manifest_glob_matches(&entry.value, relative_path)
+    })
+}
+
+fn is_resource_manifest_path(path: &Path) -> bool {
+    matches!(
+        path.file_name().and_then(|name| name.to_str()),
+        Some("fxmanifest.lua" | "__resource.lua")
+    )
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -424,5 +500,105 @@ fn manifest_expressions(arguments: &FunctionArgs) -> Vec<&Expression> {
             .collect(),
         FunctionArgs::Parentheses { arguments, .. } => arguments.iter().collect(),
         _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use crate::frontend::lua::parse_source;
+
+    use super::{ExecutionSide, Resource, ResourceManifest, SourceFile};
+
+    #[test]
+    fn classifies_declared_sources_once_with_safe_precedence() {
+        let root = PathBuf::from("fixture");
+        let manifest = manifest(
+            &root,
+            "fxmanifest.lua",
+            r#"
+                server_scripts { 'server/*.lua', 'overlap.lua' }
+                client_scripts { 'client/*.lua', 'overlap.lua' }
+                shared_scripts { 'shared/*.lua', 'overlap.lua' }
+            "#,
+        );
+        let resource = Resource::new(
+            root.clone(),
+            [
+                "server/main.lua",
+                "client/main.lua",
+                "shared/common.lua",
+                "overlap.lua",
+                "undeclared.lua",
+                "fxmanifest.lua",
+            ]
+            .into_iter()
+            .map(|path| source_file(&root, path))
+            .collect(),
+        )
+        .with_manifests(vec![manifest]);
+
+        assert_side(&resource, "server/main.lua", ExecutionSide::Server);
+        assert_side(&resource, "client/main.lua", ExecutionSide::Client);
+        assert_side(&resource, "shared/common.lua", ExecutionSide::Shared);
+        assert_side(&resource, "overlap.lua", ExecutionSide::Shared);
+        assert_side(&resource, "undeclared.lua", ExecutionSide::Unknown);
+        assert_side(&resource, "fxmanifest.lua", ExecutionSide::Unknown);
+    }
+
+    #[test]
+    fn classifies_legacy_manifest_sources() {
+        let root = PathBuf::from("legacy_fixture");
+        let manifest = manifest(
+            &root,
+            "__resource.lua",
+            "server_script 'server.lua'\nclient_script 'client.lua'\nshared_script 'shared.lua'",
+        );
+        let resource = Resource::new(
+            root.clone(),
+            ["server.lua", "client.lua", "shared.lua", "__resource.lua"]
+                .into_iter()
+                .map(|path| source_file(&root, path))
+                .collect(),
+        )
+        .with_manifests(vec![manifest]);
+
+        assert_side(&resource, "server.lua", ExecutionSide::Server);
+        assert_side(&resource, "client.lua", ExecutionSide::Client);
+        assert_side(&resource, "shared.lua", ExecutionSide::Shared);
+        assert_side(&resource, "__resource.lua", ExecutionSide::Unknown);
+    }
+
+    fn manifest(root: &std::path::Path, name: &str, source: &str) -> ResourceManifest {
+        ResourceManifest::new(
+            root.to_path_buf(),
+            root.join(name),
+            parse_source(source)
+                .expect("test manifest should parse")
+                .ast,
+        )
+    }
+
+    fn source_file(root: &std::path::Path, path: &str) -> SourceFile {
+        SourceFile::new(
+            root.join(path),
+            parse_source("")
+                .expect("empty test source should parse")
+                .ast,
+        )
+    }
+
+    fn assert_side(resource: &Resource, path: &str, expected: ExecutionSide) {
+        let source = resource
+            .files()
+            .iter()
+            .find(|source| source.path().ends_with(path))
+            .expect("test source should exist");
+        assert_eq!(
+            source.execution_side(),
+            expected,
+            "unexpected side for {path}"
+        );
     }
 }
