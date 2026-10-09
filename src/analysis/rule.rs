@@ -25,6 +25,7 @@ impl RuleRegistry {
         registry.register(super::rules::DynamicCodeExecutionRule);
         registry.register(super::rules::InsecureFxmanifestRule);
         registry.register(super::rules::ClientSecretLeakRule);
+        registry.register(super::rules::InsecureNetworkEventRule);
         registry
     }
 

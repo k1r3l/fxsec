@@ -1,5 +1,5 @@
 use full_moon::{
-    ast::{BinOp, Expression},
+    ast::{BinOp, Call, Expression, FunctionArgs, FunctionCall, Prefix, Suffix},
     tokenizer::{TokenReference, TokenType},
 };
 
@@ -40,6 +40,59 @@ pub fn constant_string_token(token: &TokenReference) -> Option<String> {
         return None;
     };
     decode_lua_string(&literal.to_string())
+}
+
+/// Returns the statically-known dotted target of a direct Lua call.
+/// Dynamic indexing and chained invocations intentionally remain unresolved.
+pub fn static_call_target(call: &FunctionCall) -> Option<String> {
+    let Prefix::Name(name) = call.prefix() else {
+        return None;
+    };
+    let mut target = name.token().to_string();
+    for suffix in call.suffixes() {
+        match suffix {
+            Suffix::Index(full_moon::ast::Index::Dot { name, .. }) => {
+                target.push('.');
+                target.push_str(&name.token().to_string());
+            }
+            Suffix::Call(_) => return Some(target),
+            Suffix::Index(_) => return None,
+            #[allow(unreachable_patterns)]
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Returns the expressions supplied to the first parenthesized call.
+/// Lua's single-string shorthand has no expression node and is handled by
+/// [`call_string_argument`].
+pub fn call_arguments(call: &FunctionCall) -> Vec<&Expression> {
+    first_call_arguments(call)
+        .and_then(|arguments| match arguments {
+            FunctionArgs::Parentheses { arguments, .. } => Some(arguments.iter().collect()),
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+/// Resolves a constant string call argument, including Lua's string-call shorthand.
+pub fn call_string_argument(call: &FunctionCall, index: usize) -> Option<String> {
+    match first_call_arguments(call)? {
+        FunctionArgs::String(token) if index == 0 => constant_string_token(token),
+        FunctionArgs::Parentheses { arguments, .. } => {
+            constant_string(arguments.iter().nth(index)?)
+        }
+        _ => None,
+    }
+}
+
+fn first_call_arguments(call: &FunctionCall) -> Option<&FunctionArgs> {
+    call.suffixes().find_map(|suffix| match suffix {
+        Suffix::Call(Call::AnonymousCall(arguments)) => Some(arguments),
+        Suffix::Call(Call::MethodCall(_)) => None,
+        _ => None,
+    })
 }
 
 pub fn decode_lua_string(raw: &str) -> Option<String> {
