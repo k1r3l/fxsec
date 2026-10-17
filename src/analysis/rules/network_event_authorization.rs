@@ -1,3 +1,4 @@
+mod flow;
 mod model;
 
 use crate::analysis::{Finding, Location, Resource, Rule, RuleMetadata, Severity};
@@ -21,7 +22,8 @@ impl Rule for InsecureNetworkEventRule {
 
     fn analyze(&self, resource: &Resource) -> Vec<Finding> {
         let model = EventModel::from_resource(resource);
-        model
+        let mut findings = flow::analyze(&model);
+        findings.extend(model
             .local_handlers()
             .iter()
             .map(|handler| Finding {
@@ -39,7 +41,8 @@ impl Rule for InsecureNetworkEventRule {
                     end_column: None,
                 },
             })
-            .collect()
+        );
+        findings
     }
 }
 
@@ -155,7 +158,7 @@ mod tests {
     fn reports_unregistered_handlers_as_low_confidence_local_only() {
         let resource = resource_with_source(
             "server/events.lua",
-            "AddEventHandler('local:event', function(amount) end)",
+            "AddEventHandler('local:event', function(amount) exports.qbx_core:AddMoney(source, 'cash', amount) end)",
             ExecutionSide::Server,
         );
         let findings = InsecureNetworkEventRule.analyze(&resource);
@@ -167,6 +170,25 @@ mod tests {
     }
 
     #[test]
+    fn trusts_callback_source_but_not_callback_payload() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                lib.callback.register('pay', function(source, amount)
+                    exports.qbx_core:AddMoney(source, 'cash', amount)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, crate::analysis::Severity::Critical);
+        assert!(findings[0].message.contains("[client-value-to-sink]"));
+    }
+
+    #[test]
     fn ignores_client_only_event_registrations() {
         let resource = resource_with_source(
             "client/events.lua",
@@ -175,6 +197,75 @@ mod tests {
         );
 
         assert!(InsecureNetworkEventRule.analyze(&resource).is_empty());
+    }
+
+    #[test]
+    fn reports_client_value_and_identity_at_a_money_sink() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('pay', function(target, amount)
+                    local total = amount * 2
+                    exports.qbx_core:AddMoney(target, 'cash', total)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+
+        assert_eq!(findings.len(), 2);
+        assert!(findings.iter().any(|finding| {
+            finding.severity == crate::analysis::Severity::Critical
+                && finding.message.contains("[client-value-to-sink]")
+        }));
+        assert!(findings.iter().any(|finding| {
+            finding.severity == crate::analysis::Severity::High
+                && finding.message.contains("[client-identity]")
+        }));
+        assert!(findings.iter().all(|finding| finding.location.line == 4));
+    }
+
+    #[test]
+    fn reports_direct_command_sql_http_and_file_sinks() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('unsafe', function(plate, command, url, path, contents)
+                    local query = 'SELECT * FROM players WHERE plate = ' .. plate
+                    MySQL.query.await(query)
+                    ExecuteCommand(command)
+                    PerformHttpRequest(url, function() end)
+                    SaveResourceFile(GetCurrentResourceName(), path, contents, -1)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        let categories = findings
+            .iter()
+            .map(|finding| finding.message.as_str())
+            .collect::<Vec<_>>();
+
+        assert!(categories.iter().any(|message| message.contains("[sqli]")));
+        assert!(
+            categories
+                .iter()
+                .any(|message| message.contains("[client-controlled-command]"))
+        );
+        assert!(
+            categories
+                .iter()
+                .any(|message| message.contains("[client-controlled-url]"))
+        );
+        assert_eq!(
+            categories
+                .iter()
+                .filter(|message| message.contains("[client-controlled-file-path]"))
+                .count(),
+            2
+        );
     }
 
     fn resource_with_source(path: &str, source: &str, side: ExecutionSide) -> Resource {
