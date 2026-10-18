@@ -23,10 +23,8 @@ impl Rule for InsecureNetworkEventRule {
     fn analyze(&self, resource: &Resource) -> Vec<Finding> {
         let model = EventModel::from_resource(resource);
         let mut findings = flow::analyze(&model);
-        findings.extend(model
-            .local_handlers()
-            .iter()
-            .map(|handler| Finding {
+        if model.is_complete() {
+            findings.extend(model.local_handlers().iter().map(|handler| Finding {
                 rule_id: RULE_ID,
                 severity: Severity::Low,
                 message: format!(
@@ -40,8 +38,8 @@ impl Rule for InsecureNetworkEventRule {
                     end_line: None,
                     end_column: None,
                 },
-            })
-        );
+            }));
+        }
         findings
     }
 }
@@ -373,6 +371,21 @@ mod tests {
     }
 
     #[test]
+    fn nine_deep_static_local_chain_reaches_registration() {
+        let mut source = String::from(
+            "local function f9() RegisterNetEvent('deep:chain', function(value) end) end\n",
+        );
+        for index in (1..9).rev() {
+            source.push_str(&format!("local function f{index}() f{}() end\n", index + 1));
+        }
+        source.push_str("f1()\n");
+        let resource = resource_with_source("server/events.lua", &source, ExecutionSide::Server);
+        let model = super::model::EventModel::from_resource(&resource);
+
+        assert_eq!(model.handlers().len(), 1);
+    }
+
+    #[test]
     fn nested_same_named_functions_are_distinct_call_targets() {
         let resource = resource_with_source(
             "server/events.lua",
@@ -423,6 +436,19 @@ mod tests {
 
         assert!(!model.handlers().is_empty());
         assert!(model.handlers().len() < 6_000);
+    }
+
+    #[test]
+    fn exhausted_budget_does_not_claim_a_handler_is_local_only() {
+        let mut source = String::from("AddEventHandler('late:event', function(value) end)\n");
+        source.push_str(&"local ignored = 1\n".repeat(10_100));
+        source.push_str("RegisterNetEvent('late:event')\n");
+        let resource = resource_with_source("server/events.lua", &source, ExecutionSide::Server);
+        let model = super::model::EventModel::from_resource(&resource);
+
+        assert!(!model.is_complete());
+        assert_eq!(model.local_handlers().len(), 1);
+        assert!(InsecureNetworkEventRule.analyze(&resource).is_empty());
     }
 
     #[test]
@@ -739,6 +765,45 @@ mod tests {
                 .iter()
                 .all(|handler| handler.kind == HandlerKind::Callback)
         );
+    }
+
+    #[test]
+    fn locally_constant_bracket_key_resolves_callback_call_and_alias() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                local method = 'register'
+                lib.callback[method]('real:computed-call', function(source, value) end)
+                local callback = lib.callback[method]
+                callback('real:computed-alias', function(source, value) end)
+                local copied_method = method
+                lib.callback[copied_method]('real:copied-key', function(source, value) end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let model = super::model::EventModel::from_resource(&resource);
+
+        assert_eq!(model.handlers().len(), 3);
+    }
+
+    #[test]
+    fn shadowed_computed_key_does_not_resolve_to_native_callback() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                local method = 'register'
+                do
+                    local method = 'other'
+                    lib.callback[method]('fake:computed-shadow', function(source, value) end)
+                end
+                lib.callback[method]('real:computed-outer', function(source, value) end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let model = super::model::EventModel::from_resource(&resource);
+
+        assert_eq!(model.handlers().len(), 1);
+        assert_eq!(model.handlers()[0].event_name, "real:computed-outer");
     }
 
     #[test]
@@ -1148,6 +1213,86 @@ mod tests {
     }
 
     #[test]
+    fn literal_infinite_loops_without_break_make_later_registration_unreachable() {
+        for source in [
+            "while true do end\nRegisterNetEvent('unreachable:while', function(value) end)",
+            "repeat until false\nRegisterNetEvent('unreachable:repeat', function(value) end)",
+        ] {
+            let resource = resource_with_source("server/events.lua", source, ExecutionSide::Server);
+            let model = super::model::EventModel::from_resource(&resource);
+            assert!(model.handlers().is_empty());
+        }
+    }
+
+    #[test]
+    fn break_allows_code_after_a_literal_infinite_loop() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                while true do break end
+                RegisterNetEvent('reachable:after-break', function(value) end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let model = super::model::EventModel::from_resource(&resource);
+
+        assert_eq!(model.handlers().len(), 1);
+    }
+
+    #[test]
+    fn called_local_function_with_literal_infinite_loop_does_not_return() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                local function never_returns()
+                    while true do end
+                end
+                never_returns()
+                RegisterNetEvent('unreachable:caller', function(value) end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let model = super::model::EventModel::from_resource(&resource);
+
+        assert!(model.handlers().is_empty());
+    }
+
+    #[test]
+    fn scheduled_infinite_loop_does_not_block_top_level_registration() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                CreateThread(function() while true do end end)
+                RegisterNetEvent('reachable:after-thread', function(value) end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let model = super::model::EventModel::from_resource(&resource);
+
+        assert_eq!(model.handlers().len(), 1);
+    }
+
+    #[test]
+    fn possible_return_from_literal_loop_keeps_caller_reachable() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                local function maybe_returns()
+                    while true do
+                        if escape then return end
+                    end
+                end
+                maybe_returns()
+                RegisterNetEvent('possible:after-loop', function(value) end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let model = super::model::EventModel::from_resource(&resource);
+
+        assert_eq!(model.handlers().len(), 1);
+    }
+
+    #[test]
     fn numeric_loop_with_unknown_negative_step_may_register() {
         let resource = resource_with_source(
             "server/events.lua",
@@ -1181,6 +1326,60 @@ mod tests {
 
         assert!(model.handlers().is_empty());
         assert_eq!(model.local_handlers().len(), 1);
+    }
+
+    #[test]
+    fn second_numeric_iteration_uses_alias_bound_by_first() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                local register = function() end
+                for index = 1, 2 do
+                    register('second:iteration', function(value) end)
+                    register = RegisterNetEvent
+                end
+            "#,
+            ExecutionSide::Server,
+        );
+        let model = super::model::EventModel::from_resource(&resource);
+
+        assert_eq!(model.handlers().len(), 1);
+        assert_eq!(model.handlers()[0].event_name, "second:iteration");
+    }
+
+    #[test]
+    fn break_prevents_a_second_numeric_iteration() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                local register = function() end
+                for index = 1, 2 do
+                    register('fake:after-break', function(value) end)
+                    register = RegisterNetEvent
+                    break
+                end
+            "#,
+            ExecutionSide::Server,
+        );
+        let model = super::model::EventModel::from_resource(&resource);
+
+        assert!(model.handlers().is_empty());
+    }
+
+    #[test]
+    fn repeated_numeric_iterations_do_not_duplicate_one_registration_site() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                for index = 1, 3 do
+                    RegisterNetEvent('one:site', function(value) end)
+                end
+            "#,
+            ExecutionSide::Server,
+        );
+        let model = super::model::EventModel::from_resource(&resource);
+
+        assert_eq!(model.handlers().len(), 1);
     }
 
     #[test]

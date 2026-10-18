@@ -6,8 +6,8 @@ use std::{
 use full_moon::{
     ast::{
         Assignment, Block, Expression, FunctionBody, FunctionCall, FunctionDeclaration, GenericFor,
-        If, LocalAssignment, LocalFunction, NumericFor, Parameter, Prefix, Repeat, Return, Suffix,
-        UnOp, Var, While,
+        If, LastStmt, LocalAssignment, LocalFunction, NumericFor, Parameter, Prefix, Repeat,
+        Return, Suffix, UnOp, Var, While,
     },
     node::Node,
     visitors::{Visit, Visitor},
@@ -62,6 +62,7 @@ pub(crate) struct Handler {
 pub(crate) struct EventModel {
     handlers: Vec<Handler>,
     local_handlers: Vec<Handler>,
+    incomplete: bool,
 }
 
 impl EventModel {
@@ -72,6 +73,7 @@ impl EventModel {
             .map(|source| {
                 collector.path = source.path().to_path_buf();
                 collector.top_level_continues = true;
+                collector.top_level_diverges = false;
                 collector.visit_ast(source.ast());
                 SourceEvents {
                     path: source.path().to_path_buf(),
@@ -102,7 +104,10 @@ impl EventModel {
             })
             .collect::<Vec<_>>();
 
-        let mut model = Self::default();
+        let mut model = Self {
+            incomplete: collector.truncated,
+            ..Self::default()
+        };
         for source in source_events {
             for registration in source.registrations {
                 match registration {
@@ -197,6 +202,10 @@ impl EventModel {
     pub(crate) fn local_handlers(&self) -> &[Handler] {
         &self.local_handlers
     }
+
+    pub(crate) fn is_complete(&self) -> bool {
+        !self.incomplete
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -235,6 +244,7 @@ const REGISTRATION_SPECS: [RegistrationSpec; 4] = [
 ];
 
 const MAX_MODEL_WORK: usize = 10_000;
+const MAX_LOCAL_CALL_DEPTH: usize = 16;
 const NATIVE_ROOTS: [&str; 9] = [
     "RegisterNetEvent",
     "RegisterServerEvent",
@@ -362,6 +372,9 @@ struct EventCollector {
     execution_contexts: Vec<bool>,
     top_level_continues: bool,
     function_continues: Vec<bool>,
+    top_level_diverges: bool,
+    function_diverges: Vec<bool>,
+    diverging_bodies: HashSet<usize>,
     eager_bodies: HashSet<usize>,
     active_calls: HashSet<(usize, usize)>,
     call_bindings: HashMap<usize, Vec<Binding>>,
@@ -373,6 +386,7 @@ struct EventCollector {
     next_branch_id: usize,
     suppressed_if_depth: usize,
     work_units: usize,
+    truncated: bool,
     terminal_arms: Vec<TerminalExit>,
 }
 
@@ -405,13 +419,14 @@ enum RegistrationAlias {
     Handler,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct BranchState {
     scopes: Vec<HashMap<String, Binding>>,
     scope_ids: Vec<usize>,
     globals: HashMap<String, Binding>,
     invalidated_native_fields: HashSet<String>,
     continues: bool,
+    diverges: bool,
 }
 
 fn paths_compatible(left: &[(usize, usize)], right: &[(usize, usize)]) -> bool {
@@ -453,21 +468,39 @@ fn static_number(expression: &Expression) -> Option<f64> {
     }
 }
 
-fn numeric_for_is_empty(statement: &NumericFor) -> bool {
+fn numeric_for_iteration_count(statement: &NumericFor) -> Option<usize> {
     let (Some(start), Some(end)) = (
         static_number(statement.start()),
         static_number(statement.end()),
     ) else {
-        return false;
+        return None;
     };
     let step = match statement.step() {
-        Some(expression) => match static_number(expression) {
-            Some(step) => step,
-            None => return false,
-        },
+        Some(expression) => static_number(expression)?,
         None => 1.0,
     };
-    (step > 0.0 && start > end) || (step < 0.0 && start < end)
+    if !start.is_finite() || !end.is_finite() || !step.is_finite() || step == 0.0 {
+        return None;
+    }
+    let span = (end - start) / step;
+    if span < 0.0 {
+        Some(0)
+    } else {
+        Some((span.floor() + 1.0).min(4.0) as usize)
+    }
+}
+
+#[derive(Default)]
+struct BreakScanner {
+    found: bool,
+    returns: bool,
+}
+
+impl Visitor for BreakScanner {
+    fn visit_last_stmt(&mut self, statement: &LastStmt) {
+        self.found |= matches!(statement, LastStmt::Break(_));
+        self.returns |= matches!(statement, LastStmt::Return(_));
+    }
 }
 
 fn merge_bindings<'a>(
@@ -519,6 +552,7 @@ impl Visitor for EventCollector {
         let arguments = self.call_bindings.remove(&key).unwrap_or_default();
         self.execution_contexts.push(eager);
         self.function_continues.push(true);
+        self.function_diverges.push(false);
         self.push_scope();
         for (index, parameter) in body.parameters().iter().enumerate() {
             if let Parameter::Name(name) = parameter {
@@ -530,7 +564,7 @@ impl Visitor for EventCollector {
         }
     }
 
-    fn visit_function_body_end(&mut self, _: &FunctionBody) {
+    fn visit_function_body_end(&mut self, body: &FunctionBody) {
         if self.suppressed_if_depth > 0 {
             return;
         }
@@ -541,6 +575,14 @@ impl Visitor for EventCollector {
         let _ = self.scope_ids.pop();
         let _ = self.execution_contexts.pop();
         let _ = self.function_continues.pop();
+        let position = body.start_position().unwrap_or_default();
+        if self.function_diverges.pop() == Some(true)
+            && self
+                .active_calls
+                .contains(&(position.line(), position.character()))
+        {
+            self.diverging_bodies.insert(body as *const _ as usize);
+        }
     }
 
     fn visit_local_assignment(&mut self, assignment: &LocalAssignment) {
@@ -666,17 +708,7 @@ impl Visitor for EventCollector {
             .variables()
             .iter()
             .filter_map(|variable| {
-                variable_write_target(variable, &|expression| {
-                    constant_string(expression).or_else(|| {
-                        let Expression::Var(Var::Name(name)) = expression else {
-                            return None;
-                        };
-                        match self.resolve(&name.token().to_string())? {
-                            Binding::Constant(value) => Some(value.clone()),
-                            _ => None,
-                        }
-                    })
-                })
+                variable_write_target(variable, &|expression| self.static_field_key(expression))
             })
             .filter(|(target, dynamic)| *dynamic || target.contains('.'))
             .collect::<Vec<_>>();
@@ -710,7 +742,8 @@ impl Visitor for EventCollector {
         }
         self.mark_immediately_executed_callback(call);
         self.mark_immediately_invoked_function(call);
-        let Some(target) = event_call_target(call) else {
+        let Some(target) = event_call_target(call, &|expression| self.static_field_key(expression))
+        else {
             return;
         };
         if !target.contains('.')
@@ -873,7 +906,18 @@ impl Visitor for EventCollector {
         }
         statement.condition().visit(self);
         if self.consume_work() && static_truth(statement.condition()) != Some(false) {
-            self.visit_optional_loop_body(statement.block(), &[]);
+            self.visit_optional_loop_body(statement.block(), &[], 1, true);
+            if static_truth(statement.condition()) == Some(true) {
+                let mut breaks = BreakScanner::default();
+                statement.block().visit(&mut breaks);
+                if !breaks.found {
+                    let diverges = self.is_executing() && !breaks.returns;
+                    self.set_current_continues(false);
+                    if diverges {
+                        self.set_current_diverges(true);
+                    }
+                }
+            }
         }
         self.suppressed_if_depth = 1;
     }
@@ -897,10 +941,15 @@ impl Visitor for EventCollector {
         if let Some(step) = statement.step() {
             step.visit(self);
         }
-        if self.consume_work() && !numeric_for_is_empty(statement) {
+        let count = numeric_for_iteration_count(statement);
+        if self.consume_work() && count != Some(0) {
+            let mut breaks = BreakScanner::default();
+            statement.block().visit(&mut breaks);
             self.visit_optional_loop_body(
                 statement.block(),
                 &[statement.index_variable().token().to_string()],
+                if breaks.found { 1 } else { count.unwrap_or(1) },
+                count.is_none(),
             );
         }
         self.suppressed_if_depth = 1;
@@ -929,7 +978,7 @@ impl Visitor for EventCollector {
                 .iter()
                 .map(|name| name.token().to_string())
                 .collect::<Vec<_>>();
-            self.visit_optional_loop_body(statement.block(), &names);
+            self.visit_optional_loop_body(statement.block(), &names, 1, true);
         }
         self.suppressed_if_depth = 1;
     }
@@ -963,6 +1012,17 @@ impl Visitor for EventCollector {
             self.refresh_closed_captures();
             let _ = self.scopes.pop();
             let _ = self.scope_ids.pop();
+            if static_truth(statement.until()) == Some(false) {
+                let mut breaks = BreakScanner::default();
+                statement.block().visit(&mut breaks);
+                if !breaks.found {
+                    let diverges = self.is_executing() && !breaks.returns;
+                    self.set_current_continues(false);
+                    if diverges {
+                        self.set_current_diverges(true);
+                    }
+                }
+            }
         }
         self.suppressed_if_depth = 1;
     }
@@ -981,22 +1041,54 @@ impl Visitor for EventCollector {
             self.record_terminal_exit(statement);
         }
         self.set_current_continues(false);
+        self.set_current_diverges(false);
     }
 }
 
 impl EventCollector {
-    fn visit_optional_loop_body(&mut self, block: &Block, names: &[String]) {
+    fn static_field_key(&self, expression: &Expression) -> Option<String> {
+        constant_string(expression).or_else(|| {
+            let Expression::Var(Var::Name(name)) = expression else {
+                return None;
+            };
+            match self.resolve(&name.token().to_string())? {
+                Binding::Constant(value) => Some(value.clone()),
+                _ => None,
+            }
+        })
+    }
+
+    fn visit_optional_loop_body(
+        &mut self,
+        block: &Block,
+        names: &[String],
+        iterations: usize,
+        may_skip: bool,
+    ) {
         let baseline = self.branch_state();
-        self.push_scope();
-        for name in names {
-            self.bind_current(name.clone(), Binding::Unknown);
+        for _ in 0..iterations {
+            if !self.is_executing() || self.work_units >= MAX_MODEL_WORK {
+                break;
+            }
+            let before_iteration = self.branch_state();
+            self.push_scope();
+            for name in names {
+                self.bind_current(name.clone(), Binding::Unknown);
+            }
+            block.visit(self);
+            self.refresh_closed_captures();
+            let _ = self.scopes.pop();
+            let _ = self.scope_ids.pop();
+            if self.branch_state() == before_iteration {
+                break;
+            }
         }
-        block.visit(self);
-        self.refresh_closed_captures();
-        let _ = self.scopes.pop();
-        let _ = self.scope_ids.pop();
         let after_iteration = self.branch_state();
-        self.merge_branch_states(vec![baseline, after_iteration]);
+        self.merge_branch_states(if may_skip {
+            vec![baseline, after_iteration]
+        } else {
+            vec![after_iteration]
+        });
     }
 
     fn record_terminal_exit(&mut self, node: &impl Node) {
@@ -1010,6 +1102,7 @@ impl EventCollector {
 
     fn consume_work(&mut self) -> bool {
         if self.work_units >= MAX_MODEL_WORK {
+            self.truncated = true;
             return false;
         }
         self.work_units += 1;
@@ -1023,6 +1116,7 @@ impl EventCollector {
             globals: self.globals.clone(),
             invalidated_native_fields: self.invalidated_native_fields.clone(),
             continues: self.current_continues(),
+            diverges: self.current_diverges(),
         }
     }
 
@@ -1032,6 +1126,7 @@ impl EventCollector {
         self.globals = state.globals.clone();
         self.invalidated_native_fields = state.invalidated_native_fields.clone();
         self.set_current_continues(state.continues);
+        self.set_current_diverges(state.diverges);
     }
 
     fn merge_branch_states(&mut self, outcomes: Vec<BranchState>) {
@@ -1041,6 +1136,7 @@ impl EventCollector {
             .collect::<Vec<_>>();
         if continuing.is_empty() {
             self.set_current_continues(false);
+            self.set_current_diverges(outcomes.iter().all(|state| state.diverges));
             return;
         }
         let first = continuing[0];
@@ -1050,7 +1146,10 @@ impl EventCollector {
             .collect();
         self.globals = merge_bindings(continuing.iter().map(|state| &state.globals));
         for root in NATIVE_ROOTS {
-            if continuing.iter().any(|state| !state.globals.contains_key(root)) {
+            if continuing
+                .iter()
+                .any(|state| !state.globals.contains_key(root))
+            {
                 self.globals.remove(root);
             }
         }
@@ -1064,6 +1163,7 @@ impl EventCollector {
             .map(|target| (*target).to_owned())
             .collect();
         self.set_current_continues(true);
+        self.set_current_diverges(false);
     }
 
     fn binding_for_expression(&self, expression: &Expression) -> Binding {
@@ -1078,9 +1178,13 @@ impl EventCollector {
                 captured_scopes: self.scopes.clone(),
             });
         }
-        let Some(target) = static_value_target(expression) else {
+        let Some(target) = static_value_target(expression, &|key| self.static_field_key(key))
+        else {
             return Binding::Unknown;
         };
+        if let Some(Binding::Constant(value)) = self.resolve(&target) {
+            return Binding::Constant(value.clone());
+        }
         if let Some(Binding::RegistrationAlias(alias)) = self.resolve(&target) {
             return Binding::RegistrationAlias(*alias);
         }
@@ -1109,7 +1213,11 @@ impl EventCollector {
     ) {
         let position = function.body.start_position().unwrap_or_default();
         let id = (position.line(), position.character());
-        if self.active_calls.len() >= 8 || !self.active_calls.insert(id) {
+        if self.active_calls.len() >= MAX_LOCAL_CALL_DEPTH {
+            self.truncated = true;
+            return;
+        }
+        if !self.active_calls.insert(id) {
             return;
         }
         let arguments = call_arguments(call)
@@ -1143,6 +1251,7 @@ impl EventCollector {
             self.eager_bodies.insert(key);
             self.call_bindings.insert(key, arguments);
             body.visit(self);
+            let diverges = self.diverging_bodies.remove(&key);
             self.eager_bodies.remove(&key);
             let executed_scopes = std::mem::replace(&mut self.scopes, saved_scopes);
             self.scope_ids = saved_scope_ids;
@@ -1162,6 +1271,10 @@ impl EventCollector {
                 && current.body == function.body
             {
                 current.captured_scopes = function.captured_scopes;
+            }
+            if diverges {
+                self.set_current_continues(false);
+                self.set_current_diverges(true);
             }
         }
         self.active_calls.remove(&id);
@@ -1259,6 +1372,21 @@ impl EventCollector {
             *current = continues;
         } else {
             self.top_level_continues = continues;
+        }
+    }
+
+    fn current_diverges(&self) -> bool {
+        self.function_diverges
+            .last()
+            .copied()
+            .unwrap_or(self.top_level_diverges)
+    }
+
+    fn set_current_diverges(&mut self, diverges: bool) {
+        if let Some(current) = self.function_diverges.last_mut() {
+            *current = diverges;
+        } else {
+            self.top_level_diverges = diverges;
         }
     }
 
@@ -1434,7 +1562,8 @@ impl EventCollector {
     }
 
     fn mark_immediately_executed_callback(&mut self, call: &FunctionCall) {
-        let Some(target) = event_call_target(call) else {
+        let Some(target) = event_call_target(call, &|expression| self.static_field_key(expression))
+        else {
             return;
         };
         if !matches!(target.as_str(), "CreateThread" | "Citizen.CreateThread")
@@ -1482,14 +1611,21 @@ fn registration_alias_for_target(target: &str) -> Option<RegistrationAlias> {
     })
 }
 
-fn static_value_target(expression: &Expression) -> Option<String> {
+fn static_value_target(
+    expression: &Expression,
+    static_key: &impl Fn(&Expression) -> Option<String>,
+) -> Option<String> {
     let Expression::Var(variable) = expression else {
         return None;
     };
-    static_variable_target(variable)
+    let (target, dynamic) = variable_write_target(variable, static_key)?;
+    (!dynamic).then_some(target)
 }
 
-fn event_call_target(call: &FunctionCall) -> Option<String> {
+fn event_call_target(
+    call: &FunctionCall,
+    static_key: &impl Fn(&Expression) -> Option<String>,
+) -> Option<String> {
     let Prefix::Name(name) = call.prefix() else {
         return None;
     };
@@ -1502,7 +1638,7 @@ fn event_call_target(call: &FunctionCall) -> Option<String> {
             }
             Suffix::Index(full_moon::ast::Index::Brackets { expression, .. }) => {
                 target.push('.');
-                target.push_str(&constant_string(expression)?);
+                target.push_str(&static_key(expression)?);
             }
             Suffix::Call(_) => return Some(target),
             #[allow(unreachable_patterns)]
@@ -1510,11 +1646,6 @@ fn event_call_target(call: &FunctionCall) -> Option<String> {
         }
     }
     None
-}
-
-fn static_variable_target(variable: &Var) -> Option<String> {
-    let (target, dynamic) = variable_write_target(variable, &constant_string)?;
-    (!dynamic).then_some(target)
 }
 
 fn variable_write_target(
