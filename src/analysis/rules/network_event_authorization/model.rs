@@ -6,8 +6,8 @@ use std::{
 use full_moon::{
     ast::{
         Assignment, Block, Expression, FunctionBody, FunctionCall, FunctionDeclaration, GenericFor,
-        If, LastStmt, LocalAssignment, LocalFunction, NumericFor, Parameter, Prefix, Suffix, UnOp,
-        Var, While,
+        If, LocalAssignment, LocalFunction, NumericFor, Parameter, Prefix, Repeat, Return, Suffix,
+        UnOp, Var, While,
     },
     node::Node,
     visitors::{Visit, Visitor},
@@ -71,6 +71,7 @@ impl EventModel {
             .into_iter()
             .map(|source| {
                 collector.path = source.path().to_path_buf();
+                collector.top_level_continues = true;
                 collector.visit_ast(source.ast());
                 SourceEvents {
                     path: source.path().to_path_buf(),
@@ -158,7 +159,10 @@ impl EventModel {
                                     && (origin != &source.path
                                         || (paths_compatible(network_path, &path)
                                             && !terminal_arms.iter().any(|terminal| {
-                                                network_path.contains(&(terminal.id, terminal.arm))
+                                                terminal
+                                                    .path
+                                                    .iter()
+                                                    .all(|branch| network_path.contains(branch))
                                                     && (line, column)
                                                         > (terminal.end_line, terminal.end_column)
                                             })))
@@ -231,17 +235,37 @@ const REGISTRATION_SPECS: [RegistrationSpec; 4] = [
 ];
 
 const MAX_MODEL_WORK: usize = 10_000;
+const NATIVE_ROOTS: [&str; 9] = [
+    "RegisterNetEvent",
+    "RegisterServerEvent",
+    "AddEventHandler",
+    "lib",
+    "QBCore",
+    "Citizen",
+    "CreateThread",
+    "_G",
+    "_ENV",
+];
+const NATIVE_FIELD_PATHS: [&str; 8] = [
+    "lib",
+    "lib.callback",
+    "lib.callback.register",
+    "QBCore",
+    "QBCore.Functions",
+    "QBCore.Functions.CreateCallback",
+    "Citizen.CreateThread",
+    "CreateThread",
+];
 
 struct SourceEvents {
     path: PathBuf,
     registrations: Vec<Registration>,
-    terminal_arms: Vec<TerminalArm>,
+    terminal_arms: Vec<TerminalExit>,
 }
 
 #[derive(Clone)]
-struct TerminalArm {
-    id: usize,
-    arm: usize,
+struct TerminalExit {
+    path: Vec<(usize, usize)>,
     end_line: usize,
     end_column: usize,
 }
@@ -336,6 +360,8 @@ struct EventCollector {
     globals: HashMap<String, Binding>,
     invalidated_native_fields: HashSet<String>,
     execution_contexts: Vec<bool>,
+    top_level_continues: bool,
+    function_continues: Vec<bool>,
     eager_bodies: HashSet<usize>,
     active_calls: HashSet<(usize, usize)>,
     call_bindings: HashMap<usize, Vec<Binding>>,
@@ -347,12 +373,12 @@ struct EventCollector {
     next_branch_id: usize,
     suppressed_if_depth: usize,
     work_units: usize,
-    terminal_arms: Vec<TerminalArm>,
+    terminal_arms: Vec<TerminalExit>,
 }
 
 struct PendingAssignment {
     bindings: Vec<(String, Binding)>,
-    field_writes: Vec<String>,
+    field_writes: Vec<(String, bool)>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -385,6 +411,7 @@ struct BranchState {
     scope_ids: Vec<usize>,
     globals: HashMap<String, Binding>,
     invalidated_native_fields: HashSet<String>,
+    continues: bool,
 }
 
 fn paths_compatible(left: &[(usize, usize)], right: &[(usize, usize)]) -> bool {
@@ -393,6 +420,12 @@ fn paths_compatible(left: &[(usize, usize)], right: &[(usize, usize)]) -> bool {
             .iter()
             .all(|(other_id, other_arm)| id != other_id || arm == other_arm)
     })
+}
+
+fn field_invalidates_target(fields: &HashSet<String>, target: &str) -> bool {
+    fields
+        .iter()
+        .any(|field| target == field || target.starts_with(&format!("{field}.")))
 }
 
 fn static_truth(expression: &Expression) -> Option<bool> {
@@ -485,6 +518,7 @@ impl Visitor for EventCollector {
         let eager = self.eager_bodies.contains(&key);
         let arguments = self.call_bindings.remove(&key).unwrap_or_default();
         self.execution_contexts.push(eager);
+        self.function_continues.push(true);
         self.push_scope();
         for (index, parameter) in body.parameters().iter().enumerate() {
             if let Parameter::Name(name) = parameter {
@@ -506,6 +540,7 @@ impl Visitor for EventCollector {
         let _ = self.scopes.pop();
         let _ = self.scope_ids.pop();
         let _ = self.execution_contexts.pop();
+        let _ = self.function_continues.pop();
     }
 
     fn visit_local_assignment(&mut self, assignment: &LocalAssignment) {
@@ -630,8 +665,20 @@ impl Visitor for EventCollector {
         let field_writes = assignment
             .variables()
             .iter()
-            .filter_map(static_variable_target)
-            .filter(|target| target.contains('.'))
+            .filter_map(|variable| {
+                variable_write_target(variable, &|expression| {
+                    constant_string(expression).or_else(|| {
+                        let Expression::Var(Var::Name(name)) = expression else {
+                            return None;
+                        };
+                        match self.resolve(&name.token().to_string())? {
+                            Binding::Constant(value) => Some(value.clone()),
+                            _ => None,
+                        }
+                    })
+                })
+            })
+            .filter(|(target, dynamic)| *dynamic || target.contains('.'))
             .collect::<Vec<_>>();
         self.pending_assignments.push(PendingAssignment {
             bindings,
@@ -647,8 +694,12 @@ impl Visitor for EventCollector {
             for (name, binding) in pending.bindings {
                 self.assign(name, binding);
             }
-            for target in pending.field_writes {
-                self.mark_native_field_write(&target);
+            for (target, dynamic) in pending.field_writes {
+                if dynamic {
+                    self.mark_computed_field_write(&target);
+                } else {
+                    self.mark_native_field_write(&target);
+                }
             }
         }
     }
@@ -780,7 +831,6 @@ impl Visitor for EventCollector {
                 block.visit(self);
                 let _ = self.branch_path.pop();
                 outcomes.push(self.branch_state());
-                self.record_terminal_arm(statement, block, branch_id, arm_index);
             }
             if truth == Some(true) {
                 may_reach_next_arm = false;
@@ -794,12 +844,14 @@ impl Visitor for EventCollector {
                 block.visit(self);
                 let _ = self.branch_path.pop();
                 outcomes.push(self.branch_state());
-                self.record_terminal_arm(statement, block, branch_id, arm_index);
             } else {
                 outcomes.push(fallthrough);
             }
         }
         self.merge_branch_states(outcomes);
+        if !self.current_continues() && self.execution_contexts.is_empty() {
+            self.record_terminal_exit(statement);
+        }
         // The visitor will descend into this If again after this hook. The
         // branches were already visited with separate states above.
         self.suppressed_if_depth = 1;
@@ -887,6 +939,49 @@ impl Visitor for EventCollector {
             self.suppressed_if_depth -= 1;
         }
     }
+
+    fn visit_repeat(&mut self, statement: &Repeat) {
+        if self.suppressed_if_depth > 0 {
+            self.suppressed_if_depth += 1;
+            return;
+        }
+        if !self.is_executing() {
+            return;
+        }
+        if self.consume_work() {
+            // In Lua, locals declared in a repeat body remain visible to until.
+            self.push_scope();
+            for child in statement.block().stmts() {
+                child.visit(self);
+            }
+            if let Some(last) = statement.block().last_stmt() {
+                last.visit(self);
+            }
+            if self.is_executing() {
+                statement.until().visit(self);
+            }
+            self.refresh_closed_captures();
+            let _ = self.scopes.pop();
+            let _ = self.scope_ids.pop();
+        }
+        self.suppressed_if_depth = 1;
+    }
+
+    fn visit_repeat_end(&mut self, _: &Repeat) {
+        if self.suppressed_if_depth > 0 {
+            self.suppressed_if_depth -= 1;
+        }
+    }
+
+    fn visit_return_end(&mut self, statement: &Return) {
+        if self.suppressed_if_depth > 0 || !self.is_executing() {
+            return;
+        }
+        if self.execution_contexts.is_empty() {
+            self.record_terminal_exit(statement);
+        }
+        self.set_current_continues(false);
+    }
 }
 
 impl EventCollector {
@@ -904,18 +999,13 @@ impl EventCollector {
         self.merge_branch_states(vec![baseline, after_iteration]);
     }
 
-    fn record_terminal_arm(&mut self, statement: &If, block: &Block, id: usize, arm: usize) {
-        if self.execution_contexts.is_empty()
-            && matches!(block.last_stmt(), Some(LastStmt::Return(_)))
-        {
-            let end = statement.end_position().unwrap_or_default();
-            self.terminal_arms.push(TerminalArm {
-                id,
-                arm,
-                end_line: end.line(),
-                end_column: end.character(),
-            });
-        }
+    fn record_terminal_exit(&mut self, node: &impl Node) {
+        let end = node.end_position().unwrap_or_default();
+        self.terminal_arms.push(TerminalExit {
+            path: self.branch_path.clone(),
+            end_line: end.line(),
+            end_column: end.character(),
+        });
     }
 
     fn consume_work(&mut self) -> bool {
@@ -932,6 +1022,7 @@ impl EventCollector {
             scope_ids: self.scope_ids.clone(),
             globals: self.globals.clone(),
             invalidated_native_fields: self.invalidated_native_fields.clone(),
+            continues: self.current_continues(),
         }
     }
 
@@ -940,21 +1031,39 @@ impl EventCollector {
         self.scope_ids = state.scope_ids.clone();
         self.globals = state.globals.clone();
         self.invalidated_native_fields = state.invalidated_native_fields.clone();
+        self.set_current_continues(state.continues);
     }
 
     fn merge_branch_states(&mut self, outcomes: Vec<BranchState>) {
-        let Some(first) = outcomes.first() else {
+        let continuing = outcomes
+            .iter()
+            .filter(|state| state.continues)
+            .collect::<Vec<_>>();
+        if continuing.is_empty() {
+            self.set_current_continues(false);
             return;
-        };
+        }
+        let first = continuing[0];
         self.scope_ids = first.scope_ids.clone();
         self.scopes = (0..first.scopes.len())
-            .map(|index| merge_bindings(outcomes.iter().map(|state| &state.scopes[index])))
+            .map(|index| merge_bindings(continuing.iter().map(|state| &state.scopes[index])))
             .collect();
-        self.globals = merge_bindings(outcomes.iter().map(|state| &state.globals));
-        self.invalidated_native_fields = outcomes
+        self.globals = merge_bindings(continuing.iter().map(|state| &state.globals));
+        for root in NATIVE_ROOTS {
+            if continuing.iter().any(|state| !state.globals.contains_key(root)) {
+                self.globals.remove(root);
+            }
+        }
+        self.invalidated_native_fields = NATIVE_FIELD_PATHS
             .iter()
-            .flat_map(|state| state.invalidated_native_fields.iter().cloned())
+            .filter(|target| {
+                continuing
+                    .iter()
+                    .all(|state| field_invalidates_target(&state.invalidated_native_fields, target))
+            })
+            .map(|target| (*target).to_owned())
             .collect();
+        self.set_current_continues(true);
     }
 
     fn binding_for_expression(&self, expression: &Expression) -> Binding {
@@ -1135,16 +1244,28 @@ impl EventCollector {
     }
 
     fn is_executing(&self) -> bool {
-        self.execution_contexts.last().copied().unwrap_or(true)
+        self.execution_contexts.last().copied().unwrap_or(true) && self.current_continues()
+    }
+
+    fn current_continues(&self) -> bool {
+        self.function_continues
+            .last()
+            .copied()
+            .unwrap_or(self.top_level_continues)
+    }
+
+    fn set_current_continues(&mut self, continues: bool) {
+        if let Some(current) = self.function_continues.last_mut() {
+            *current = continues;
+        } else {
+            self.top_level_continues = continues;
+        }
     }
 
     fn native_target_is_unshadowed(&self, target: &str) -> bool {
         let root = target.split('.').next().unwrap_or(target);
         self.resolve(root).is_none()
-            && !self
-                .invalidated_native_fields
-                .iter()
-                .any(|field| target == field || target.starts_with(&format!("{field}.")))
+            && !field_invalidates_target(&self.invalidated_native_fields, target)
     }
 
     fn canonical_native_target(&self, target: &str) -> Option<String> {
@@ -1184,6 +1305,21 @@ impl EventCollector {
             || "Citizen.CreateThread".starts_with(&format!("{target}."));
         if is_known_target {
             self.invalidated_native_fields.insert(target);
+        }
+    }
+
+    fn mark_computed_field_write(&mut self, prefix: &str) {
+        if matches!(prefix, "_G" | "_ENV") {
+            if self.resolve(prefix).is_none() {
+                for root in ["RegisterNetEvent", "RegisterServerEvent", "AddEventHandler"] {
+                    self.globals.insert(root.to_owned(), Binding::Unknown);
+                }
+                for root in ["lib", "QBCore", "Citizen", "CreateThread"] {
+                    self.invalidated_native_fields.insert(root.to_owned());
+                }
+            }
+        } else {
+            self.mark_native_field_write(prefix);
         }
     }
 
@@ -1377,8 +1513,16 @@ fn event_call_target(call: &FunctionCall) -> Option<String> {
 }
 
 fn static_variable_target(variable: &Var) -> Option<String> {
+    let (target, dynamic) = variable_write_target(variable, &constant_string)?;
+    (!dynamic).then_some(target)
+}
+
+fn variable_write_target(
+    variable: &Var,
+    static_key: &impl Fn(&Expression) -> Option<String>,
+) -> Option<(String, bool)> {
     if let Var::Name(name) = variable {
-        return Some(name.token().to_string());
+        return Some((name.token().to_string(), false));
     }
     let Var::Expression(variable) = variable else {
         return None;
@@ -1394,15 +1538,18 @@ fn static_variable_target(variable: &Var) -> Option<String> {
                 target.push_str(&name.token().to_string());
             }
             Suffix::Index(full_moon::ast::Index::Brackets { expression, .. }) => {
+                let Some(key) = static_key(expression) else {
+                    return Some((target, true));
+                };
                 target.push('.');
-                target.push_str(&constant_string(expression)?);
+                target.push_str(&key);
             }
             Suffix::Call(_) => return None,
             #[allow(unreachable_patterns)]
             _ => return None,
         }
     }
-    Some(target)
+    Some((target, false))
 }
 
 struct HandlerContext {

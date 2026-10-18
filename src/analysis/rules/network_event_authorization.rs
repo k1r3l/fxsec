@@ -758,6 +758,72 @@ mod tests {
     }
 
     #[test]
+    fn computed_key_write_to_callback_table_invalidates_native_provenance() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                local key = 'register'
+                lib.callback[key] = function() end
+                lib.callback.register('fake:computed-write', function(source, value) end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let model = super::model::EventModel::from_resource(&resource);
+
+        assert!(model.handlers().is_empty());
+    }
+
+    #[test]
+    fn computed_key_write_on_shadowed_table_does_not_invalidate_global_native() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                do
+                    local lib = { callback = {} }
+                    local key = 'register'
+                    lib.callback[key] = function() end
+                end
+                lib.callback.register('real:computed-shadow', function(source, value) end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let model = super::model::EventModel::from_resource(&resource);
+
+        assert_eq!(model.handlers().len(), 1);
+    }
+
+    #[test]
+    fn known_distinct_computed_key_preserves_callback_native() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                local key = 'other'
+                lib.callback[key] = function() end
+                lib.callback.register('real:distinct-key', function(source, value) end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let model = super::model::EventModel::from_resource(&resource);
+
+        assert_eq!(model.handlers().len(), 1);
+    }
+
+    #[test]
+    fn unknown_global_environment_key_invalidates_native_provenance() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                _G[runtime_key] = function() end
+                RegisterNetEvent('fake:unknown-global', function(value) end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let model = super::model::EventModel::from_resource(&resource);
+
+        assert!(model.handlers().is_empty());
+    }
+
+    #[test]
     fn immediately_invoked_function_registration_is_reachable() {
         let resource = resource_with_source(
             "server/events.lua",
@@ -876,6 +942,101 @@ mod tests {
     }
 
     #[test]
+    fn registration_before_nested_return_does_not_expose_later_handler() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                if enabled then
+                    if ready then
+                        RegisterNetEvent('nested:return')
+                        return
+                    end
+                end
+                AddEventHandler('nested:return', function(value) end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let model = super::model::EventModel::from_resource(&resource);
+
+        assert!(model.handlers().is_empty());
+        assert_eq!(model.local_handlers().len(), 1);
+    }
+
+    #[test]
+    fn returned_branch_does_not_change_later_registration_provenance() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                if stop then
+                    RegisterNetEvent = function() end
+                    return
+                end
+                RegisterNetEvent('reachable:after-return', function(value) end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let model = super::model::EventModel::from_resource(&resource);
+
+        assert_eq!(model.handlers().len(), 1);
+        assert_eq!(model.handlers()[0].event_name, "reachable:after-return");
+    }
+
+    #[test]
+    fn registration_before_all_nested_return_paths_is_local_only_later() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                if enabled then
+                    RegisterNetEvent('all:return')
+                    if ready then return else return end
+                end
+                AddEventHandler('all:return', function(value) end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let model = super::model::EventModel::from_resource(&resource);
+
+        assert!(model.handlers().is_empty());
+        assert_eq!(model.local_handlers().len(), 1);
+    }
+
+    #[test]
+    fn return_inside_called_function_does_not_stop_caller_registration() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                local function stop_here() return end
+                stop_here()
+                RegisterNetEvent('caller:continues', function(value) end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let model = super::model::EventModel::from_resource(&resource);
+
+        assert_eq!(model.handlers().len(), 1);
+    }
+
+    #[test]
+    fn repeat_condition_uses_locals_from_its_body() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                repeat
+                    local RegisterNetEvent = function() end
+                until RegisterNetEvent('fake:repeat')
+                repeat
+                    local register = RegisterNetEvent
+                until register('real:repeat', function(value) end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let model = super::model::EventModel::from_resource(&resource);
+
+        assert_eq!(model.handlers().len(), 1);
+        assert_eq!(model.handlers()[0].event_name, "real:repeat");
+    }
+
+    #[test]
     fn branch_alias_writes_join_without_source_order_bias() {
         let resource = resource_with_source(
             "server/events.lua",
@@ -887,6 +1048,75 @@ mod tests {
                     register = RegisterNetEvent
                 end
                 register('uncertain:event', function(value) end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let model = super::model::EventModel::from_resource(&resource);
+
+        assert!(model.handlers().is_empty());
+    }
+
+    #[test]
+    fn conditional_callback_field_replacement_leaves_native_path_possible() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                if replace then lib.callback.register = function() end end
+                lib.callback.register('possible:callback', function(source, value) end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let model = super::model::EventModel::from_resource(&resource);
+
+        assert_eq!(model.handlers().len(), 1);
+        assert_eq!(model.handlers()[0].event_name, "possible:callback");
+    }
+
+    #[test]
+    fn callback_field_replaced_on_all_paths_stays_non_native() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                if replace then
+                    lib.callback.register = function() end
+                else
+                    lib.callback.register = function() end
+                end
+                lib.callback.register('fake:all-paths', function(source, value) end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let model = super::model::EventModel::from_resource(&resource);
+
+        assert!(model.handlers().is_empty());
+    }
+
+    #[test]
+    fn conditional_global_replacement_leaves_native_path_possible() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                if replace then RegisterNetEvent = function() end end
+                RegisterNetEvent('possible:network', function(value) end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let model = super::model::EventModel::from_resource(&resource);
+
+        assert_eq!(model.handlers().len(), 1);
+    }
+
+    #[test]
+    fn global_replaced_on_all_paths_stays_non_native() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                if replace then
+                    RegisterNetEvent = function() end
+                else
+                    RegisterNetEvent = function() end
+                end
+                RegisterNetEvent('fake:global-all-paths', function(value) end)
             "#,
             ExecutionSide::Server,
         );
