@@ -1,12 +1,14 @@
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use full_moon::{
     ast::{
-        Assignment, Call, Expression, Field, FunctionArgs, FunctionBody, FunctionCall,
-        LocalAssignment, Prefix, Suffix, Var,
+        Assignment, Block, Call, Expression, Field, FunctionArgs, FunctionBody, FunctionCall, If,
+        LastStmt, LocalAssignment, Prefix, Stmt, Suffix, Var,
     },
     node::Node,
-    visitors::{Visit, Visitor},
 };
 
 use crate::analysis::{Finding, Location, Severity};
@@ -40,6 +42,10 @@ impl ValueFact {
     fn is_client_controlled(self) -> bool {
         self == Self::ClientControlled
     }
+
+    fn is_bounded_client_value(self) -> bool {
+        self == Self::Bounded
+    }
 }
 
 pub(super) fn analyze(model: &EventModel) -> Vec<Finding> {
@@ -47,19 +53,36 @@ pub(super) fn analyze(model: &EventModel) -> Vec<Finding> {
 }
 
 fn analyze_handler(handler: &Handler) -> Vec<Finding> {
-    let mut visitor = FlowVisitor::new(&handler.path, &handler.body, handler);
-    handler.body.block().visit(&mut visitor);
+    let mut visitor = FlowVisitor::new(&handler.path, handler);
+    visitor.analyze_block(handler.body.block());
     visitor.findings
+}
+
+#[derive(Clone, Copy, Default)]
+struct Guards {
+    authorization: bool,
+    distance: bool,
+    cooldown: bool,
+    client_controlled: bool,
+}
+
+impl Guards {
+    fn reward_is_protected(self) -> bool {
+        self.authorization || (self.distance && self.cooldown)
+    }
 }
 
 struct FlowVisitor<'a> {
     path: &'a Path,
     facts: HashMap<String, ValueFact>,
+    helpers: &'a HashMap<String, FunctionBody>,
+    active_helpers: HashSet<String>,
+    guards: Guards,
     findings: Vec<Finding>,
 }
 
 impl<'a> FlowVisitor<'a> {
-    fn new(path: &'a Path, _: &'a FunctionBody, handler: &Handler) -> Self {
+    fn new(path: &'a Path, handler: &'a Handler) -> Self {
         let mut facts = HashMap::from([(String::from("source"), ValueFact::TrustedSource)]);
         for parameter in &handler.parameters {
             facts.insert(
@@ -74,6 +97,9 @@ impl<'a> FlowVisitor<'a> {
         Self {
             path,
             facts,
+            helpers: &handler.helpers,
+            active_helpers: HashSet::new(),
+            guards: Guards::default(),
             findings: Vec::new(),
         }
     }
@@ -110,6 +136,9 @@ impl<'a> FlowVisitor<'a> {
                 .facts
                 .get(&name.token().to_string())
                 .copied()
+                .or_else(|| {
+                    (name.token().to_string() == "Config").then_some(ValueFact::ServerDerived)
+                })
                 .unwrap_or(ValueFact::Unknown),
             Var::Expression(expression) => self
                 .facts
@@ -117,6 +146,10 @@ impl<'a> FlowVisitor<'a> {
                 .copied()
                 .or_else(|| {
                     variable_root_name(expression).and_then(|name| self.facts.get(&name).copied())
+                })
+                .or_else(|| {
+                    (variable_root_name(expression).as_deref() == Some("Config"))
+                        .then_some(ValueFact::ServerDerived)
                 })
                 .unwrap_or(ValueFact::Unknown),
             #[allow(unreachable_patterns)]
@@ -183,6 +216,21 @@ impl<'a> FlowVisitor<'a> {
         }
     }
 
+    fn report_bounded_client_argument(
+        &mut self,
+        call: &FunctionCall,
+        arguments: &[&Expression],
+        index: usize,
+        detail: &str,
+    ) {
+        if arguments
+            .get(index)
+            .is_some_and(|argument| self.fact(argument).is_bounded_client_value())
+        {
+            self.report(call, Severity::Medium, "client-value-to-sink", detail);
+        }
+    }
+
     fn inspect_sink(&mut self, call: &FunctionCall) {
         let Some(target) = call_target(call) else {
             return;
@@ -203,6 +251,12 @@ impl<'a> FlowVisitor<'a> {
                 "client-value-to-sink",
                 "Client-controlled value reaches a money operation.",
             );
+            self.report_bounded_client_argument(
+                call,
+                &arguments,
+                value,
+                "A range-limited client value reaches a money operation.",
+            );
             if recipient != usize::MAX {
                 self.report_client_argument(
                     call,
@@ -212,6 +266,17 @@ impl<'a> FlowVisitor<'a> {
                     "client-identity",
                     "Client-controlled identity reaches a money operation.",
                 );
+            }
+            if target.ends_with(".AddMoney")
+                && !arguments
+                    .get(value)
+                    .is_some_and(|argument| self.fact(argument).is_client_controlled())
+                && (recipient == usize::MAX
+                    || !arguments
+                        .get(recipient)
+                        .is_some_and(|argument| self.fact(argument).is_client_controlled()))
+            {
+                self.report_reward_or_bad_guard(call, arguments.get(value).copied());
             }
             return;
         }
@@ -240,6 +305,38 @@ impl<'a> FlowVisitor<'a> {
                 Severity::High,
                 "client-identity",
                 "Client-controlled identity reaches an inventory operation.",
+            );
+            if target.ends_with(".AddItem")
+                && !arguments
+                    .iter()
+                    .take(3)
+                    .any(|argument| self.fact(argument).is_client_controlled())
+            {
+                self.report_protected_inventory_operation(call, arguments.get(1).copied());
+            }
+            return;
+        }
+
+        if target == "DropPlayer" && !self.guards.authorization {
+            let severity = if self.guards.client_controlled
+                || arguments
+                    .first()
+                    .is_some_and(|argument| self.fact(argument).is_client_controlled())
+            {
+                Severity::High
+            } else {
+                Severity::Medium
+            };
+            let category = if self.guards.client_controlled {
+                "guard-on-client-data"
+            } else {
+                "missing-authorization"
+            };
+            self.report(
+                call,
+                severity,
+                category,
+                "Sensitive player moderation operation lacks a server-side authorization guard.",
             );
             return;
         }
@@ -294,10 +391,73 @@ impl<'a> FlowVisitor<'a> {
             _ => {}
         }
     }
+
+    fn report_reward_or_bad_guard(&mut self, call: &FunctionCall, amount: Option<&Expression>) {
+        if self.guards.client_controlled {
+            self.report(
+                call,
+                Severity::High,
+                "guard-on-client-data",
+                "A client-controlled condition is used as the only guard for a protected reward.",
+            );
+        } else if amount.is_some_and(is_numeric_literal) && !self.guards.reward_is_protected() {
+            self.report(
+                call,
+                Severity::Medium,
+                "unguarded-reward",
+                "A fixed server reward is reachable without an authorization, distance, and cooldown guard.",
+            );
+        }
+    }
+
+    fn report_protected_inventory_operation(
+        &mut self,
+        call: &FunctionCall,
+        item: Option<&Expression>,
+    ) {
+        let is_weapon = item.is_some_and(|item| item.to_string().contains("weapon_"));
+        if self.guards.client_controlled {
+            self.report(
+                call,
+                Severity::High,
+                "guard-on-client-data",
+                "A client-controlled condition is used as the only guard for a protected inventory operation.",
+            );
+        } else if is_weapon && !self.guards.authorization {
+            self.report(
+                call,
+                Severity::Medium,
+                "missing-authorization",
+                "A protected inventory operation lacks a server-side authorization guard.",
+            );
+        }
+    }
 }
 
-impl Visitor for FlowVisitor<'_> {
-    fn visit_local_assignment(&mut self, assignment: &LocalAssignment) {
+fn is_numeric_literal(expression: &Expression) -> bool {
+    matches!(expression, Expression::Number(_))
+}
+
+impl FlowVisitor<'_> {
+    fn analyze_block(&mut self, block: &Block) {
+        for statement in block.stmts() {
+            match statement {
+                Stmt::LocalAssignment(assignment) => self.bind_local_assignment(assignment),
+                Stmt::Assignment(assignment) => self.bind_assignment(assignment),
+                Stmt::FunctionCall(call) => self.inspect_function_call(call),
+                Stmt::If(statement) => self.analyze_if(statement),
+                Stmt::Do(statement) => self.analyze_block(statement.block()),
+                Stmt::GenericFor(statement) => self.analyze_block(statement.block()),
+                Stmt::NumericFor(statement) => self.analyze_block(statement.block()),
+                Stmt::Repeat(statement) => self.analyze_block(statement.block()),
+                Stmt::While(statement) => self.analyze_block(statement.block()),
+                #[allow(unreachable_patterns)]
+                _ => {}
+            }
+        }
+    }
+
+    fn bind_local_assignment(&mut self, assignment: &LocalAssignment) {
         let values = assignment
             .expressions()
             .iter()
@@ -311,7 +471,7 @@ impl Visitor for FlowVisitor<'_> {
         }
     }
 
-    fn visit_assignment(&mut self, assignment: &Assignment) {
+    fn bind_assignment(&mut self, assignment: &Assignment) {
         let values = assignment
             .expressions()
             .iter()
@@ -328,9 +488,118 @@ impl Visitor for FlowVisitor<'_> {
         }
     }
 
-    fn visit_function_call(&mut self, call: &FunctionCall) {
-        self.inspect_sink(call);
+    fn analyze_if(&mut self, statement: &If) {
+        let condition_is_client_controlled =
+            self.fact(statement.condition()).is_client_controlled();
+        let is_authorization =
+            !condition_is_client_controlled && condition_is_authorization(statement.condition());
+        let is_distance =
+            !condition_is_client_controlled && condition_is_distance(statement.condition());
+        let is_cooldown =
+            !condition_is_client_controlled && condition_is_cooldown(statement.condition());
+
+        if block_returns(statement.block()) {
+            self.mark_bounded_client_values(statement.condition());
+            self.guards.authorization |= is_authorization;
+            self.guards.distance |= is_distance;
+            self.guards.cooldown |= is_cooldown;
+            return;
+        }
+
+        let outer_guards = self.guards;
+        self.guards.authorization |= is_authorization;
+        self.guards.distance |= is_distance;
+        self.guards.cooldown |= is_cooldown;
+        self.guards.client_controlled |= condition_is_client_controlled;
+        self.analyze_block(statement.block());
+        self.guards = outer_guards;
+
+        if let Some(else_block) = statement.else_block() {
+            self.analyze_block(else_block);
+        }
+        if let Some(else_if) = statement.else_if() {
+            for branch in else_if {
+                let outer_guards = self.guards;
+                let condition_is_client_controlled =
+                    self.fact(branch.condition()).is_client_controlled();
+                self.guards.client_controlled |= condition_is_client_controlled;
+                self.guards.authorization |= !condition_is_client_controlled
+                    && condition_is_authorization(branch.condition());
+                self.analyze_block(branch.block());
+                self.guards = outer_guards;
+            }
+        }
     }
+
+    fn mark_bounded_client_values(&mut self, condition: &Expression) {
+        let condition = condition.to_string();
+        if !(condition.contains("type(") || condition.contains('<') || condition.contains('>')) {
+            return;
+        }
+        let bounded = self
+            .facts
+            .iter()
+            .filter(|(name, fact)| {
+                **fact == ValueFact::ClientControlled && condition.contains(*name)
+            })
+            .map(|(name, _)| name.clone())
+            .collect::<Vec<_>>();
+        for name in bounded {
+            self.bind(name, ValueFact::Bounded);
+        }
+    }
+
+    fn inspect_function_call(&mut self, call: &FunctionCall) {
+        let Some(target) = call_target(call) else {
+            return;
+        };
+        let Some(helper) = self.helpers.get(&target).cloned() else {
+            self.inspect_sink(call);
+            return;
+        };
+        if self.active_helpers.len() >= 8 || !self.active_helpers.insert(target.clone()) {
+            return;
+        }
+
+        let argument_facts = call_arguments(call)
+            .iter()
+            .map(|argument| self.fact(argument))
+            .collect::<Vec<_>>();
+        let mut child = Self {
+            path: self.path,
+            facts: self.facts.clone(),
+            helpers: self.helpers,
+            active_helpers: self.active_helpers.clone(),
+            guards: self.guards,
+            findings: Vec::new(),
+        };
+        for (parameter, fact) in helper.parameters().iter().zip(argument_facts) {
+            if let full_moon::ast::Parameter::Name(name) = parameter {
+                child.bind(name.token().to_string(), fact);
+            }
+        }
+        child.analyze_block(helper.block());
+        self.findings.extend(child.findings);
+        self.active_helpers.remove(&target);
+    }
+}
+
+fn block_returns(block: &Block) -> bool {
+    matches!(block.last_stmt(), Some(LastStmt::Return(_)))
+}
+
+fn condition_is_authorization(condition: &Expression) -> bool {
+    let condition = condition.to_string();
+    condition.contains("IsPlayerAceAllowed") || condition.contains("PlayerData.job")
+}
+
+fn condition_is_distance(condition: &Expression) -> bool {
+    let condition = condition.to_string();
+    condition.contains("GetEntityCoords") || condition.contains("GetPlayerPed")
+}
+
+fn condition_is_cooldown(condition: &Expression) -> bool {
+    condition.to_string().contains("GetGameTimer")
 }
 
 fn call_target(call: &FunctionCall) -> Option<String> {
