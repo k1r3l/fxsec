@@ -1681,6 +1681,262 @@ mod tests {
     }
 
     #[test]
+    fn finds_sql_sink_in_an_initializer_but_not_parameterized_query_data() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('unsafe', function(plate)
+                    local rows = MySQL.query.await('SELECT ' .. plate)
+                end)
+                RegisterNetEvent('safe', function(plate)
+                    local rows = MySQL.query.await('SELECT ?', { plate })
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].location.line, 3);
+        assert!(findings[0].message.contains("[sqli]"));
+    }
+
+    #[test]
+    fn client_selected_remove_money_amount_has_high_severity() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            "RegisterNetEvent('fee', function(amount) exports.qbx_core:RemoveMoney(source, 'cash', amount) end)",
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, crate::analysis::Severity::High);
+        assert!(findings[0].message.contains("[client-value-to-sink]"));
+    }
+
+    #[test]
+    fn inner_local_shadow_does_not_clear_client_value_after_scope() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('shadow', function(amount)
+                    do local amount = 100 end
+                    exports.qbx_core:AddMoney(source, 'cash', amount)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, crate::analysis::Severity::Critical);
+    }
+
+    #[test]
+    fn mutually_exclusive_branch_assignment_keeps_possible_client_value() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('branch', function(amount, useAmount)
+                    local payout
+                    if useAmount then payout = amount else payout = 100 end
+                    exports.qbx_core:AddMoney(source, 'cash', payout)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, crate::analysis::Severity::Critical);
+    }
+
+    #[test]
+    fn client_selected_item_to_remove_is_not_an_inventory_grant() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('remove', function(item)
+                    exports.ox_inventory:RemoveItem(source, item, 1)
+                end)
+                RegisterNetEvent('add', function(item)
+                    exports.ox_inventory:AddItem(source, item, 1)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].location.line, 6);
+        assert!(findings[0].message.contains("[client-value-to-sink]"));
+    }
+
+    #[test]
+    fn table_field_facts_do_not_contaminate_sibling_fields() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('fields', function(amount)
+                    local payout = { unsafe = amount, safe = 50 }
+                    exports.qbx_core:AddMoney(source, 'cash', payout.safe)
+                    exports.qbx_core:AddMoney(source, 'cash', payout.unsafe)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].location.line, 5);
+        assert_eq!(findings[0].severity, crate::analysis::Severity::Critical);
+    }
+
+    #[test]
+    fn table_fields_from_an_inner_local_do_not_escape_its_scope() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('table-shadow', function(amount)
+                    local payout = { cash = 50 }
+                    do
+                        local payout = { cash = amount }
+                        exports.qbx_core:AddMoney(source, 'cash', payout.cash)
+                    end
+                    exports.qbx_core:AddMoney(source, 'cash', payout.cash)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].location.line, 6);
+    }
+
+    #[test]
+    fn statically_unreachable_flow_does_not_report_a_sink() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('unreachable', function(amount)
+                    if false then exports.qbx_core:AddMoney(source, 'cash', amount) end
+                    while false do exports.qbx_core:AddMoney(source, 'cash', amount) end
+                    for index = 1, 0 do exports.qbx_core:AddMoney(source, 'cash', amount) end
+                end)
+                RegisterNetEvent('reachable', function(amount)
+                    if true then exports.qbx_core:AddMoney(source, 'cash', amount) end
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].location.line, 8);
+    }
+
+    #[test]
+    fn optional_loop_assignment_cannot_clear_client_taint() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('optional', function(amount, repeatIt)
+                    local payout = amount
+                    while repeatIt do payout = 100 end
+                    exports.qbx_core:AddMoney(source, 'cash', payout)
+                end)
+                RegisterNetEvent('certain', function(amount)
+                    local payout = amount
+                    for index = 1, 1 do payout = 100 end
+                    exports.qbx_core:AddMoney(source, 'cash', payout)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].location.line, 5);
+        assert_eq!(findings[0].severity, crate::analysis::Severity::Critical);
+    }
+
+    #[test]
+    fn numeric_loop_index_shadows_client_parameter_only_in_its_body() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('loop-shadow', function(index)
+                    for index = 1, 1 do
+                        exports.qbx_core:AddMoney(source, 'cash', index)
+                    end
+                    exports.qbx_core:AddMoney(source, 'cash', index)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].location.line, 6);
+    }
+
+    #[test]
+    fn unrelated_methods_named_like_framework_sinks_are_ignored() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('custom-methods', function(value)
+                    local wallet = {}
+                    wallet:AddMoney(source, 'cash', value)
+                    wallet:AddItem(source, value, 1)
+                    exports.qbx_core:AddMoney(source, 'cash', value)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].location.line, 6);
+    }
+
+    #[test]
+    fn locally_shadowed_sink_roots_are_not_reported_as_native_calls() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('shadowed', function(command, amount)
+                    do
+                        local ExecuteCommand = function() end
+                        local exports = { qbx_core = { AddMoney = function() end } }
+                        ExecuteCommand(command)
+                        exports.qbx_core:AddMoney(source, 'cash', amount)
+                    end
+                    ExecuteCommand(command)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].location.line, 9);
+        assert!(findings[0].message.contains("[client-controlled-command]"));
+    }
+
+    #[test]
+    fn a_handler_parameter_can_shadow_a_visible_helper() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                local function pay(amount)
+                    exports.qbx_core:AddMoney(source, 'cash', amount)
+                end
+                RegisterNetEvent('shadowed-helper', function(pay, amount)
+                    pay(amount)
+                end)
+                RegisterNetEvent('real-helper', function(amount)
+                    pay(amount)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("[client-value-to-sink]"));
+    }
+
+    #[test]
     fn accepts_server_job_or_ace_guards_for_protected_inventory() {
         let resource = resource_with_source(
             "server/events.lua",
@@ -1741,6 +1997,7 @@ mod tests {
                 RegisterNetEvent('guarded', function()
                     if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5.0 then return end
                     if cooldowns[source] > GetGameTimer() then return end
+                    cooldowns[source] = GetGameTimer() + 30000
                     exports.qbx_core:AddMoney(source, 'cash', 250)
                 end)
                 RegisterNetEvent('helper', function(amount)
@@ -1781,6 +2038,221 @@ mod tests {
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].severity, crate::analysis::Severity::Medium);
         assert!(findings[0].message.contains("[client-value-to-sink]"));
+    }
+
+    #[test]
+    fn returning_from_the_authorized_branch_does_not_protect_the_sink() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('inverted', function()
+                    if IsPlayerAceAllowed(source, 'weapon') then return end
+                    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("[missing-authorization]"));
+    }
+
+    #[test]
+    fn ace_check_on_client_chosen_identity_is_not_authorization() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('wrong-identity', function(target)
+                    if IsPlayerAceAllowed(target, 'weapon') then
+                        exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+                    end
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("[guard-on-client-data]"));
+    }
+
+    #[test]
+    fn server_coordinate_alias_and_cooldown_protect_fixed_reward() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('delivery', function()
+                    local src = source
+                    local coords = GetEntityCoords(GetPlayerPed(src))
+                    if #(coords - Config.zone) > 5.0 then return end
+                    if cooldowns[src] > GetGameTimer() then return end
+                    cooldowns[src] = GetGameTimer() + 30000
+                    exports.qbx_core:AddMoney(src, 'cash', 250)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        assert!(InsecureNetworkEventRule.analyze(&resource).is_empty());
+    }
+
+    #[test]
+    fn a_single_client_amount_limit_does_not_reduce_sink_severity() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('weak-range', function(amount)
+                    if amount > 100 then return end
+                    exports.qbx_core:AddMoney(source, 'cash', amount)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, crate::analysis::Severity::Critical);
+    }
+
+    #[test]
+    fn unknown_player_job_and_unknown_ace_identity_do_not_authorize() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('unknown-job', function()
+                    if mystery.PlayerData.job.name == 'police' then
+                        exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+                    end
+                end)
+                RegisterNetEvent('unknown-ace', function()
+                    if IsPlayerAceAllowed(mystery, 'weapon') then
+                        exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+                    end
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 2);
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.message.contains("[missing-authorization]"))
+        );
+    }
+
+    #[test]
+    fn authorized_else_arm_is_protected_but_denied_else_arm_is_not() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('allowed-else', function()
+                    if not IsPlayerAceAllowed(source, 'weapon') then
+                        return
+                    else
+                        exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+                    end
+                end)
+                RegisterNetEvent('denied-else', function()
+                    if IsPlayerAceAllowed(source, 'weapon') then
+                        return
+                    else
+                        exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+                    end
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].location.line, 13);
+        assert!(findings[0].message.contains("[missing-authorization]"));
+    }
+
+    #[test]
+    fn server_price_lookup_and_own_item_removal_are_clean() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('sell', function(item)
+                    local src = source
+                    local price = Config.prices[item]
+                    if not price then return end
+                    if not exports.ox_inventory:RemoveItem(src, item, 1) then return end
+                    exports.qbx_core:AddMoney(src, 'cash', price)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        assert!(InsecureNetworkEventRule.analyze(&resource).is_empty());
+    }
+
+    #[test]
+    fn cooldown_check_without_a_prior_update_does_not_protect_reward() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('missing-update', function()
+                    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5.0 then return end
+                    if cooldowns[source] > GetGameTimer() then return end
+                    exports.qbx_core:AddMoney(source, 'cash', 250)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("[unguarded-reward]"));
+    }
+
+    #[test]
+    fn updating_a_different_table_does_not_complete_the_cooldown() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('wrong-update', function()
+                    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5.0 then return end
+                    if cooldowns[source] > GetGameTimer() then return end
+                    unrelated[source] = GetGameTimer() + 30000
+                    exports.qbx_core:AddMoney(source, 'cash', 250)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("[unguarded-reward]"));
+    }
+
+    #[test]
+    fn shadowed_guard_apis_do_not_protect_sensitive_sinks() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('fake-ace', function()
+                    local IsPlayerAceAllowed = function() return true end
+                    if not IsPlayerAceAllowed(source, 'weapon') then return end
+                    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+                end)
+                RegisterNetEvent('fake-timer', function()
+                    local GetGameTimer = function() return 0 end
+                    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5.0 then return end
+                    if cooldowns[source] > GetGameTimer() then return end
+                    cooldowns[source] = GetGameTimer() + 30000
+                    exports.qbx_core:AddMoney(source, 'cash', 250)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 2);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.message.contains("[missing-authorization]"))
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.message.contains("[unguarded-reward]"))
+        );
     }
 
     fn resource_with_source(path: &str, source: &str, side: ExecutionSide) -> Resource {
