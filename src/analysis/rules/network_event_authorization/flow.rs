@@ -5,8 +5,8 @@ use std::{
 
 use full_moon::{
     ast::{
-        Assignment, Block, Call, Expression, Field, FunctionArgs, FunctionBody, FunctionCall, If,
-        LastStmt, LocalAssignment, NumericFor, Prefix, Stmt, Suffix, UnOp, Var,
+        Assignment, BinOp, Block, Call, Expression, Field, FunctionArgs, FunctionBody,
+        FunctionCall, If, LastStmt, LocalAssignment, NumericFor, Prefix, Stmt, Suffix, UnOp, Var,
     },
     node::Node,
 };
@@ -72,6 +72,11 @@ struct Guards {
     cooldown_table: Option<String>,
     cooldown_written_table: Option<String>,
     client_controlled: bool,
+    shop_player: Option<String>,
+    catalog_price: Option<(String, String)>,
+    validated_price: Option<(String, String)>,
+    paid_item: Option<String>,
+    paid_fixed_item: bool,
 }
 
 impl Guards {
@@ -93,8 +98,17 @@ impl Guards {
                 .then(|| self.cooldown_written_table.clone())
                 .flatten(),
             client_controlled: self.client_controlled && other.client_controlled,
+            shop_player: same_option(&self.shop_player, &other.shop_player),
+            catalog_price: same_option(&self.catalog_price, &other.catalog_price),
+            validated_price: same_option(&self.validated_price, &other.validated_price),
+            paid_item: same_option(&self.paid_item, &other.paid_item),
+            paid_fixed_item: self.paid_fixed_item && other.paid_fixed_item,
         }
     }
+}
+
+fn same_option<T: Clone + PartialEq>(left: &Option<T>, right: &Option<T>) -> Option<T> {
+    (left == right).then(|| left.clone()).flatten()
 }
 
 fn join_branch_facts(
@@ -259,11 +273,38 @@ impl<'a> FlowVisitor<'a> {
     }
 
     fn bind(&mut self, name: String, fact: ValueFact) {
+        self.invalidate_purchase_name(&name);
         if !name.contains(['.', '[']) {
             let prefix = format!("{name}.");
             self.facts.retain(|key, _| !key.starts_with(&prefix));
         }
         self.facts.insert(name, fact);
+    }
+
+    fn invalidate_purchase_name(&mut self, name: &str) {
+        if self.guards.shop_player.as_deref() == Some(name) {
+            self.guards.shop_player = None;
+        }
+        if self
+            .guards
+            .catalog_price
+            .as_ref()
+            .is_some_and(|(price, item)| price == name || item == name)
+        {
+            self.guards.catalog_price = None;
+            self.guards.validated_price = None;
+        }
+        if self
+            .guards
+            .validated_price
+            .as_ref()
+            .is_some_and(|(price, item)| price == name || item == name)
+        {
+            self.guards.validated_price = None;
+        }
+        if self.guards.paid_item.as_deref() == Some(name) {
+            self.guards.paid_item = None;
+        }
     }
 
     fn bind_local(&mut self, name: String, fact: ValueFact) {
@@ -435,7 +476,14 @@ impl<'a> FlowVisitor<'a> {
         }
 
         if is_inventory_sink(&target) {
-            if target.ends_with(".AddItem") {
+            let paid_catalog_item = target.ends_with(".AddItem")
+                && arguments.get(1).is_some_and(|item| {
+                    matches!(item, Expression::Var(Var::Name(name))
+                        if self.guards.paid_item.as_deref() == Some(name.token().to_string().as_str()))
+                        && arguments.first().is_some_and(|recipient| self.fact(recipient) == ValueFact::TrustedSource)
+                        && arguments.get(2).is_some_and(|amount| is_single_item(amount))
+                });
+            if target.ends_with(".AddItem") && !paid_catalog_item {
                 self.report_client_argument(
                     call,
                     &arguments,
@@ -467,7 +515,14 @@ impl<'a> FlowVisitor<'a> {
                     .take(3)
                     .any(|argument| self.fact(argument).is_client_controlled())
             {
-                self.report_protected_inventory_operation(call, arguments.get(1).copied());
+                self.report_protected_inventory_operation(call, &arguments);
+            }
+            if target.ends_with(".AddItem") {
+                if paid_catalog_item {
+                    self.guards.paid_item = None;
+                } else if self.paid_fixed_grant(&arguments) {
+                    self.guards.paid_fixed_item = false;
+                }
             }
             return;
         }
@@ -568,17 +623,21 @@ impl<'a> FlowVisitor<'a> {
     fn report_protected_inventory_operation(
         &mut self,
         call: &FunctionCall,
-        item: Option<&Expression>,
+        arguments: &[&Expression],
     ) {
+        let item = arguments.get(1).copied();
         let is_weapon = item.is_some_and(|item| item.to_string().contains("weapon_"));
-        if self.guards.client_controlled && !self.guards.authorization {
+        if self.guards.client_controlled
+            && !self.guards.authorization
+            && !self.paid_fixed_grant(arguments)
+        {
             self.report(
                 call,
                 Severity::High,
                 "guard-on-client-data",
                 "A client-controlled condition is used as the only guard for a protected inventory operation.",
             );
-        } else if is_weapon && !self.guards.authorization {
+        } else if is_weapon && !self.guards.authorization && !self.paid_fixed_grant(arguments) {
             self.report(
                 call,
                 Severity::Medium,
@@ -587,10 +646,27 @@ impl<'a> FlowVisitor<'a> {
             );
         }
     }
+
+    fn paid_fixed_grant(&self, arguments: &[&Expression]) -> bool {
+        self.guards.paid_fixed_item
+            && arguments
+                .get(1)
+                .is_some_and(|item| matches!(item, Expression::String(_)))
+            && arguments
+                .first()
+                .is_some_and(|recipient| self.fact(recipient) == ValueFact::TrustedSource)
+            && arguments
+                .get(2)
+                .is_some_and(|amount| is_single_item(amount))
+    }
 }
 
 fn is_numeric_literal(expression: &Expression) -> bool {
     matches!(expression, Expression::Number(_))
+}
+
+fn is_single_item(expression: &Expression) -> bool {
+    static_number(expression) == Some(1.0)
 }
 
 fn is_money_sink(target: &str) -> bool {
@@ -695,6 +771,7 @@ impl FlowVisitor<'_> {
 
     fn exit_scope(&mut self) {
         for (name, previous) in self.local_scopes.pop().expect("block scope") {
+            self.invalidate_purchase_name(&name);
             if let Some(previous) = previous {
                 self.facts.insert(name, previous);
             } else {
@@ -741,10 +818,65 @@ impl FlowVisitor<'_> {
                 name.clone(),
                 values.get(index).copied().unwrap_or(ValueFact::Unknown),
             );
+            if let Some(expression) = assignment.expressions().iter().nth(index) {
+                self.record_purchase_binding(&name, expression);
+            }
             if let Some(fields) = fields.get(index) {
                 self.bind_table_fields(&name, fields);
             }
         }
+    }
+
+    fn record_purchase_binding(&mut self, name: &str, expression: &Expression) {
+        if let Expression::FunctionCall(call) = expression
+            && call_target(call).as_deref() == Some("exports.qbx_core.GetPlayer")
+            && self.call_result_fact(call) == ValueFact::ServerPlayer
+            && call_arguments(call)
+                .first()
+                .is_some_and(|argument| self.fact(argument) == ValueFact::TrustedSource)
+        {
+            self.guards.shop_player = Some(name.to_owned());
+        }
+        if let Some(item) = self.catalog_item_lookup(expression) {
+            self.guards.catalog_price = Some((name.to_owned(), item));
+        }
+    }
+
+    fn catalog_item_lookup(&self, expression: &Expression) -> Option<String> {
+        let Expression::Var(Var::Expression(variable)) = expression else {
+            return None;
+        };
+        let Prefix::Name(root) = variable.prefix() else {
+            return None;
+        };
+        if root.token().to_string() != "Config"
+            || self.is_shadowed_root("Config")
+            || self.fact(expression) != ValueFact::ServerDerived
+            || self
+                .facts
+                .get("Config.prices")
+                .is_some_and(|fact| *fact != ValueFact::ServerDerived)
+        {
+            return None;
+        }
+        let suffixes = variable.suffixes().collect::<Vec<_>>();
+        let [
+            Suffix::Index(full_moon::ast::Index::Dot { name: table, .. }),
+            Suffix::Index(full_moon::ast::Index::Brackets {
+                expression: item, ..
+            }),
+        ] = suffixes.as_slice()
+        else {
+            return None;
+        };
+        if table.token().to_string() != "prices" {
+            return None;
+        }
+        let Expression::Var(Var::Name(item)) = item else {
+            return None;
+        };
+        let item = item.token().to_string();
+        (self.facts.get(&item) == Some(&ValueFact::ClientControlled)).then_some(item)
     }
 
     fn analyze_optional_loop(&mut self, block: &Block) {
@@ -790,11 +922,19 @@ impl FlowVisitor<'_> {
                 Var::Name(name) => {
                     let name = name.token().to_string();
                     self.bind(name.clone(), fact);
+                    if let Some(expression) = assignment.expressions().iter().nth(index) {
+                        self.record_purchase_binding(&name, expression);
+                    }
                     if let Some(fields) = fields.get(index) {
                         self.bind_table_fields(&name, fields);
                     }
                 }
                 Var::Expression(expression) => {
+                    if variable_root_name(expression).as_deref()
+                        == self.guards.shop_player.as_deref()
+                    {
+                        self.guards.shop_player = None;
+                    }
                     if let Some(path) = static_field_path(expression) {
                         self.facts.insert(path, fact);
                     } else if let Some(root) = variable_root_name(expression) {
@@ -923,6 +1063,7 @@ impl FlowVisitor<'_> {
             self.guards.client_controlled |= client_controlled;
             self.guards.authorization |=
                 !client_controlled && self.condition_is_authorization(condition, false);
+            self.apply_purchase_guard(condition, true);
             self.guards.distance |=
                 !client_controlled && self.condition_is_distance(condition, false);
             if !client_controlled
@@ -948,6 +1089,7 @@ impl FlowVisitor<'_> {
                 self.guards.client_controlled |= client_controlled;
                 self.guards.authorization |= !client_controlled
                     && self.condition_is_authorization(statement.condition(), true);
+                self.apply_purchase_guard(statement.condition(), false);
             }
             self.analyze_block(else_block);
             if !self.terminated && !block_returns(else_block) {
@@ -962,6 +1104,7 @@ impl FlowVisitor<'_> {
                 let client_controlled = self.condition_uses_client_data(statement.condition());
                 self.guards.authorization |= !client_controlled
                     && self.condition_is_authorization(statement.condition(), true);
+                self.apply_purchase_guard(statement.condition(), false);
                 self.guards.distance |=
                     !client_controlled && self.condition_is_distance(statement.condition(), true);
                 if !client_controlled
@@ -1011,54 +1154,97 @@ impl FlowVisitor<'_> {
         }
     }
 
-    fn condition_is_authorization(&self, condition: &Expression, after_return: bool) -> bool {
-        let text = condition.to_string();
-        if self.contains_trusted_ace_call(condition) {
-            return text.contains("not IsPlayerAceAllowed") == after_return;
+    fn apply_purchase_guard(&mut self, condition: &Expression, desired_truth: bool) {
+        if let Some((price, item)) = &self.guards.catalog_price
+            && condition_proves(condition, desired_truth, &|atom, truth| {
+                truth
+                    && matches!(atom, Expression::Var(Var::Name(name)) if name.token().to_string() == *price)
+            })
+        {
+            self.guards.validated_price = Some((price.clone(), item.clone()));
         }
-        if self.facts.iter().any(|(name, fact)| {
-            *fact == ValueFact::ServerPlayer && text.contains(&format!("{name}.PlayerData.job"))
-        }) {
-            return text.contains("~=") == after_return;
+        if let Some(payment) = direct_payment_call(condition)
+            && condition_proves(condition, desired_truth, &|atom, truth| {
+                truth && self.verified_payment(atom).is_some()
+            })
+            && let Some(purchased_item) = self.verified_payment(payment)
+        {
+            match purchased_item {
+                Some(item) => self.guards.paid_item = Some(item),
+                None => self.guards.paid_fixed_item = true,
+            }
         }
-        false
     }
 
-    fn contains_trusted_ace_call(&self, expression: &Expression) -> bool {
-        match expression {
+    fn verified_payment(&self, expression: &Expression) -> Option<Option<String>> {
+        let Expression::FunctionCall(call) = expression else {
+            return None;
+        };
+        let player = self.guards.shop_player.as_deref()?;
+        if call_target(call).as_deref() != Some(&format!("{player}.Functions.RemoveMoney")) {
+            return None;
+        }
+        let arguments = call_arguments(call);
+        if !matches!(arguments.first(), Some(Expression::String(_))) {
+            return None;
+        }
+        let price = *arguments.get(1)?;
+        if static_number(price).is_some_and(|amount| amount.is_finite() && amount > 0.0) {
+            return Some(None);
+        }
+        let (validated_price, item) = self.guards.validated_price.as_ref()?;
+        matches!(price, Expression::Var(Var::Name(name)) if name.token().to_string() == *validated_price)
+            .then(|| Some(item.clone()))
+    }
+
+    fn condition_is_authorization(&self, condition: &Expression, after_return: bool) -> bool {
+        condition_proves(condition, !after_return, &|atom, truth| match atom {
             Expression::FunctionCall(call) => {
-                (call_target(call).as_deref() == Some("IsPlayerAceAllowed")
+                truth
+                    && call_target(call).as_deref() == Some("IsPlayerAceAllowed")
                     && !self.is_shadowed_root("IsPlayerAceAllowed")
                     && call_arguments(call)
                         .first()
-                        .is_some_and(|argument| self.fact(argument) == ValueFact::TrustedSource))
-                    || call_arguments(call)
-                        .iter()
-                        .any(|argument| self.contains_trusted_ace_call(argument))
+                        .is_some_and(|argument| self.fact(argument) == ValueFact::TrustedSource)
+                    && matches!(call_arguments(call).get(1), Some(Expression::String(_)))
             }
-            Expression::BinaryOperator { lhs, rhs, .. } => {
-                self.contains_trusted_ace_call(lhs) || self.contains_trusted_ace_call(rhs)
-            }
-            Expression::Parentheses { expression, .. }
-            | Expression::UnaryOperator { expression, .. } => {
-                self.contains_trusted_ace_call(expression)
+            Expression::BinaryOperator { lhs, binop, rhs } => {
+                let Expression::Var(Var::Expression(variable)) = &**lhs else {
+                    return false;
+                };
+                let Some(path) = static_field_path(variable) else {
+                    return false;
+                };
+                self.facts.iter().any(|(name, fact)| {
+                    *fact == ValueFact::ServerPlayer
+                        && path == format!("{name}.PlayerData.job.name")
+                }) && matches!(&**rhs, Expression::String(_))
+                    && matches!(
+                        (binop, truth),
+                        (BinOp::TwoEqual(_), true) | (BinOp::TildeEqual(_), false)
+                    )
             }
             _ => false,
-        }
+        })
     }
 
     fn condition_is_distance(&self, condition: &Expression, after_return: bool) -> bool {
-        let text = condition.to_string();
-        let has_coordinates = self.contains_server_coordinate_call(condition)
+        condition_proves(condition, !after_return, &|atom, truth| {
+            let Expression::BinaryOperator { lhs, binop, rhs } = atom else {
+                return false;
+            };
+            let left = self.has_server_coordinates(lhs);
+            let right = self.has_server_coordinates(rhs);
+            left != right && comparison_proves_not_greater(binop, truth, left)
+        })
+    }
+
+    fn has_server_coordinates(&self, expression: &Expression) -> bool {
+        let text = expression.to_string();
+        self.contains_server_coordinate_call(expression)
             || self.facts.iter().any(|(name, fact)| {
                 *fact == ValueFact::ServerCoordinates && contains_identifier(&text, name)
-            });
-        has_coordinates
-            && if after_return {
-                text.contains('>')
-            } else {
-                text.contains('<')
-            }
+            })
     }
 
     fn condition_cooldown_table(
@@ -1066,17 +1252,20 @@ impl FlowVisitor<'_> {
         condition: &Expression,
         after_return: bool,
     ) -> Option<String> {
-        let text = condition.to_string();
-        if !self.contains_native_call(condition, "GetGameTimer")
-            || !(if after_return {
-                text.contains('>')
-            } else {
-                text.contains('<')
-            })
-        {
-            return None;
-        }
-        self.source_indexed_table(condition)
+        let table = self.source_indexed_table(condition)?;
+        condition_proves(condition, !after_return, &|atom, truth| {
+            let Expression::BinaryOperator { lhs, binop, rhs } = atom else {
+                return false;
+            };
+            let left = self.source_indexed_table(lhs).as_deref() == Some(table.as_str());
+            let right = self.source_indexed_table(rhs).as_deref() == Some(table.as_str());
+            let left_timer = self.contains_native_call(lhs, "GetGameTimer");
+            let right_timer = self.contains_native_call(rhs, "GetGameTimer");
+            ((left && right_timer && !right && !left_timer)
+                || (right && left_timer && !left && !right_timer))
+                && comparison_proves_not_greater(binop, truth, left)
+        })
+        .then_some(table)
     }
 
     fn contains_native_call(&self, expression: &Expression, target: &str) -> bool {
@@ -1141,18 +1330,24 @@ impl FlowVisitor<'_> {
     }
 
     fn mark_bounded_client_values(&mut self, condition: &Expression) {
-        let condition = condition.to_string().replace(char::is_whitespace, "");
-        if !condition.contains("or") {
-            return;
-        }
+        let mut terms = Vec::new();
+        collect_or_terms(condition, &mut terms);
         let bounded = self
             .facts
             .iter()
             .filter(|(name, fact)| {
-                **fact == ValueFact::ClientControlled
-                    && condition.contains(&format!("type({name})"))
-                    && condition.contains(&format!("{name}<"))
-                    && condition.contains(&format!("{name}>"))
+                if **fact != ValueFact::ClientControlled
+                    || !terms.iter().any(|term| is_type_rejection(term, name))
+                {
+                    return false;
+                }
+                let lower = terms
+                    .iter()
+                    .find_map(|term| bound_rejection(term, name, true));
+                let upper = terms
+                    .iter()
+                    .find_map(|term| bound_rejection(term, name, false));
+                matches!((lower, upper), (Some(lower), Some(upper)) if lower < upper)
             })
             .map(|(name, _)| name.clone())
             .collect::<Vec<_>>();
@@ -1211,6 +1406,115 @@ impl FlowVisitor<'_> {
 
 fn block_returns(block: &Block) -> bool {
     matches!(block.last_stmt(), Some(LastStmt::Return(_)))
+}
+
+fn condition_proves(
+    condition: &Expression,
+    truth: bool,
+    atom: &impl Fn(&Expression, bool) -> bool,
+) -> bool {
+    match condition {
+        Expression::Parentheses { expression, .. } => condition_proves(expression, truth, atom),
+        Expression::UnaryOperator {
+            unop: UnOp::Not(_),
+            expression,
+        } => condition_proves(expression, !truth, atom),
+        Expression::BinaryOperator {
+            lhs,
+            binop: full_moon::ast::BinOp::And(_),
+            rhs,
+        } => {
+            if truth {
+                condition_proves(lhs, true, atom) || condition_proves(rhs, true, atom)
+            } else {
+                condition_proves(lhs, false, atom) && condition_proves(rhs, false, atom)
+            }
+        }
+        Expression::BinaryOperator {
+            lhs,
+            binop: full_moon::ast::BinOp::Or(_),
+            rhs,
+        } => {
+            if truth {
+                condition_proves(lhs, true, atom) && condition_proves(rhs, true, atom)
+            } else {
+                condition_proves(lhs, false, atom) || condition_proves(rhs, false, atom)
+            }
+        }
+        _ => atom(condition, truth),
+    }
+}
+
+fn comparison_proves_not_greater(binop: &BinOp, truth: bool, measured_on_left: bool) -> bool {
+    if measured_on_left {
+        matches!(
+            (binop, truth),
+            (BinOp::GreaterThan(_), false) | (BinOp::LessThan(_), true)
+        )
+    } else {
+        matches!(
+            (binop, truth),
+            (BinOp::LessThan(_), false) | (BinOp::GreaterThan(_), true)
+        )
+    }
+}
+
+fn direct_payment_call(condition: &Expression) -> Option<&Expression> {
+    match condition {
+        Expression::Parentheses { expression, .. }
+        | Expression::UnaryOperator {
+            unop: UnOp::Not(_),
+            expression,
+        } => direct_payment_call(expression),
+        Expression::FunctionCall(_) => Some(condition),
+        _ => None,
+    }
+}
+
+fn collect_or_terms<'a>(expression: &'a Expression, terms: &mut Vec<&'a Expression>) {
+    match expression {
+        Expression::Parentheses { expression, .. } => collect_or_terms(expression, terms),
+        Expression::BinaryOperator {
+            lhs,
+            binop: BinOp::Or(_),
+            rhs,
+        } => {
+            collect_or_terms(lhs, terms);
+            collect_or_terms(rhs, terms);
+        }
+        _ => terms.push(expression),
+    }
+}
+
+fn is_type_rejection(expression: &Expression, name: &str) -> bool {
+    let Expression::BinaryOperator {
+        lhs,
+        binop: BinOp::TildeEqual(_),
+        rhs,
+    } = expression
+    else {
+        return false;
+    };
+    lhs.to_string().replace(char::is_whitespace, "") == format!("type({name})")
+        && matches!(&**rhs, Expression::String(_))
+        && matches!(rhs.to_string().trim(), "'number'" | "\"number\"")
+}
+
+fn bound_rejection(expression: &Expression, name: &str, lower: bool) -> Option<f64> {
+    let Expression::BinaryOperator { lhs, binop, rhs } = expression else {
+        return None;
+    };
+    let expected_op = if lower {
+        matches!(binop, BinOp::LessThan(_))
+    } else {
+        matches!(binop, BinOp::GreaterThan(_))
+    };
+    if !expected_op
+        || !matches!(&**lhs, Expression::Var(Var::Name(value)) if value.token().to_string() == name)
+    {
+        return None;
+    }
+    static_number(rhs).filter(|value| value.is_finite())
 }
 
 fn static_truth(expression: &Expression) -> Option<bool> {

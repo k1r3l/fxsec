@@ -2255,6 +2255,215 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_verified_shop_purchase_needs_no_ace_privilege() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('catalog-shop', function(item)
+                    local src = source
+                    local player = exports.qbx_core:GetPlayer(src)
+                    if not player then return end
+                    local price = Config.prices[item]
+                    if not price then return end
+                    if not player.Functions.RemoveMoney('cash', price) then return end
+                    exports.ox_inventory:AddItem(src, item, 1)
+                end)
+                RegisterNetEvent('fixed-shop', function()
+                    local player = exports.qbx_core:GetPlayer(source)
+                    if not player then return end
+                    if not player.Functions.RemoveMoney('cash', 100) then return end
+                    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        assert!(InsecureNetworkEventRule.analyze(&resource).is_empty());
+    }
+
+    #[test]
+    fn catalog_lookup_or_unchecked_payment_does_not_entitle_an_item() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('free', function(item)
+                    local price = Config.prices[item]
+                    if not price then return end
+                    exports.ox_inventory:AddItem(source, item, 1)
+                end)
+                RegisterNetEvent('unchecked', function(item)
+                    local player = exports.qbx_core:GetPlayer(source)
+                    local price = Config.prices[item]
+                    if not price then return end
+                    player.Functions.RemoveMoney('cash', price)
+                    exports.ox_inventory:AddItem(source, item, 1)
+                end)
+                RegisterNetEvent('unlisted', function(item)
+                    local player = exports.qbx_core:GetPlayer(source)
+                    if not player.Functions.RemoveMoney('cash', 100) then return end
+                    exports.ox_inventory:AddItem(source, item, 1)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 3);
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.message.contains("[client-value-to-sink]"))
+        );
+    }
+
+    #[test]
+    fn a_payment_does_not_entitle_another_item_or_a_second_grant() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('changed-item', function(item, other)
+                    local player = exports.qbx_core:GetPlayer(source)
+                    local price = Config.prices[item]
+                    if not price then return end
+                    if not player.Functions.RemoveMoney('cash', price) then return end
+                    exports.ox_inventory:AddItem(source, other, 1)
+                end)
+                RegisterNetEvent('double-grant', function()
+                    local player = exports.qbx_core:GetPlayer(source)
+                    if not player.Functions.RemoveMoney('cash', 100) then return end
+                    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+                    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 2);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.message.contains("[client-value-to-sink]"))
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.message.contains("[missing-authorization]"))
+        );
+    }
+
+    #[test]
+    fn ineffective_boolean_clauses_do_not_prove_privilege_or_reward_guards() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('ace-bypass', function()
+                    if IsPlayerAceAllowed(source, 'weapon') or true then
+                        exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+                    end
+                end)
+                RegisterNetEvent('reward-bypass', function()
+                    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 and false then return end
+                    if cooldowns[source] > GetGameTimer() and false then return end
+                    cooldowns[source] = GetGameTimer() + 30000
+                    exports.qbx_core:AddMoney(source, 'cash', 250)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 2);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.message.contains("[missing-authorization]"))
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.message.contains("[unguarded-reward]"))
+        );
+    }
+
+    #[test]
+    fn mutually_exclusive_amount_limits_do_not_reduce_severity() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('bad', function(amount)
+                    if type(amount) ~= 'number' or (amount < 1 and amount > 100) then return end
+                    exports.qbx_core:AddMoney(source, 'cash', amount)
+                end)
+                RegisterNetEvent('good', function(amount)
+                    if type(amount) ~= 'number' or amount < 1 or amount > 100 then return end
+                    exports.qbx_core:AddMoney(source, 'cash', amount)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 2);
+        assert_eq!(findings[0].severity, crate::analysis::Severity::Critical);
+        assert_eq!(findings[1].severity, crate::analysis::Severity::Medium);
+    }
+
+    #[test]
+    fn forged_catalog_or_ineffective_payment_branch_does_not_authorize_a_purchase() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('forged-catalog', function(item, prices)
+                    Config.prices = prices
+                    local price = Config.prices[item]
+                    if not price then return end
+                    local player = exports.qbx_core:GetPlayer(source)
+                    if not player.Functions.RemoveMoney('cash', price) then return end
+                    exports.ox_inventory:AddItem(source, item, 1)
+                end)
+                RegisterNetEvent('ineffective-payment', function(item)
+                    local player = exports.qbx_core:GetPlayer(source)
+                    local price = Config.prices[item]
+                    if not price then return end
+                    if not player.Functions.RemoveMoney('cash', price) and false then return end
+                    exports.ox_inventory:AddItem(source, item, 1)
+                end)
+                RegisterNetEvent('changed-item', function(item, other)
+                    local player = exports.qbx_core:GetPlayer(source)
+                    local price = Config.prices[item]
+                    if not price then return end
+                    if not player.Functions.RemoveMoney('cash', price) then return end
+                    item = other
+                    exports.ox_inventory:AddItem(source, item, 1)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 3);
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.message.contains("[client-value-to-sink]"))
+        );
+    }
+
+    #[test]
+    fn reversed_distance_and_cooldown_comparisons_do_not_protect_a_reward() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('backwards', function()
+                    if 5 > #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) then return end
+                    if GetGameTimer() > cooldowns[source] then return end
+                    cooldowns[source] = GetGameTimer() + 30000
+                    exports.qbx_core:AddMoney(source, 'cash', 250)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("[unguarded-reward]"));
+    }
+
     fn resource_with_source(path: &str, source: &str, side: ExecutionSide) -> Resource {
         let root = PathBuf::from("fixture");
         let manifest_source = match side {
