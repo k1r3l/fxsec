@@ -2898,6 +2898,123 @@ mod tests {
         }));
     }
 
+    #[test]
+    fn elseif_paths_inherit_only_preceding_false_conditions() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('authorized-elseif', function(requested)
+                    if not IsPlayerAceAllowed(source, 'weapon') then
+                        return
+                    elseif requested then
+                        exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+                    end
+                end)
+                RegisterNetEvent('authorized-else', function(requested)
+                    if not IsPlayerAceAllowed(source, 'weapon') then
+                        return
+                    elseif requested then
+                        return
+                    else
+                        exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+                    end
+                end)
+                RegisterNetEvent('bypassed-elseif', function(requested)
+                    if IsPlayerAceAllowed(source, 'weapon') then
+                        return
+                    elseif requested then
+                        exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+                    end
+                end)
+                RegisterNetEvent('first-branch-continues', function(requested)
+                    if not IsPlayerAceAllowed(source, 'weapon') then
+                        local ignored = 1
+                    elseif requested then
+                        local ignored = 2
+                    end
+                    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 2);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.message.contains("[guard-on-client-data]"))
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.message.contains("[missing-authorization]"))
+        );
+    }
+
+    #[test]
+    fn elseif_shop_requires_successful_payment_before_grant() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('paid-elseif', function(item)
+                    local player = exports.qbx_core:GetPlayer(source)
+                    local price = Config.prices[item]
+                    if not price then
+                        return
+                    elseif not player.Functions.RemoveMoney('cash', price) then
+                        return
+                    else
+                        exports.ox_inventory:AddItem(source, item, 1)
+                    end
+                end)
+                RegisterNetEvent('unpaid-elseif', function(item)
+                    local player = exports.qbx_core:GetPlayer(source)
+                    local price = Config.prices[item]
+                    if not price then
+                        return
+                    elseif player.Functions.RemoveMoney('cash', price) then
+                        return
+                    else
+                        exports.ox_inventory:AddItem(source, item, 1)
+                    end
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("[client-value-to-sink]"));
+    }
+
+    #[test]
+    fn lua_zero_and_empty_string_are_truthy_for_reachability() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('zero-return', function()
+                    if 0 then return end
+                    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+                end)
+                RegisterNetEvent('empty-string-return', function()
+                    if '' then return end
+                    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+                end)
+                RegisterNetEvent('table-return', function()
+                    if {} then return end
+                    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+                end)
+                RegisterNetEvent('nil-return', function()
+                    if nil then return end
+                    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("[unguarded-reward]"));
+    }
+
     fn resource_with_source(path: &str, source: &str, side: ExecutionSide) -> Resource {
         let root = PathBuf::from("fixture");
         let manifest_source = match side {

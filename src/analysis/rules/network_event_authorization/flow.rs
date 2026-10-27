@@ -1155,6 +1155,7 @@ impl FlowVisitor<'_> {
         let entry_guards = self.guards.clone();
         let mut outcomes = Vec::new();
         let mut may_reach_next = true;
+        let mut remaining_guards = entry_guards.clone();
         let branches = std::iter::once((statement.condition(), statement.block())).chain(
             statement
                 .else_if()
@@ -1167,48 +1168,31 @@ impl FlowVisitor<'_> {
                 break;
             }
             self.facts = entry_facts.clone();
-            self.guards = entry_guards.clone();
+            self.guards = remaining_guards.clone();
             self.terminated = false;
             self.inspect_expression_calls(condition);
             let truth = static_truth(condition);
-            if truth == Some(false) {
-                continue;
-            }
-            let client_controlled = self.condition_uses_client_data(condition);
-            self.guards.client_controlled |= client_controlled;
-            self.guards.authorization |= self.condition_is_authorization(condition, false);
-            self.guards.ace_privilege |= self.condition_is_ace_privilege(condition, false);
-            self.apply_transaction_guard(condition, true);
-            self.guards.distance |= self.condition_is_distance(condition, false);
-            if let Some(table) = self.condition_cooldown_table(condition, false) {
-                self.guards.cooldown_table = Some(table);
-            }
-            self.analyze_block(block);
-            if !self.terminated && !block_returns(block) {
-                outcomes.push((self.facts.clone(), self.guards.clone()));
+            if truth != Some(false) {
+                self.record_condition_guard(condition, true);
+                self.analyze_block(block);
+                if !self.terminated && !block_returns(block) {
+                    outcomes.push((self.facts.clone(), self.guards.clone()));
+                }
             }
             if truth == Some(true) {
                 may_reach_next = false;
+            } else {
+                self.facts = entry_facts.clone();
+                self.guards = remaining_guards.clone();
+                self.record_condition_guard(condition, false);
+                remaining_guards = self.guards.clone();
             }
         }
 
         self.facts = entry_facts;
-        self.guards = entry_guards.clone();
+        self.guards = remaining_guards;
         self.terminated = false;
         if may_reach_next && let Some(else_block) = statement.else_block() {
-            if statement.else_if().is_none() {
-                let client_controlled = self.condition_uses_client_data(statement.condition());
-                self.guards.client_controlled |= client_controlled;
-                self.guards.authorization |=
-                    self.condition_is_authorization(statement.condition(), true);
-                self.guards.ace_privilege |=
-                    self.condition_is_ace_privilege(statement.condition(), true);
-                self.apply_transaction_guard(statement.condition(), false);
-                self.guards.distance |= self.condition_is_distance(statement.condition(), true);
-                if let Some(table) = self.condition_cooldown_table(statement.condition(), true) {
-                    self.guards.cooldown_table = Some(table);
-                }
-            }
             self.analyze_block(else_block);
             if !self.terminated && !block_returns(else_block) {
                 outcomes.push((self.facts.clone(), self.guards.clone()));
@@ -1219,17 +1203,6 @@ impl FlowVisitor<'_> {
                 && static_truth(statement.condition()) != Some(false)
             {
                 self.mark_bounded_client_values(statement.condition());
-                let client_controlled = self.condition_uses_client_data(statement.condition());
-                self.guards.client_controlled |= client_controlled;
-                self.guards.authorization |=
-                    self.condition_is_authorization(statement.condition(), true);
-                self.guards.ace_privilege |=
-                    self.condition_is_ace_privilege(statement.condition(), true);
-                self.apply_transaction_guard(statement.condition(), false);
-                self.guards.distance |= self.condition_is_distance(statement.condition(), true);
-                if let Some(table) = self.condition_cooldown_table(statement.condition(), true) {
-                    self.guards.cooldown_table = Some(table);
-                }
             }
             outcomes.push((self.facts.clone(), self.guards.clone()));
         }
@@ -1244,6 +1217,17 @@ impl FlowVisitor<'_> {
             .map(|(_, guards)| guards.clone())
             .reduce(|left, right| left.join(&right))
             .unwrap_or(entry_guards);
+    }
+
+    fn record_condition_guard(&mut self, condition: &Expression, truth: bool) {
+        self.guards.client_controlled |= self.condition_uses_client_data(condition);
+        self.guards.authorization |= self.condition_is_authorization(condition, !truth);
+        self.guards.ace_privilege |= self.condition_is_ace_privilege(condition, !truth);
+        self.apply_transaction_guard(condition, truth);
+        self.guards.distance |= self.condition_is_distance(condition, !truth);
+        if let Some(table) = self.condition_cooldown_table(condition, !truth) {
+            self.guards.cooldown_table = Some(table);
+        }
     }
 
     fn condition_uses_client_data(&self, expression: &Expression) -> bool {
@@ -1682,6 +1666,9 @@ fn bound_rejection(expression: &Expression, name: &str, lower: bool) -> Option<f
 
 fn static_truth(expression: &Expression) -> Option<bool> {
     match expression {
+        Expression::Number(_) | Expression::String(_) | Expression::TableConstructor(_) => {
+            Some(true)
+        }
         Expression::Symbol(token) => match token.token().to_string().as_str() {
             "true" => Some(true),
             "false" | "nil" => Some(false),
