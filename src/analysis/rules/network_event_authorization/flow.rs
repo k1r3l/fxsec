@@ -509,9 +509,10 @@ impl<'a> FlowVisitor<'a> {
                 );
             }
             if target.ends_with(".AddMoney")
-                && !arguments
-                    .get(value)
-                    .is_some_and(|argument| self.fact(argument).is_client_controlled())
+                && !arguments.get(value).is_some_and(|argument| {
+                    self.fact(argument).is_client_controlled()
+                        || self.fact(argument).is_bounded_client_value()
+                })
                 && (recipient == usize::MAX
                     || !arguments
                         .get(recipient)
@@ -678,9 +679,8 @@ impl<'a> FlowVisitor<'a> {
                 "guard-on-client-data",
                 "A client-controlled condition is used as the only guard for a protected reward.",
             );
-        } else if amount.is_some_and(|amount| {
-            is_numeric_literal(amount) || self.fact(amount) == ValueFact::ServerConfigured
-        }) && !self.guards.reward_is_protected()
+        } else if amount.is_some_and(|amount| self.is_server_reward_amount(amount))
+            && !self.guards.reward_is_protected()
         {
             self.report(
                 call,
@@ -688,6 +688,23 @@ impl<'a> FlowVisitor<'a> {
                 "unguarded-reward",
                 "A server-configured reward is reachable without a verified entitlement or applicable server-side guards.",
             );
+        }
+    }
+
+    fn is_server_reward_amount(&self, expression: &Expression) -> bool {
+        match expression {
+            Expression::Number(_) => true,
+            Expression::Parentheses { expression, .. }
+            | Expression::UnaryOperator {
+                unop: UnOp::Minus(_),
+                expression,
+            } => self.is_server_reward_amount(expression),
+            Expression::BinaryOperator {
+                lhs,
+                binop: BinOp::Plus(_) | BinOp::Minus(_) | BinOp::Star(_) | BinOp::Slash(_),
+                rhs,
+            } => self.is_server_reward_amount(lhs) && self.is_server_reward_amount(rhs),
+            _ => self.fact(expression) == ValueFact::ServerConfigured,
         }
     }
 
@@ -730,10 +747,6 @@ impl<'a> FlowVisitor<'a> {
                 .get(2)
                 .is_some_and(|amount| is_single_item(amount))
     }
-}
-
-fn is_numeric_literal(expression: &Expression) -> bool {
-    matches!(expression, Expression::Number(_))
 }
 
 fn is_single_item(expression: &Expression) -> bool {
@@ -1163,16 +1176,11 @@ impl FlowVisitor<'_> {
             }
             let client_controlled = self.condition_uses_client_data(condition);
             self.guards.client_controlled |= client_controlled;
-            self.guards.authorization |=
-                !client_controlled && self.condition_is_authorization(condition, false);
-            self.guards.ace_privilege |=
-                !client_controlled && self.condition_is_ace_privilege(condition, false);
+            self.guards.authorization |= self.condition_is_authorization(condition, false);
+            self.guards.ace_privilege |= self.condition_is_ace_privilege(condition, false);
             self.apply_transaction_guard(condition, true);
-            self.guards.distance |=
-                !client_controlled && self.condition_is_distance(condition, false);
-            if !client_controlled
-                && let Some(table) = self.condition_cooldown_table(condition, false)
-            {
+            self.guards.distance |= self.condition_is_distance(condition, false);
+            if let Some(table) = self.condition_cooldown_table(condition, false) {
                 self.guards.cooldown_table = Some(table);
             }
             self.analyze_block(block);
@@ -1191,11 +1199,15 @@ impl FlowVisitor<'_> {
             if statement.else_if().is_none() {
                 let client_controlled = self.condition_uses_client_data(statement.condition());
                 self.guards.client_controlled |= client_controlled;
-                self.guards.authorization |= !client_controlled
-                    && self.condition_is_authorization(statement.condition(), true);
-                self.guards.ace_privilege |= !client_controlled
-                    && self.condition_is_ace_privilege(statement.condition(), true);
+                self.guards.authorization |=
+                    self.condition_is_authorization(statement.condition(), true);
+                self.guards.ace_privilege |=
+                    self.condition_is_ace_privilege(statement.condition(), true);
                 self.apply_transaction_guard(statement.condition(), false);
+                self.guards.distance |= self.condition_is_distance(statement.condition(), true);
+                if let Some(table) = self.condition_cooldown_table(statement.condition(), true) {
+                    self.guards.cooldown_table = Some(table);
+                }
             }
             self.analyze_block(else_block);
             if !self.terminated && !block_returns(else_block) {
@@ -1208,16 +1220,14 @@ impl FlowVisitor<'_> {
             {
                 self.mark_bounded_client_values(statement.condition());
                 let client_controlled = self.condition_uses_client_data(statement.condition());
-                self.guards.authorization |= !client_controlled
-                    && self.condition_is_authorization(statement.condition(), true);
-                self.guards.ace_privilege |= !client_controlled
-                    && self.condition_is_ace_privilege(statement.condition(), true);
+                self.guards.client_controlled |= client_controlled;
+                self.guards.authorization |=
+                    self.condition_is_authorization(statement.condition(), true);
+                self.guards.ace_privilege |=
+                    self.condition_is_ace_privilege(statement.condition(), true);
                 self.apply_transaction_guard(statement.condition(), false);
-                self.guards.distance |=
-                    !client_controlled && self.condition_is_distance(statement.condition(), true);
-                if !client_controlled
-                    && let Some(table) = self.condition_cooldown_table(statement.condition(), true)
-                {
+                self.guards.distance |= self.condition_is_distance(statement.condition(), true);
+                if let Some(table) = self.condition_cooldown_table(statement.condition(), true) {
                     self.guards.cooldown_table = Some(table);
                 }
             }
@@ -1347,6 +1357,9 @@ impl FlowVisitor<'_> {
                 self.facts.iter().any(|(name, fact)| {
                     *fact == ValueFact::ServerPlayer
                         && path == format!("{name}.PlayerData.job.name")
+                        && ["PlayerData", "PlayerData.job", "PlayerData.job.name"]
+                            .iter()
+                            .all(|field| !self.facts.contains_key(&format!("{name}.{field}")))
                 }) && matches!(&**rhs, Expression::String(_))
                     && matches!(
                         (binop, truth),

@@ -2682,7 +2682,12 @@ mod tests {
         assert!(
             findings
                 .iter()
-                .all(|finding| finding.message.contains("[unguarded-reward]"))
+                .any(|finding| finding.message.contains("[unguarded-reward]"))
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.message.contains("[guard-on-client-data]"))
         );
     }
 
@@ -2729,6 +2734,168 @@ mod tests {
                 .iter()
                 .all(|finding| finding.message.contains("[unguarded-reward]"))
         );
+    }
+
+    #[test]
+    fn direct_else_branch_preserves_distance_and_cooldown_guard_polarity() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                local cooldowns = {}
+                RegisterNetEvent('nearby', function()
+                    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then
+                        return
+                    else
+                        if cooldowns[source] > GetGameTimer() then return end
+                        cooldowns[source] = GetGameTimer() + 30000
+                        exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+                    end
+                end)
+                RegisterNetEvent('far-away', function()
+                    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) < 5 then
+                        return
+                    else
+                        if cooldowns[source] > GetGameTimer() then return end
+                        cooldowns[source] = GetGameTimer() + 30000
+                        exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+                    end
+                end)
+                RegisterNetEvent('cooldown-else', function()
+                    if cooldowns[source] > GetGameTimer() then
+                        return
+                    else
+                        cooldowns[source] = GetGameTimer() + 30000
+                        if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end
+                        exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+                    end
+                end)
+                RegisterNetEvent('wrong-cooldown-else', function()
+                    if cooldowns[source] < GetGameTimer() then
+                        return
+                    else
+                        cooldowns[source] = GetGameTimer() + 30000
+                        if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end
+                        exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+                    end
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 2);
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.message.contains("[unguarded-reward]"))
+        );
+    }
+
+    #[test]
+    fn a_rewritten_job_field_is_not_authorization() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('real-job', function()
+                    local player = exports.qbx_core:GetPlayer(source)
+                    if not player or player.PlayerData.job.name ~= 'police' then return end
+                    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+                end)
+                RegisterNetEvent('forged-job', function()
+                    local player = exports.qbx_core:GetPlayer(source)
+                    player.PlayerData.job.name = 'police'
+                    if player.PlayerData.job.name ~= 'police' then return end
+                    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+                end)
+                RegisterNetEvent('forged-parent', function()
+                    local player = exports.qbx_core:GetPlayer(source)
+                    player.PlayerData.job = { name = 'police' }
+                    if player.PlayerData.job.name ~= 'police' then return end
+                    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 2);
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.message.contains("[missing-authorization]"))
+        );
+    }
+
+    #[test]
+    fn client_predicate_does_not_erase_a_dominating_ace_check() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('both-required', function(client_flag)
+                    if IsPlayerAceAllowed(source, 'weapon') and client_flag then
+                        exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+                    end
+                end)
+                RegisterNetEvent('both-required-return', function(client_flag)
+                    if not IsPlayerAceAllowed(source, 'weapon') or not client_flag then return end
+                    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+                end)
+                RegisterNetEvent('either-suffices', function(client_flag)
+                    if IsPlayerAceAllowed(source, 'weapon') or client_flag then
+                        exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+                    end
+                end)
+                RegisterNetEvent('client-only-return', function(client_flag)
+                    if not client_flag then return end
+                    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 2);
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.message.contains("[guard-on-client-data]"))
+        );
+    }
+
+    #[test]
+    fn simple_server_reward_arithmetic_still_needs_a_guard() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                local cooldowns = {}
+                RegisterNetEvent('free-config-math', function()
+                    exports.qbx_core:AddMoney(source, 'cash', Config.reward * 2)
+                end)
+                RegisterNetEvent('free-literal-math', function()
+                    exports.qbx_core:AddMoney(source, 'cash', 100 + 50)
+                end)
+                RegisterNetEvent('guarded-config-math', function()
+                    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end
+                    if cooldowns[source] > GetGameTimer() then return end
+                    cooldowns[source] = GetGameTimer() + 30000
+                    exports.qbx_core:AddMoney(source, 'cash', Config.reward * 2)
+                end)
+                RegisterNetEvent('client-multiplier', function(multiplier)
+                    exports.qbx_core:AddMoney(source, 'cash', Config.reward * multiplier)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 3);
+        assert_eq!(
+            findings
+                .iter()
+                .filter(|finding| finding.message.contains("[unguarded-reward]"))
+                .count(),
+            2
+        );
+        assert!(findings.iter().any(|finding| {
+            finding.message.contains("[client-value-to-sink]")
+                && finding.severity == crate::analysis::Severity::Critical
+        }));
     }
 
     fn resource_with_source(path: &str, source: &str, side: ExecutionSide) -> Resource {
