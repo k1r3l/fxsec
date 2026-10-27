@@ -23,6 +23,8 @@ enum ValueFact {
     ClientControlled,
     TrustedSource,
     ServerDerived,
+    ServerConfigured,
+    ServerTimer,
     ServerPlayer,
     ServerCoordinates,
     Bounded,
@@ -36,11 +38,13 @@ impl ValueFact {
             (ClientControlled, _) | (_, ClientControlled) => ClientControlled,
             (Unknown, _) | (_, Unknown) => Unknown,
             (Bounded, _) | (_, Bounded) => Bounded,
+            (ServerConfigured, ServerConfigured) => ServerConfigured,
+            (ServerTimer, ServerTimer) => ServerTimer,
             (ServerPlayer, ServerPlayer) => ServerPlayer,
             (ServerCoordinates, ServerCoordinates) => ServerCoordinates,
-            (ServerPlayer | ServerCoordinates, _) | (_, ServerPlayer | ServerCoordinates) => {
-                ServerDerived
-            }
+            (ServerPlayer | ServerCoordinates | ServerTimer, _)
+            | (_, ServerPlayer | ServerCoordinates | ServerTimer) => ServerDerived,
+            (ServerConfigured, _) | (_, ServerConfigured) => ServerDerived,
             (ServerDerived, _) | (_, ServerDerived) => ServerDerived,
             _ => TrustedSource,
         }
@@ -68,6 +72,7 @@ fn analyze_handler(handler: &Handler) -> Vec<Finding> {
 #[derive(Clone, Default)]
 struct Guards {
     authorization: bool,
+    ace_privilege: bool,
     distance: bool,
     cooldown_table: Option<String>,
     cooldown_written_table: Option<String>,
@@ -77,12 +82,13 @@ struct Guards {
     validated_price: Option<(String, String)>,
     paid_item: Option<String>,
     paid_fixed_item: bool,
+    sold_price: Option<String>,
 }
 
 impl Guards {
     fn reward_is_protected(&self) -> bool {
-        self.authorization
-            || (self.distance
+        self.ace_privilege
+            || ((self.authorization || self.distance)
                 && self.cooldown_table.is_some()
                 && self.cooldown_table == self.cooldown_written_table)
     }
@@ -90,6 +96,7 @@ impl Guards {
     fn join(&self, other: &Self) -> Self {
         Self {
             authorization: self.authorization && other.authorization,
+            ace_privilege: self.ace_privilege && other.ace_privilege,
             distance: self.distance && other.distance,
             cooldown_table: (self.cooldown_table == other.cooldown_table)
                 .then(|| self.cooldown_table.clone())
@@ -103,6 +110,7 @@ impl Guards {
             validated_price: same_option(&self.validated_price, &other.validated_price),
             paid_item: same_option(&self.paid_item, &other.paid_item),
             paid_fixed_item: self.paid_fixed_item && other.paid_fixed_item,
+            sold_price: same_option(&self.sold_price, &other.sold_price),
         }
     }
 }
@@ -136,6 +144,7 @@ struct FlowVisitor<'a> {
     facts: HashMap<String, ValueFact>,
     parameter_names: HashSet<String>,
     local_scopes: Vec<HashMap<String, Option<ValueFact>>>,
+    rebound_table_paths: HashSet<String>,
     helpers: &'a HashMap<String, FunctionBody>,
     active_helpers: HashSet<String>,
     guards: Guards,
@@ -165,6 +174,7 @@ impl<'a> FlowVisitor<'a> {
                 .map(|parameter| parameter.name.clone())
                 .collect(),
             local_scopes: Vec::new(),
+            rebound_table_paths: HashSet::new(),
             helpers: &handler.helpers,
             active_helpers: HashSet::new(),
             guards: Guards::default(),
@@ -209,18 +219,30 @@ impl<'a> FlowVisitor<'a> {
                     (name.token().to_string() == "Config").then_some(ValueFact::ServerDerived)
                 })
                 .unwrap_or(ValueFact::Unknown),
-            Var::Expression(expression) => self
-                .facts
-                .get(&static_field_path(expression).unwrap_or_else(|| expression.to_string()))
-                .copied()
-                .or_else(|| {
-                    variable_root_name(expression).and_then(|name| self.facts.get(&name).copied())
-                })
-                .or_else(|| {
-                    (variable_root_name(expression).as_deref() == Some("Config"))
-                        .then_some(ValueFact::ServerDerived)
-                })
-                .unwrap_or(ValueFact::Unknown),
+            Var::Expression(expression) => {
+                let path = static_field_path(expression).unwrap_or_else(|| expression.to_string());
+                if let Some(fact) = self.facts.get(&path) {
+                    return *fact;
+                }
+                let root = variable_root_name(expression);
+                if root.as_deref() == Some("Config") && !self.is_shadowed_root("Config") {
+                    if let Some(fact) = self.facts.get("Config") {
+                        return *fact;
+                    }
+                    if let Some(field) = expression.suffixes().find_map(|suffix| match suffix {
+                        Suffix::Index(full_moon::ast::Index::Dot { name, .. }) => {
+                            Some(name.token().to_string())
+                        }
+                        _ => None,
+                    }) && let Some(fact) = self.facts.get(&format!("Config.{field}"))
+                    {
+                        return *fact;
+                    }
+                    return ValueFact::ServerConfigured;
+                }
+                root.and_then(|name| self.facts.get(&name).copied())
+                    .unwrap_or(ValueFact::Unknown)
+            }
             #[allow(unreachable_patterns)]
             _ => ValueFact::Unknown,
         }
@@ -236,6 +258,7 @@ impl<'a> FlowVisitor<'a> {
         }
         let arguments = call_arguments(call);
         match target.as_deref() {
+            Some("GetGameTimer") if arguments.is_empty() => ValueFact::ServerTimer,
             Some("tonumber") | Some("tostring") => arguments
                 .first()
                 .map(|argument| self.fact(argument))
@@ -274,6 +297,14 @@ impl<'a> FlowVisitor<'a> {
 
     fn bind(&mut self, name: String, fact: ValueFact) {
         self.invalidate_purchase_name(&name);
+        self.invalidate_cooldown_path(&name);
+        if !self
+            .local_scopes
+            .iter()
+            .any(|scope| scope.contains_key(&name))
+        {
+            self.rebound_table_paths.insert(name.clone());
+        }
         if !name.contains(['.', '[']) {
             let prefix = format!("{name}.");
             self.facts.retain(|key, _| !key.starts_with(&prefix));
@@ -304,6 +335,22 @@ impl<'a> FlowVisitor<'a> {
         }
         if self.guards.paid_item.as_deref() == Some(name) {
             self.guards.paid_item = None;
+        }
+        if self.guards.sold_price.as_deref() == Some(name) {
+            self.guards.sold_price = None;
+        }
+    }
+
+    fn invalidate_cooldown_path(&mut self, path: &str) {
+        let invalidates = |slot: &Option<String>| {
+            slot.as_ref()
+                .is_some_and(|slot| slot == path || slot.starts_with(&format!("{path}.")))
+        };
+        if invalidates(&self.guards.cooldown_table) {
+            self.guards.cooldown_table = None;
+        }
+        if invalidates(&self.guards.cooldown_written_table) {
+            self.guards.cooldown_written_table = None;
         }
     }
 
@@ -470,7 +517,11 @@ impl<'a> FlowVisitor<'a> {
                         .get(recipient)
                         .is_some_and(|argument| self.fact(argument).is_client_controlled()))
             {
-                self.report_reward_or_bad_guard(call, arguments.get(value).copied());
+                self.report_reward_or_bad_guard(
+                    call,
+                    arguments.get(value).copied(),
+                    arguments.get(recipient).copied(),
+                );
             }
             return;
         }
@@ -602,7 +653,24 @@ impl<'a> FlowVisitor<'a> {
         }
     }
 
-    fn report_reward_or_bad_guard(&mut self, call: &FunctionCall, amount: Option<&Expression>) {
+    fn report_reward_or_bad_guard(
+        &mut self,
+        call: &FunctionCall,
+        amount: Option<&Expression>,
+        recipient: Option<&Expression>,
+    ) {
+        let sold_price_matches = amount.is_some_and(|amount| {
+            matches!(amount, Expression::Var(Var::Name(name))
+                if self.guards.sold_price.as_deref() == Some(name.token().to_string().as_str()))
+        });
+        let verified_sale = sold_price_matches
+            && recipient.is_some_and(|recipient| self.fact(recipient) == ValueFact::TrustedSource);
+        if sold_price_matches {
+            self.guards.sold_price = None;
+        }
+        if verified_sale {
+            return;
+        }
         if self.guards.client_controlled && !self.guards.reward_is_protected() {
             self.report(
                 call,
@@ -610,12 +678,15 @@ impl<'a> FlowVisitor<'a> {
                 "guard-on-client-data",
                 "A client-controlled condition is used as the only guard for a protected reward.",
             );
-        } else if amount.is_some_and(is_numeric_literal) && !self.guards.reward_is_protected() {
+        } else if amount.is_some_and(|amount| {
+            is_numeric_literal(amount) || self.fact(amount) == ValueFact::ServerConfigured
+        }) && !self.guards.reward_is_protected()
+        {
             self.report(
                 call,
                 Severity::Medium,
                 "unguarded-reward",
-                "A fixed server reward is reachable without an authorization, distance, and cooldown guard.",
+                "A server-configured reward is reachable without a verified entitlement or applicable server-side guards.",
             );
         }
     }
@@ -772,6 +843,7 @@ impl FlowVisitor<'_> {
     fn exit_scope(&mut self) {
         for (name, previous) in self.local_scopes.pop().expect("block scope") {
             self.invalidate_purchase_name(&name);
+            self.invalidate_cooldown_path(&name);
             if let Some(previous) = previous {
                 self.facts.insert(name, previous);
             } else {
@@ -851,7 +923,10 @@ impl FlowVisitor<'_> {
         };
         if root.token().to_string() != "Config"
             || self.is_shadowed_root("Config")
-            || self.fact(expression) != ValueFact::ServerDerived
+            || !matches!(
+                self.fact(expression),
+                ValueFact::ServerDerived | ValueFact::ServerConfigured
+            )
             || self
                 .facts
                 .get("Config.prices")
@@ -912,11 +987,20 @@ impl FlowVisitor<'_> {
             .collect::<Vec<_>>();
         for (index, variable) in assignment.variables().iter().enumerate() {
             let fact = values.get(index).copied().unwrap_or(ValueFact::Unknown);
-            if let (Var::Expression(variable), Some(value)) =
-                (variable, assignment.expressions().iter().nth(index))
-                && let Some(table) = self.is_source_indexed_timer_write(variable, value)
+            if let Var::Expression(variable) = variable
+                && let Some(slot) = self.source_indexed_slot(variable)
             {
-                self.guards.cooldown_written_table = Some(table);
+                if self.guards.cooldown_written_table.as_deref() == Some(slot.as_str()) {
+                    self.guards.cooldown_written_table = None;
+                }
+                if assignment
+                    .expressions()
+                    .iter()
+                    .nth(index)
+                    .is_some_and(|value| self.is_future_timer_write(value))
+                {
+                    self.guards.cooldown_written_table = Some(slot);
+                }
             }
             match variable {
                 Var::Name(name) => {
@@ -936,6 +1020,12 @@ impl FlowVisitor<'_> {
                         self.guards.shop_player = None;
                     }
                     if let Some(path) = static_field_path(expression) {
+                        self.invalidate_cooldown_path(&path);
+                        if !self.local_scopes.iter().any(|scope| {
+                            scope.contains_key(path.split('.').next().unwrap_or(&path))
+                        }) {
+                            self.rebound_table_paths.insert(path.clone());
+                        }
                         self.facts.insert(path, fact);
                     } else if let Some(root) = variable_root_name(expression) {
                         let aggregate =
@@ -949,18 +1039,30 @@ impl FlowVisitor<'_> {
         }
     }
 
-    fn is_source_indexed_timer_write(
-        &self,
-        variable: &full_moon::ast::VarExpression,
-        value: &Expression,
-    ) -> Option<String> {
-        (self.contains_native_call(value, "GetGameTimer")
-            && variable.suffixes().any(|suffix| {
-                matches!(suffix, Suffix::Index(full_moon::ast::Index::Brackets { expression, .. })
-                    if self.fact(expression) == ValueFact::TrustedSource)
-            }))
-        .then(|| variable_root_name(variable))
-        .flatten()
+    fn is_future_timer_write(&self, value: &Expression) -> bool {
+        match value {
+            Expression::Parentheses { expression, .. } => self.is_future_timer_write(expression),
+            Expression::BinaryOperator {
+                lhs,
+                binop: BinOp::Plus(_),
+                rhs,
+            } => {
+                (self.is_timer_value(lhs)
+                    && static_number(rhs).is_some_and(|delay| delay.is_finite() && delay > 0.0))
+                    || (self.is_timer_value(rhs)
+                        && static_number(lhs).is_some_and(|delay| delay.is_finite() && delay > 0.0))
+            }
+            _ => false,
+        }
+    }
+
+    fn is_timer_value(&self, expression: &Expression) -> bool {
+        match expression {
+            Expression::Parentheses { expression, .. } => self.is_timer_value(expression),
+            Expression::FunctionCall(call) => self.call_result_fact(call) == ValueFact::ServerTimer,
+            Expression::Var(Var::Name(_)) => self.fact(expression) == ValueFact::ServerTimer,
+            _ => false,
+        }
     }
 
     fn inspect_expression_calls(&mut self, expression: &Expression) {
@@ -1063,7 +1165,9 @@ impl FlowVisitor<'_> {
             self.guards.client_controlled |= client_controlled;
             self.guards.authorization |=
                 !client_controlled && self.condition_is_authorization(condition, false);
-            self.apply_purchase_guard(condition, true);
+            self.guards.ace_privilege |=
+                !client_controlled && self.condition_is_ace_privilege(condition, false);
+            self.apply_transaction_guard(condition, true);
             self.guards.distance |=
                 !client_controlled && self.condition_is_distance(condition, false);
             if !client_controlled
@@ -1089,7 +1193,9 @@ impl FlowVisitor<'_> {
                 self.guards.client_controlled |= client_controlled;
                 self.guards.authorization |= !client_controlled
                     && self.condition_is_authorization(statement.condition(), true);
-                self.apply_purchase_guard(statement.condition(), false);
+                self.guards.ace_privilege |= !client_controlled
+                    && self.condition_is_ace_privilege(statement.condition(), true);
+                self.apply_transaction_guard(statement.condition(), false);
             }
             self.analyze_block(else_block);
             if !self.terminated && !block_returns(else_block) {
@@ -1104,7 +1210,9 @@ impl FlowVisitor<'_> {
                 let client_controlled = self.condition_uses_client_data(statement.condition());
                 self.guards.authorization |= !client_controlled
                     && self.condition_is_authorization(statement.condition(), true);
-                self.apply_purchase_guard(statement.condition(), false);
+                self.guards.ace_privilege |= !client_controlled
+                    && self.condition_is_ace_privilege(statement.condition(), true);
+                self.apply_transaction_guard(statement.condition(), false);
                 self.guards.distance |=
                     !client_controlled && self.condition_is_distance(statement.condition(), true);
                 if !client_controlled
@@ -1154,7 +1262,7 @@ impl FlowVisitor<'_> {
         }
     }
 
-    fn apply_purchase_guard(&mut self, condition: &Expression, desired_truth: bool) {
+    fn apply_transaction_guard(&mut self, condition: &Expression, desired_truth: bool) {
         if let Some((price, item)) = &self.guards.catalog_price
             && condition_proves(condition, desired_truth, &|atom, truth| {
                 truth
@@ -1163,7 +1271,7 @@ impl FlowVisitor<'_> {
         {
             self.guards.validated_price = Some((price.clone(), item.clone()));
         }
-        if let Some(payment) = direct_payment_call(condition)
+        if let Some(payment) = direct_checked_call(condition)
             && condition_proves(condition, desired_truth, &|atom, truth| {
                 truth && self.verified_payment(atom).is_some()
             })
@@ -1173,6 +1281,14 @@ impl FlowVisitor<'_> {
                 Some(item) => self.guards.paid_item = Some(item),
                 None => self.guards.paid_fixed_item = true,
             }
+        }
+        if let Some(removal) = direct_checked_call(condition)
+            && condition_proves(condition, desired_truth, &|atom, truth| {
+                truth && self.verified_sale_removal(atom).is_some()
+            })
+            && let Some(price) = self.verified_sale_removal(removal)
+        {
+            self.guards.sold_price = Some(price);
         }
     }
 
@@ -1197,17 +1313,30 @@ impl FlowVisitor<'_> {
             .then(|| Some(item.clone()))
     }
 
+    fn verified_sale_removal(&self, expression: &Expression) -> Option<String> {
+        let Expression::FunctionCall(call) = expression else {
+            return None;
+        };
+        let target = call_target(call)?;
+        if target != "exports.ox_inventory.RemoveItem" || self.is_shadowed_root(&target) {
+            return None;
+        }
+        let (price, item) = self.guards.validated_price.as_ref()?;
+        let arguments = call_arguments(call);
+        if arguments.first().is_none_or(|source| self.fact(source) != ValueFact::TrustedSource)
+            || !arguments.get(1).is_some_and(|value| {
+                matches!(value, Expression::Var(Var::Name(name)) if name.token().to_string() == *item)
+            })
+            || !arguments.get(2).is_some_and(|amount| is_single_item(amount))
+        {
+            return None;
+        }
+        Some(price.clone())
+    }
+
     fn condition_is_authorization(&self, condition: &Expression, after_return: bool) -> bool {
         condition_proves(condition, !after_return, &|atom, truth| match atom {
-            Expression::FunctionCall(call) => {
-                truth
-                    && call_target(call).as_deref() == Some("IsPlayerAceAllowed")
-                    && !self.is_shadowed_root("IsPlayerAceAllowed")
-                    && call_arguments(call)
-                        .first()
-                        .is_some_and(|argument| self.fact(argument) == ValueFact::TrustedSource)
-                    && matches!(call_arguments(call).get(1), Some(Expression::String(_)))
-            }
+            Expression::FunctionCall(_) => self.trusted_ace_atom(atom, truth),
             Expression::BinaryOperator { lhs, binop, rhs } => {
                 let Expression::Var(Var::Expression(variable)) = &**lhs else {
                     return false;
@@ -1226,6 +1355,25 @@ impl FlowVisitor<'_> {
             }
             _ => false,
         })
+    }
+
+    fn condition_is_ace_privilege(&self, condition: &Expression, after_return: bool) -> bool {
+        condition_proves(condition, !after_return, &|atom, truth| {
+            self.trusted_ace_atom(atom, truth)
+        })
+    }
+
+    fn trusted_ace_atom(&self, atom: &Expression, truth: bool) -> bool {
+        let Expression::FunctionCall(call) = atom else {
+            return false;
+        };
+        truth
+            && call_target(call).as_deref() == Some("IsPlayerAceAllowed")
+            && !self.is_shadowed_root("IsPlayerAceAllowed")
+            && call_arguments(call)
+                .first()
+                .is_some_and(|argument| self.fact(argument) == ValueFact::TrustedSource)
+            && matches!(call_arguments(call).get(1), Some(Expression::String(_)))
     }
 
     fn condition_is_distance(&self, condition: &Expression, after_return: bool) -> bool {
@@ -1259,8 +1407,8 @@ impl FlowVisitor<'_> {
             };
             let left = self.source_indexed_table(lhs).as_deref() == Some(table.as_str());
             let right = self.source_indexed_table(rhs).as_deref() == Some(table.as_str());
-            let left_timer = self.contains_native_call(lhs, "GetGameTimer");
-            let right_timer = self.contains_native_call(rhs, "GetGameTimer");
+            let left_timer = self.is_timer_value(lhs);
+            let right_timer = self.is_timer_value(rhs);
             ((left && right_timer && !right && !left_timer)
                 || (right && left_timer && !left && !right_timer))
                 && comparison_proves_not_greater(binop, truth, left)
@@ -1268,37 +1416,9 @@ impl FlowVisitor<'_> {
         .then_some(table)
     }
 
-    fn contains_native_call(&self, expression: &Expression, target: &str) -> bool {
-        match expression {
-            Expression::FunctionCall(call) => {
-                (call_target(call).as_deref() == Some(target) && !self.is_shadowed_root(target))
-                    || call_arguments(call)
-                        .iter()
-                        .any(|argument| self.contains_native_call(argument, target))
-            }
-            Expression::BinaryOperator { lhs, rhs, .. } => {
-                self.contains_native_call(lhs, target) || self.contains_native_call(rhs, target)
-            }
-            Expression::Parentheses { expression, .. }
-            | Expression::UnaryOperator { expression, .. } => {
-                self.contains_native_call(expression, target)
-            }
-            _ => false,
-        }
-    }
-
     fn source_indexed_table(&self, expression: &Expression) -> Option<String> {
         match expression {
-            Expression::Var(Var::Expression(variable)) => {
-                variable.suffixes().find_map(|suffix| match suffix {
-                    Suffix::Index(full_moon::ast::Index::Brackets { expression, .. })
-                        if self.fact(expression) == ValueFact::TrustedSource =>
-                    {
-                        variable_root_name(variable)
-                    }
-                    _ => None,
-                })
-            }
+            Expression::Var(Var::Expression(variable)) => self.source_indexed_slot(variable),
             Expression::BinaryOperator { lhs, rhs, .. } => self
                 .source_indexed_table(lhs)
                 .or_else(|| self.source_indexed_table(rhs)),
@@ -1306,6 +1426,35 @@ impl FlowVisitor<'_> {
             | Expression::UnaryOperator { expression, .. } => self.source_indexed_table(expression),
             _ => None,
         }
+    }
+
+    fn source_indexed_slot(&self, variable: &full_moon::ast::VarExpression) -> Option<String> {
+        let mut path = variable_root_name(variable)?;
+        let mut indexed = false;
+        for suffix in variable.suffixes() {
+            match suffix {
+                Suffix::Index(full_moon::ast::Index::Dot { name, .. }) if !indexed => {
+                    path.push('.');
+                    path.push_str(&name.token().to_string());
+                }
+                Suffix::Index(full_moon::ast::Index::Brackets { expression, .. })
+                    if !indexed && self.fact(expression) == ValueFact::TrustedSource =>
+                {
+                    indexed = true;
+                }
+                _ => return None,
+            }
+        }
+        (indexed
+            && !self
+                .local_scopes
+                .iter()
+                .any(|scope| scope.contains_key(path.split('.').next().unwrap_or(&path)))
+            && !self
+                .rebound_table_paths
+                .iter()
+                .any(|rebound| path == *rebound || path.starts_with(&format!("{rebound}."))))
+        .then_some(path)
     }
 
     fn contains_server_coordinate_call(&self, expression: &Expression) -> bool {
@@ -1387,6 +1536,7 @@ impl FlowVisitor<'_> {
                 })
                 .collect(),
             local_scopes: Vec::new(),
+            rebound_table_paths: self.rebound_table_paths.clone(),
             helpers: self.helpers,
             active_helpers: self.active_helpers.clone(),
             guards: self.guards.clone(),
@@ -1459,13 +1609,13 @@ fn comparison_proves_not_greater(binop: &BinOp, truth: bool, measured_on_left: b
     }
 }
 
-fn direct_payment_call(condition: &Expression) -> Option<&Expression> {
+fn direct_checked_call(condition: &Expression) -> Option<&Expression> {
     match condition {
         Expression::Parentheses { expression, .. }
         | Expression::UnaryOperator {
             unop: UnOp::Not(_),
             expression,
-        } => direct_payment_call(expression),
+        } => direct_checked_call(expression),
         Expression::FunctionCall(_) => Some(condition),
         _ => None,
     }

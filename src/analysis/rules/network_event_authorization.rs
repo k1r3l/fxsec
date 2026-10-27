@@ -2464,6 +2464,273 @@ mod tests {
         assert!(findings[0].message.contains("[unguarded-reward]"));
     }
 
+    #[test]
+    fn server_configured_rewards_need_a_guard_or_a_verified_sale() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('free-config', function()
+                    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+                end)
+                RegisterNetEvent('free-alias', function()
+                    local reward = Config.reward
+                    exports.qbx_core:AddMoney(source, 'cash', reward)
+                end)
+                RegisterNetEvent('sale', function(item)
+                    local price = Config.prices[item]
+                    if not price then return end
+                    if not exports.ox_inventory:RemoveItem(source, item, 1) then return end
+                    exports.qbx_core:AddMoney(source, 'cash', price)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 2);
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.message.contains("[unguarded-reward]"))
+        );
+    }
+
+    #[test]
+    fn an_unchecked_or_unrelated_item_removal_does_not_justify_a_payout() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('free-sale', function(item)
+                    local price = Config.prices[item]
+                    if not price then return end
+                    exports.qbx_core:AddMoney(source, 'cash', price)
+                end)
+                RegisterNetEvent('ignored-removal', function(item)
+                    local price = Config.prices[item]
+                    if not price then return end
+                    exports.ox_inventory:RemoveItem(source, item, 1)
+                    exports.qbx_core:AddMoney(source, 'cash', price)
+                end)
+                RegisterNetEvent('wrong-item', function(item, other)
+                    local price = Config.prices[item]
+                    if not price then return end
+                    if not exports.ox_inventory:RemoveItem(source, other, 1) then return end
+                    exports.qbx_core:AddMoney(source, 'cash', price)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 3);
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.message.contains("[unguarded-reward]")
+                    || finding.message.contains("[guard-on-client-data]"))
+        );
+    }
+
+    #[test]
+    fn one_verified_item_removal_cannot_justify_two_payouts() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('double-sale', function(item)
+                    local price = Config.prices[item]
+                    if not price then return end
+                    if not exports.ox_inventory:RemoveItem(source, item, 1) then return end
+                    exports.qbx_core:AddMoney(source, 'cash', price)
+                    exports.qbx_core:AddMoney(source, 'cash', price)
+                end)
+                RegisterNetEvent('guarded-reward', function()
+                    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end
+                    if cooldowns[source] > GetGameTimer() then return end
+                    cooldowns[source] = GetGameTimer() + 30000
+                    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].location.line, 7);
+    }
+
+    #[test]
+    fn a_cooldown_update_must_match_the_checked_slot_and_extend_the_timer() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('wrong-slot', function()
+                    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end
+                    if cooldowns.delivery[source] > GetGameTimer() then return end
+                    cooldowns.shop[source] = GetGameTimer() + 30000
+                    exports.qbx_core:AddMoney(source, 'cash', 250)
+                end)
+                RegisterNetEvent('expired-update', function()
+                    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end
+                    if cooldowns[source] > GetGameTimer() then return end
+                    cooldowns[source] = GetGameTimer() - 30000
+                    exports.qbx_core:AddMoney(source, 'cash', 250)
+                end)
+                RegisterNetEvent('reset-update', function()
+                    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end
+                    if cooldowns[source] > GetGameTimer() then return end
+                    cooldowns[source] = GetGameTimer() + 30000
+                    cooldowns[source] = 0
+                    exports.qbx_core:AddMoney(source, 'cash', 250)
+                end)
+                RegisterNetEvent('valid', function()
+                    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end
+                    if cooldowns[source] > GetGameTimer() then return end
+                    cooldowns[source] = GetGameTimer() + 30000
+                    exports.qbx_core:AddMoney(source, 'cash', 250)
+                end)
+                RegisterNetEvent('valid-slot', function()
+                    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end
+                    if cooldowns.delivery[source] > GetGameTimer() then return end
+                    cooldowns.delivery[source] = GetGameTimer() + 30000
+                    exports.qbx_core:AddMoney(source, 'cash', 250)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 3);
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.message.contains("[unguarded-reward]"))
+        );
+    }
+
+    #[test]
+    fn job_membership_alone_does_not_prevent_repeated_rewards() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('job-only', function()
+                    local player = exports.qbx_core:GetPlayer(source)
+                    if not player or player.PlayerData.job.name ~= 'trucker' then return end
+                    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+                end)
+                RegisterNetEvent('job-and-cooldown', function()
+                    local player = exports.qbx_core:GetPlayer(source)
+                    if not player or player.PlayerData.job.name ~= 'trucker' then return end
+                    if cooldowns[source] > GetGameTimer() then return end
+                    cooldowns[source] = GetGameTimer() + 30000
+                    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+                end)
+                RegisterNetEvent('admin-grant', function()
+                    if not IsPlayerAceAllowed(source, 'admin.reward') then return end
+                    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].location.line, 5);
+        assert!(findings[0].message.contains("[unguarded-reward]"));
+    }
+
+    #[test]
+    fn local_timer_alias_preserves_a_legitimate_cooldown() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                local cooldowns = {}
+                RegisterNetEvent('collect', function()
+                    local src = source
+                    local player = exports.qbx_core:GetPlayer(src)
+                    if not player or player.PlayerData.job.name ~= 'trucker' then return end
+                    if #(GetEntityCoords(GetPlayerPed(src)) - Config.zone) > 5.0 then return end
+                    local now = GetGameTimer()
+                    if (cooldowns[src] or 0) > now then return end
+                    cooldowns[src] = now + 30000
+                    exports.qbx_core:AddMoney(src, 'cash', Config.reward)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        assert!(InsecureNetworkEventRule.analyze(&resource).is_empty());
+    }
+
+    #[test]
+    fn overwritten_or_shadowed_timer_alias_does_not_prove_a_cooldown() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('overwritten', function(client_time)
+                    local now = GetGameTimer()
+                    now = client_time
+                    if cooldowns[source] > now then return end
+                    cooldowns[source] = now + 30000
+                    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+                end)
+                RegisterNetEvent('shadowed', function()
+                    local GetGameTimer = function() return 0 end
+                    local now = GetGameTimer()
+                    if cooldowns[source] > now then return end
+                    cooldowns[source] = now + 30000
+                    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 2);
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.message.contains("[unguarded-reward]"))
+        );
+    }
+
+    #[test]
+    fn cooldown_storage_recreated_on_each_event_does_not_protect_a_reward() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                local persistent = {}
+                RegisterNetEvent('local-table', function()
+                    local cooldowns = {}
+                    if cooldowns[source] > GetGameTimer() then return end
+                    cooldowns[source] = GetGameTimer() + 30000
+                    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end
+                    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+                end)
+                RegisterNetEvent('rebound-table', function()
+                    persistent = {}
+                    if persistent[source] > GetGameTimer() then return end
+                    persistent[source] = GetGameTimer() + 30000
+                    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end
+                    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+                end)
+                RegisterNetEvent('persistent-table', function()
+                    if persistent[source] > GetGameTimer() then return end
+                    persistent[source] = GetGameTimer() + 30000
+                    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end
+                    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+                end)
+                RegisterNetEvent('shadowed-table', function()
+                    do local persistent = {} end
+                    if persistent[source] > GetGameTimer() then return end
+                    persistent[source] = GetGameTimer() + 30000
+                    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end
+                    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 2);
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.message.contains("[unguarded-reward]"))
+        );
+    }
+
     fn resource_with_source(path: &str, source: &str, side: ExecutionSide) -> Resource {
         let root = PathBuf::from("fixture");
         let manifest_source = match side {
