@@ -28,6 +28,15 @@ pub struct CooldownSpec {
 }
 
 impl CooldownPolicy {
+    pub fn from_argument(value: &str) -> Result<Self> {
+        if value.trim_start().starts_with('{') {
+            Self::parse(value)
+                .context("invalid inline policy; check shell quoting or use a JSON file")
+        } else {
+            Self::load(Path::new(value))
+        }
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let contents = fs::read_to_string(path)
             .with_context(|| format!("failed to read policy `{}`", path.display()))?;
@@ -35,6 +44,7 @@ impl CooldownPolicy {
     }
 
     pub fn parse(contents: &str) -> Result<Self> {
+        let contents = contents.strip_prefix('\u{feff}').unwrap_or(contents);
         let policy: Self = serde_json::from_str(contents).context("invalid JSON policy")?;
         if policy.version != 1 {
             bail!("unsupported policy version {}; expected 1", policy.version);
@@ -90,7 +100,46 @@ fn valid_target(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        fs,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
     use super::CooldownPolicy;
+
+    static NEXT_FILE_ID: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn accepts_inline_json_and_a_json_file() {
+        let json = r#"{"version":1,"cooldowns":[{"resource":"delivery","check":"Cooldown.IsActive","arm":"Cooldown.Start"}]}"#;
+        assert_eq!(
+            CooldownPolicy::from_argument(json).unwrap().specs().len(),
+            1
+        );
+        assert_eq!(
+            CooldownPolicy::from_argument(&format!("  {json}"))
+                .unwrap()
+                .specs()
+                .len(),
+            1
+        );
+
+        let file = std::env::temp_dir().join(format!(
+            "fxsec-policy-{}-{}.json",
+            std::process::id(),
+            NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::write(&file, format!("\u{feff}{json}")).expect("write test policy");
+        let loaded = CooldownPolicy::from_argument(file.to_str().expect("UTF-8 test path"));
+        fs::remove_file(&file).expect("remove test policy");
+        assert_eq!(loaded.unwrap().specs().len(), 1);
+    }
+
+    #[test]
+    fn invalid_inline_json_does_not_fall_back_to_a_file() {
+        let error = CooldownPolicy::from_argument("{not json}").unwrap_err();
+        assert!(error.to_string().contains("invalid inline policy"));
+    }
 
     #[test]
     fn validates_policy_shape_and_targets() {

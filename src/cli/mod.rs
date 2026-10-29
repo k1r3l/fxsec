@@ -28,8 +28,8 @@ pub struct Cli {
 enum Command {
     Scan {
         path: PathBuf,
-        #[arg(long, help = "JSON policy for custom cooldown check and arm calls")]
-        policy: Option<PathBuf>,
+        #[arg(long, help = "JSON policy object or path to a JSON policy file")]
+        policy: Option<String>,
         #[arg(long, value_enum, default_value_t = Format::Text)]
         format: Format,
         #[arg(long, value_enum)]
@@ -150,7 +150,9 @@ pub fn run_cli() -> Result<()> {
             max_concat_operators,
         } => {
             let rules = match policy {
-                Some(path) => RuleRegistry::with_cooldown_policy(CooldownPolicy::load(&path)?),
+                Some(value) => {
+                    RuleRegistry::with_cooldown_policy(CooldownPolicy::from_argument(&value)?)
+                }
                 None => RuleRegistry::with_default_rules(),
             };
             if matches!(format, Format::Text) {
@@ -416,8 +418,6 @@ fn json_string(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
-
     use clap::Parser;
 
     use crate::analysis::Severity;
@@ -447,7 +447,17 @@ mod tests {
         let Command::Scan { policy, .. } = cli.command else {
             panic!("expected scan command");
         };
-        assert_eq!(policy, Some(PathBuf::from("ci/policy.json")));
+        assert_eq!(policy.as_deref(), Some("ci/policy.json"));
+    }
+
+    #[test]
+    fn scan_accepts_inline_cooldown_policy_json() {
+        let json = r#"{"version":1,"cooldowns":[]}"#;
+        let cli = Cli::try_parse_from(["fxsec", "scan", "resources", "--policy", json]).unwrap();
+        let Command::Scan { policy, .. } = cli.command else {
+            panic!("expected scan command");
+        };
+        assert_eq!(policy.as_deref(), Some(json));
     }
 
     #[test]
