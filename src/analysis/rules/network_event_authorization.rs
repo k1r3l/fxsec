@@ -3015,6 +3015,49 @@ mod tests {
         assert!(findings[0].message.contains("[unguarded-reward]"));
     }
 
+    #[test]
+    fn returned_table_reset_does_not_invalidate_continuing_cooldown_path() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                local cooldowns = {}
+                RegisterNetEvent('reset-and-return', function()
+                    if Config.reset then
+                        cooldowns = {}
+                        return
+                    end
+                    if cooldowns[source] > GetGameTimer() then return end
+                    cooldowns[source] = GetGameTimer() + 30000
+                    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end
+                    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+                end)
+                RegisterNetEvent('reset-and-continue', function()
+                    if Config.reset then
+                        cooldowns = {}
+                    end
+                    if cooldowns[source] > GetGameTimer() then return end
+                    cooldowns[source] = GetGameTimer() + 30000
+                    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end
+                    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+                end)
+                RegisterNetEvent('reset-loop-and-return', function()
+                    while Config.reset do
+                        cooldowns = {}
+                        return
+                    end
+                    if cooldowns[source] > GetGameTimer() then return end
+                    cooldowns[source] = GetGameTimer() + 30000
+                    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end
+                    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("[unguarded-reward]"));
+    }
+
     fn resource_with_source(path: &str, source: &str, side: ExecutionSide) -> Resource {
         let root = PathBuf::from("fixture");
         let manifest_source = match side {

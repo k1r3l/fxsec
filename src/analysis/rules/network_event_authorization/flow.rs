@@ -970,6 +970,7 @@ impl FlowVisitor<'_> {
     fn analyze_optional_loop(&mut self, block: &Block) {
         let entry_facts = self.facts.clone();
         let entry_guards = self.guards.clone();
+        let entry_rebound_tables = self.rebound_table_paths.clone();
         self.analyze_block(block);
         if !self.terminated {
             self.facts = join_branch_facts(&[
@@ -980,6 +981,7 @@ impl FlowVisitor<'_> {
         } else {
             self.facts = entry_facts;
             self.guards = entry_guards;
+            self.rebound_table_paths = entry_rebound_tables;
             self.terminated = false;
         }
     }
@@ -1153,7 +1155,9 @@ impl FlowVisitor<'_> {
     fn analyze_if(&mut self, statement: &If) {
         let entry_facts = self.facts.clone();
         let entry_guards = self.guards.clone();
+        let entry_rebound_tables = self.rebound_table_paths.clone();
         let mut outcomes = Vec::new();
+        let mut rebound_outcomes = Vec::new();
         let mut may_reach_next = true;
         let mut remaining_guards = entry_guards.clone();
         let branches = std::iter::once((statement.condition(), statement.block())).chain(
@@ -1169,6 +1173,7 @@ impl FlowVisitor<'_> {
             }
             self.facts = entry_facts.clone();
             self.guards = remaining_guards.clone();
+            self.rebound_table_paths = entry_rebound_tables.clone();
             self.terminated = false;
             self.inspect_expression_calls(condition);
             let truth = static_truth(condition);
@@ -1177,6 +1182,7 @@ impl FlowVisitor<'_> {
                 self.analyze_block(block);
                 if !self.terminated && !block_returns(block) {
                     outcomes.push((self.facts.clone(), self.guards.clone()));
+                    rebound_outcomes.push(self.rebound_table_paths.clone());
                 }
             }
             if truth == Some(true) {
@@ -1184,6 +1190,7 @@ impl FlowVisitor<'_> {
             } else {
                 self.facts = entry_facts.clone();
                 self.guards = remaining_guards.clone();
+                self.rebound_table_paths = entry_rebound_tables.clone();
                 self.record_condition_guard(condition, false);
                 remaining_guards = self.guards.clone();
             }
@@ -1191,11 +1198,13 @@ impl FlowVisitor<'_> {
 
         self.facts = entry_facts;
         self.guards = remaining_guards;
+        self.rebound_table_paths = entry_rebound_tables;
         self.terminated = false;
         if may_reach_next && let Some(else_block) = statement.else_block() {
             self.analyze_block(else_block);
             if !self.terminated && !block_returns(else_block) {
                 outcomes.push((self.facts.clone(), self.guards.clone()));
+                rebound_outcomes.push(self.rebound_table_paths.clone());
             }
         } else if may_reach_next {
             if block_returns(statement.block())
@@ -1205,12 +1214,14 @@ impl FlowVisitor<'_> {
                 self.mark_bounded_client_values(statement.condition());
             }
             outcomes.push((self.facts.clone(), self.guards.clone()));
+            rebound_outcomes.push(self.rebound_table_paths.clone());
         }
         if outcomes.is_empty() {
             self.terminated = true;
             return;
         }
         self.facts = join_branch_facts(&outcomes);
+        self.rebound_table_paths = rebound_outcomes.into_iter().flatten().collect();
         self.terminated = false;
         self.guards = outcomes
             .iter()
