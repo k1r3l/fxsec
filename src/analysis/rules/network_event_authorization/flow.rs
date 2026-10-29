@@ -1386,21 +1386,54 @@ impl FlowVisitor<'_> {
 
     fn condition_is_distance(&self, condition: &Expression, after_return: bool) -> bool {
         condition_proves(condition, !after_return, &|atom, truth| {
+            if self.condition_uses_client_data(atom) {
+                return false;
+            }
             let Expression::BinaryOperator { lhs, binop, rhs } = atom else {
                 return false;
             };
-            let left = self.has_server_coordinates(lhs);
-            let right = self.has_server_coordinates(rhs);
+            let left = self.has_server_distance(lhs);
+            let right = self.has_server_distance(rhs);
             left != right && comparison_proves_not_greater(binop, truth, left)
         })
     }
 
-    fn has_server_coordinates(&self, expression: &Expression) -> bool {
-        let text = expression.to_string();
-        self.contains_server_coordinate_call(expression)
-            || self.facts.iter().any(|(name, fact)| {
-                *fact == ValueFact::ServerCoordinates && contains_identifier(&text, name)
-            })
+    fn has_server_distance(&self, expression: &Expression) -> bool {
+        let Expression::UnaryOperator {
+            unop: UnOp::Hash(_),
+            expression,
+        } = without_parentheses(expression)
+        else {
+            return false;
+        };
+        let Expression::BinaryOperator {
+            lhs,
+            binop: BinOp::Minus(_),
+            rhs,
+        } = without_parentheses(expression)
+        else {
+            return false;
+        };
+        let left = self.is_server_coordinate_value(lhs);
+        let right = self.is_server_coordinate_value(rhs);
+        let other = if left { rhs } else { lhs };
+        left != right
+            && matches!(
+                self.fact(other),
+                ValueFact::ServerDerived
+                    | ValueFact::ServerConfigured
+                    | ValueFact::ServerCoordinates
+            )
+    }
+
+    fn is_server_coordinate_value(&self, expression: &Expression) -> bool {
+        match without_parentheses(expression) {
+            Expression::FunctionCall(call) => {
+                self.call_result_fact(call) == ValueFact::ServerCoordinates
+            }
+            Expression::Var(Var::Name(_)) => self.fact(expression) == ValueFact::ServerCoordinates,
+            _ => false,
+        }
     }
 
     fn condition_cooldown_table(
@@ -1438,6 +1471,13 @@ impl FlowVisitor<'_> {
 
     fn source_indexed_slot(&self, variable: &full_moon::ast::VarExpression) -> Option<String> {
         let mut path = variable_root_name(variable)?;
+        if self
+            .facts
+            .get(&path)
+            .is_some_and(|fact| matches!(fact, ValueFact::ClientControlled | ValueFact::Bounded))
+        {
+            return None;
+        }
         let mut indexed = false;
         for suffix in variable.suffixes() {
             match suffix {
@@ -1454,6 +1494,9 @@ impl FlowVisitor<'_> {
             }
         }
         (indexed
+            && !self.facts.get(&path).is_some_and(|fact| {
+                matches!(fact, ValueFact::ClientControlled | ValueFact::Bounded)
+            })
             && !self
                 .local_scopes
                 .iter()
@@ -1463,27 +1506,6 @@ impl FlowVisitor<'_> {
                 .iter()
                 .any(|rebound| path == *rebound || path.starts_with(&format!("{rebound}."))))
         .then_some(path)
-    }
-
-    fn contains_server_coordinate_call(&self, expression: &Expression) -> bool {
-        match expression {
-            Expression::FunctionCall(call) => {
-                (call_target(call).as_deref() == Some("GetEntityCoords")
-                    && self.call_result_fact(call) == ValueFact::ServerCoordinates)
-                    || call_arguments(call)
-                        .iter()
-                        .any(|argument| self.contains_server_coordinate_call(argument))
-            }
-            Expression::BinaryOperator { lhs, rhs, .. } => {
-                self.contains_server_coordinate_call(lhs)
-                    || self.contains_server_coordinate_call(rhs)
-            }
-            Expression::Parentheses { expression, .. }
-            | Expression::UnaryOperator { expression, .. } => {
-                self.contains_server_coordinate_call(expression)
-            }
-            _ => false,
-        }
     }
 
     fn mark_bounded_client_values(&mut self, condition: &Expression) {
@@ -1719,13 +1741,14 @@ fn numeric_for_runs(statement: &NumericFor) -> Option<bool> {
     Some((end - start) / step >= 0.0)
 }
 
-fn contains_identifier(text: &str, name: &str) -> bool {
-    text.match_indices(name).any(|(index, _)| {
-        let before = text[..index].chars().next_back();
-        let after = text[index + name.len()..].chars().next();
-        !before.is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
-            && !after.is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
-    })
+fn without_parentheses(mut expression: &Expression) -> &Expression {
+    while let Expression::Parentheses {
+        expression: inner, ..
+    } = expression
+    {
+        expression = inner;
+    }
+    expression
 }
 
 fn call_target(call: &FunctionCall) -> Option<String> {

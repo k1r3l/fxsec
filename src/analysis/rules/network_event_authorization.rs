@@ -3058,6 +3058,108 @@ mod tests {
         assert!(findings[0].message.contains("[unguarded-reward]"));
     }
 
+    #[test]
+    fn client_supplied_cooldown_table_does_not_protect_a_reward() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                local persistent = {}
+                RegisterNetEvent('persistent-cooldown', function()
+                    if persistent[source] > GetGameTimer() then return end
+                    persistent[source] = GetGameTimer() + 30000
+                    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end
+                    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+                end)
+                RegisterNetEvent('client-cooldown', function(cooldowns)
+                    if cooldowns[source] > GetGameTimer() then return end
+                    cooldowns[source] = GetGameTimer() + 30000
+                    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end
+                    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("[guard-on-client-data]"));
+    }
+
+    #[test]
+    fn client_supplied_distance_target_does_not_protect_a_reward() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                local cooldowns = {}
+                RegisterNetEvent('server-zone', function()
+                    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end
+                    if cooldowns[source] > GetGameTimer() then return end
+                    cooldowns[source] = GetGameTimer() + 30000
+                    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+                end)
+                RegisterNetEvent('client-zone', function(zone)
+                    if #(GetEntityCoords(GetPlayerPed(source)) - zone) > 5 then return end
+                    if cooldowns[source] > GetGameTimer() then return end
+                    cooldowns[source] = GetGameTimer() + 30000
+                    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+                end)
+                RegisterNetEvent('mutated-config-zone', function(zone)
+                    Config.zone = zone
+                    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end
+                    if cooldowns[source] > GetGameTimer() then return end
+                    cooldowns[source] = GetGameTimer() + 30000
+                    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 2);
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.message.contains("[guard-on-client-data]"))
+        );
+    }
+
+    #[test]
+    fn mentioning_server_coords_does_not_prove_a_distance_check() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                local cooldowns = {}
+                RegisterNetEvent('real-distance', function()
+                    local coords = GetEntityCoords(GetPlayerPed(source))
+                    if #(coords - Config.zone) > 5 then return end
+                    if cooldowns[source] > GetGameTimer() then return end
+                    cooldowns[source] = GetGameTimer() + 30000
+                    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+                end)
+                RegisterNetEvent('irrelevant-coords', function()
+                    local coords = GetEntityCoords(GetPlayerPed(source))
+                    if (coords and 0) > 5 then return end
+                    if cooldowns[source] > GetGameTimer() then return end
+                    cooldowns[source] = GetGameTimer() + 30000
+                    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+                end)
+                RegisterNetEvent('zeroed-distance', function()
+                    local coords = GetEntityCoords(GetPlayerPed(source))
+                    if #(coords - Config.zone) * 0 > 5 then return end
+                    if cooldowns[source] > GetGameTimer() then return end
+                    cooldowns[source] = GetGameTimer() + 30000
+                    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 2);
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.message.contains("[unguarded-reward]"))
+        );
+    }
+
     fn resource_with_source(path: &str, source: &str, side: ExecutionSide) -> Resource {
         let root = PathBuf::from("fixture");
         let manifest_source = match side {
