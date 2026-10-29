@@ -21,11 +21,15 @@ pub struct RuleRegistry {
 
 impl RuleRegistry {
     pub fn with_default_rules() -> Self {
+        Self::with_cooldown_policy(super::rules::CooldownPolicy::default())
+    }
+
+    pub(crate) fn with_cooldown_policy(policy: super::rules::CooldownPolicy) -> Self {
         let mut registry = Self::default();
         registry.register(super::rules::DynamicCodeExecutionRule);
         registry.register(super::rules::InsecureFxmanifestRule);
         registry.register(super::rules::ClientSecretLeakRule);
-        registry.register(super::rules::InsecureNetworkEventRule);
+        registry.register(super::rules::ConfiguredNetworkEventRule(policy));
         registry
     }
 

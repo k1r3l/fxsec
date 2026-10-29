@@ -11,11 +11,12 @@ use full_moon::{
     node::Node,
 };
 
-use crate::analysis::{Finding, Location, Severity};
+use crate::analysis::{Finding, Location, Severity, lua::constant_string};
 
 use super::{
     RULE_ID,
     model::{EventModel, Handler, ParameterTrust},
+    policy::CooldownSpec,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,12 +60,24 @@ impl ValueFact {
     }
 }
 
-pub(super) fn analyze(model: &EventModel) -> Vec<Finding> {
-    model.handlers().iter().flat_map(analyze_handler).collect()
+pub(super) fn analyze(
+    model: &EventModel,
+    cooldowns: &[CooldownSpec],
+    resource_name: &str,
+) -> Vec<Finding> {
+    model
+        .handlers()
+        .iter()
+        .flat_map(|handler| analyze_handler(handler, cooldowns, resource_name))
+        .collect()
 }
 
-fn analyze_handler(handler: &Handler) -> Vec<Finding> {
-    let mut visitor = FlowVisitor::new(&handler.path, handler);
+fn analyze_handler(
+    handler: &Handler,
+    cooldowns: &[CooldownSpec],
+    resource_name: &str,
+) -> Vec<Finding> {
+    let mut visitor = FlowVisitor::new(&handler.path, handler, cooldowns, resource_name);
     visitor.analyze_block(handler.body.block());
     visitor.findings
 }
@@ -141,6 +154,8 @@ fn join_branch_facts(
 
 struct FlowVisitor<'a> {
     path: &'a Path,
+    cooldowns: &'a [CooldownSpec],
+    resource_name: &'a str,
     facts: HashMap<String, ValueFact>,
     parameter_names: HashSet<String>,
     local_scopes: Vec<HashMap<String, Option<ValueFact>>>,
@@ -153,7 +168,12 @@ struct FlowVisitor<'a> {
 }
 
 impl<'a> FlowVisitor<'a> {
-    fn new(path: &'a Path, handler: &'a Handler) -> Self {
+    fn new(
+        path: &'a Path,
+        handler: &'a Handler,
+        cooldowns: &'a [CooldownSpec],
+        resource_name: &'a str,
+    ) -> Self {
         let mut facts = HashMap::from([(String::from("source"), ValueFact::TrustedSource)]);
         for parameter in &handler.parameters {
             facts.insert(
@@ -167,6 +187,8 @@ impl<'a> FlowVisitor<'a> {
         }
         Self {
             path,
+            cooldowns,
+            resource_name,
             facts,
             parameter_names: handler
                 .parameters
@@ -408,6 +430,12 @@ impl<'a> FlowVisitor<'a> {
                 .local_scopes
                 .iter()
                 .any(|scope| scope.contains_key(root))
+    }
+
+    fn is_rebound_target(&self, target: &str) -> bool {
+        self.rebound_table_paths
+            .iter()
+            .any(|path| target == path || target.starts_with(&format!("{path}.")))
     }
 
     fn report(
@@ -777,7 +805,10 @@ impl FlowVisitor<'_> {
             match statement {
                 Stmt::LocalAssignment(assignment) => self.bind_local_assignment(assignment),
                 Stmt::Assignment(assignment) => self.bind_assignment(assignment),
-                Stmt::FunctionCall(call) => self.inspect_call_tree(call),
+                Stmt::FunctionCall(call) => {
+                    self.inspect_call_tree(call);
+                    self.observe_cooldown_arm(call);
+                }
                 Stmt::If(statement) => self.analyze_if(statement),
                 Stmt::Do(statement) => self.analyze_block(statement.block()),
                 Stmt::GenericFor(statement) => {
@@ -1441,20 +1472,80 @@ impl FlowVisitor<'_> {
         condition: &Expression,
         after_return: bool,
     ) -> Option<String> {
-        let table = self.source_indexed_table(condition)?;
-        condition_proves(condition, !after_return, &|atom, truth| {
-            let Expression::BinaryOperator { lhs, binop, rhs } = atom else {
-                return false;
-            };
-            let left = self.source_indexed_table(lhs).as_deref() == Some(table.as_str());
-            let right = self.source_indexed_table(rhs).as_deref() == Some(table.as_str());
-            let left_timer = self.is_timer_value(lhs);
-            let right_timer = self.is_timer_value(rhs);
-            ((left && right_timer && !right && !left_timer)
-                || (right && left_timer && !left && !right_timer))
-                && comparison_proves_not_greater(binop, truth, left)
-        })
-        .then_some(table)
+        if let Some(table) = self.source_indexed_table(condition)
+            && condition_proves(condition, !after_return, &|atom, truth| {
+                let Expression::BinaryOperator { lhs, binop, rhs } = atom else {
+                    return false;
+                };
+                let left = self.source_indexed_table(lhs).as_deref() == Some(table.as_str());
+                let right = self.source_indexed_table(rhs).as_deref() == Some(table.as_str());
+                let left_timer = self.is_timer_value(lhs);
+                let right_timer = self.is_timer_value(rhs);
+                ((left && right_timer && !right && !left_timer)
+                    || (right && left_timer && !left && !right_timer))
+                    && comparison_proves_not_greater(binop, truth, left)
+            })
+        {
+            return Some(table);
+        }
+
+        self.cooldowns
+            .iter()
+            .filter(|spec| spec.resource == self.resource_name)
+            .find(|spec| {
+                condition_proves(condition, !after_return, &|atom, truth| {
+                    let (call, active) = match atom {
+                        Expression::FunctionCall(call) => (call, truth),
+                        Expression::BinaryOperator { lhs, binop, rhs } => {
+                            let (call, expected) = match
+                                (without_parentheses(lhs), without_parentheses(rhs))
+                            {
+                                (Expression::FunctionCall(call), literal) => {
+                                    (call, boolean_literal(literal))
+                                }
+                                (literal, Expression::FunctionCall(call)) => {
+                                    (call, boolean_literal(literal))
+                                }
+                                _ => return false,
+                            };
+                            let Some(expected) = expected else { return false };
+                            let active = match binop {
+                                BinOp::TwoEqual(_) => truth == expected,
+                                BinOp::TildeEqual(_) => truth != expected,
+                                _ => return false,
+                            };
+                            (call, active)
+                        }
+                        _ => return false,
+                    };
+                    !active
+                        && policy_call_target(call).as_deref() == Some(spec.check.as_str())
+                        && !self.is_shadowed_root(&spec.check)
+                        && !self.is_rebound_target(&spec.check)
+                        && matches!(call_arguments(call).as_slice(), [source] if self.fact(source) == ValueFact::TrustedSource)
+                })
+            })
+            .map(|spec| format!("policy:{}", spec.check))
+    }
+
+    fn observe_cooldown_arm(&mut self, call: &FunctionCall) {
+        let Some(target) = policy_call_target(call) else {
+            return;
+        };
+        if self.is_shadowed_root(&target)
+            || self.is_rebound_target(&target)
+            || !matches!(call_arguments(call).as_slice(), [source] if self.fact(source) == ValueFact::TrustedSource)
+        {
+            return;
+        }
+        if let Some(spec) = self.cooldowns.iter().find(|spec| {
+            spec.resource == self.resource_name
+                && spec.arm == target
+                && self.guards.cooldown_table.as_deref()
+                    == Some(format!("policy:{}", spec.check).as_str())
+        }) {
+            self.guards.cooldown_written_table = Some(format!("policy:{}", spec.check));
+        }
     }
 
     fn source_indexed_table(&self, expression: &Expression) -> Option<String> {
@@ -1556,6 +1647,8 @@ impl FlowVisitor<'_> {
             .collect::<Vec<_>>();
         let mut child = Self {
             path: self.path,
+            cooldowns: self.cooldowns,
+            resource_name: self.resource_name,
             facts: self.facts.clone(),
             parameter_names: helper
                 .parameters()
@@ -1712,6 +1805,17 @@ fn static_truth(expression: &Expression) -> Option<bool> {
     }
 }
 
+fn boolean_literal(expression: &Expression) -> Option<bool> {
+    let Expression::Symbol(token) = expression else {
+        return None;
+    };
+    match token.token().to_string().as_str() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
 fn static_number(expression: &Expression) -> Option<f64> {
     match expression {
         Expression::Number(token) => token.token().to_string().parse().ok(),
@@ -1769,6 +1873,44 @@ fn call_target(call: &FunctionCall) -> Option<String> {
                 return Some(target);
             }
             Suffix::Index(_) => return None,
+            #[allow(unreachable_patterns)]
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn policy_call_target(call: &FunctionCall) -> Option<String> {
+    let Prefix::Name(name) = call.prefix() else {
+        return None;
+    };
+    let mut target = name.token().to_string();
+    let mut suffixes = call.suffixes().peekable();
+    while let Some(suffix) = suffixes.next() {
+        match suffix {
+            Suffix::Index(full_moon::ast::Index::Dot { name, .. }) => {
+                target.push('.');
+                target.push_str(&name.token().to_string());
+            }
+            Suffix::Index(full_moon::ast::Index::Brackets { expression, .. }) => {
+                let part = constant_string(expression)?;
+                if !part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                {
+                    return None;
+                }
+                target.push('.');
+                target.push_str(&part);
+            }
+            Suffix::Call(Call::AnonymousCall(_)) => {
+                return suffixes.peek().is_none().then_some(target);
+            }
+            Suffix::Call(Call::MethodCall(method)) => {
+                target.push('.');
+                target.push_str(&method.name().token().to_string());
+                return suffixes.peek().is_none().then_some(target);
+            }
             #[allow(unreachable_patterns)]
             _ => return None,
         }

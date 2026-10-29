@@ -5,6 +5,7 @@ use anstyle::{AnsiColor, Style};
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
+use crate::analysis::rules::CooldownPolicy;
 use crate::{
     analysis::{RuleMetadata, RuleRegistry, Severity},
     workspace::{ScanLimits, ScanReport, run_with_limits},
@@ -27,6 +28,8 @@ pub struct Cli {
 enum Command {
     Scan {
         path: PathBuf,
+        #[arg(long, help = "JSON policy for custom cooldown check and arm calls")]
+        policy: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = Format::Text)]
         format: Format,
         #[arg(long, value_enum)]
@@ -129,14 +132,15 @@ fn parse_byte_size(value: &str) -> std::result::Result<usize, String> {
 
 pub fn run_cli() -> Result<()> {
     let cli = Cli::parse();
-    let rules = RuleRegistry::with_default_rules();
 
     match cli.command {
         Command::Rules => {
+            let rules = RuleRegistry::with_default_rules();
             println!("{}", format_rules(rules.metadata()));
         }
         Command::Scan {
             path,
+            policy,
             format,
             fail_on,
             color,
@@ -145,6 +149,10 @@ pub fn run_cli() -> Result<()> {
             max_delimiter_nesting,
             max_concat_operators,
         } => {
+            let rules = match policy {
+                Some(path) => RuleRegistry::with_cooldown_policy(CooldownPolicy::load(&path)?),
+                None => RuleRegistry::with_default_rules(),
+            };
             if matches!(format, Format::Text) {
                 ColorChoice::from(color).write_global();
             }
@@ -408,9 +416,13 @@ fn json_string(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
+    use clap::Parser;
+
     use crate::analysis::Severity;
 
-    use super::{format_rules, parse_byte_size, sarif_level};
+    use super::{Cli, Command, format_rules, parse_byte_size, sarif_level};
     use crate::analysis::RuleRegistry;
 
     #[test]
@@ -426,6 +438,16 @@ mod tests {
         assert_eq!(parse_byte_size("1MiB"), Ok(1024 * 1024));
         assert_eq!(parse_byte_size("500 MiB"), Ok(500 * 1024 * 1024));
         assert!(parse_byte_size("1tb").is_err());
+    }
+
+    #[test]
+    fn scan_accepts_a_cooldown_policy_path() {
+        let cli = Cli::try_parse_from(["fxsec", "scan", "resources", "--policy", "ci/policy.json"])
+            .unwrap();
+        let Command::Scan { policy, .. } = cli.command else {
+            panic!("expected scan command");
+        };
+        assert_eq!(policy, Some(PathBuf::from("ci/policy.json")));
     }
 
     #[test]

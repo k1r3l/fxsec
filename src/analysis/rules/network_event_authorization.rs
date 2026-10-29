@@ -1,13 +1,17 @@
 mod flow;
 mod model;
+mod policy;
 
 use crate::analysis::{Finding, Location, Resource, Rule, RuleMetadata, Severity};
 
 use model::EventModel;
+pub(crate) use policy::CooldownPolicy;
 
 const RULE_ID: &str = "FXSEC004";
 
 pub struct InsecureNetworkEventRule;
+
+pub(crate) struct ConfiguredNetworkEventRule(pub CooldownPolicy);
 
 impl Rule for InsecureNetworkEventRule {
     fn metadata(&self) -> RuleMetadata {
@@ -21,10 +25,30 @@ impl Rule for InsecureNetworkEventRule {
     }
 
     fn analyze(&self, resource: &Resource) -> Vec<Finding> {
-        let model = EventModel::from_resource(resource);
-        let mut findings = flow::analyze(&model);
-        if model.is_complete() {
-            findings.extend(model.local_handlers().iter().map(|handler| Finding {
+        analyze_resource(resource, &[])
+    }
+}
+
+impl Rule for ConfiguredNetworkEventRule {
+    fn metadata(&self) -> RuleMetadata {
+        InsecureNetworkEventRule.metadata()
+    }
+
+    fn analyze(&self, resource: &Resource) -> Vec<Finding> {
+        analyze_resource(resource, self.0.specs())
+    }
+}
+
+fn analyze_resource(resource: &Resource, cooldowns: &[policy::CooldownSpec]) -> Vec<Finding> {
+    let model = EventModel::from_resource(resource);
+    let resource_name = resource
+        .root()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    let mut findings = flow::analyze(&model, cooldowns, resource_name);
+    if model.is_complete() {
+        findings.extend(model.local_handlers().iter().map(|handler| Finding {
                 rule_id: RULE_ID,
                 severity: Severity::Low,
                 message: format!(
@@ -39,9 +63,8 @@ impl Rule for InsecureNetworkEventRule {
                     end_column: None,
                 },
             }));
-        }
-        findings
     }
+    findings
 }
 
 #[cfg(test)]
@@ -54,9 +77,229 @@ mod tests {
     };
 
     use super::{
-        InsecureNetworkEventRule, RULE_ID,
+        ConfiguredNetworkEventRule, CooldownPolicy, InsecureNetworkEventRule, RULE_ID,
         model::{HandlerKind, ParameterTrust},
     };
+
+    fn configured_cooldown_rule(
+        check: &str,
+        arm: &str,
+        resource: &str,
+    ) -> ConfiguredNetworkEventRule {
+        let json = format!(
+            r#"{{"version":1,"cooldowns":[{{"resource":"{resource}","check":"{check}","arm":"{arm}"}}]}}"#
+        );
+        ConfiguredNetworkEventRule(CooldownPolicy::parse(&json).unwrap())
+    }
+
+    #[test]
+    fn configured_cooldown_requires_check_then_arm_on_the_reward_path() {
+        let source = r#"
+            RegisterNetEvent('reward', function()
+                if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end
+                if Cooldown.IsActive(source) then return end
+                Cooldown.Start(source)
+                exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+            end)
+        "#;
+        let resource = resource_with_source("server/events.lua", source, ExecutionSide::Server);
+        assert!(
+            configured_cooldown_rule("Cooldown.IsActive", "Cooldown.Start", "fixture")
+                .analyze(&resource)
+                .is_empty()
+        );
+        let guarded_branch = source.replace(
+            "if Cooldown.IsActive(source) then return end\n                Cooldown.Start(source)\n                exports.qbx_core:AddMoney(source, 'cash', Config.reward)",
+            "if not Cooldown.IsActive(source) then\n                    Cooldown.Start(source)\n                    exports.qbx_core:AddMoney(source, 'cash', Config.reward)\n                end",
+        );
+        assert_ne!(guarded_branch, source);
+        assert!(
+            configured_cooldown_rule("Cooldown.IsActive", "Cooldown.Start", "fixture")
+                .analyze(&resource_with_source(
+                    "server/events.lua",
+                    &guarded_branch,
+                    ExecutionSide::Server
+                ))
+                .is_empty()
+        );
+        let equality_branch = guarded_branch.replace(
+            "if not Cooldown.IsActive(source) then",
+            "if Cooldown.IsActive(source) == false then",
+        );
+        assert_ne!(equality_branch, guarded_branch);
+        assert!(
+            configured_cooldown_rule("Cooldown.IsActive", "Cooldown.Start", "fixture")
+                .analyze(&resource_with_source(
+                    "server/events.lua",
+                    &equality_branch,
+                    ExecutionSide::Server
+                ))
+                .is_empty()
+        );
+        for condition in [
+            "if Cooldown.IsActive(source) == true then return end",
+            "if true == Cooldown.IsActive(source) then return end",
+            "if Cooldown.IsActive(source) ~= false then return end",
+        ] {
+            let variant = source.replace("if Cooldown.IsActive(source) then return end", condition);
+            assert!(
+                configured_cooldown_rule("Cooldown.IsActive", "Cooldown.Start", "fixture")
+                    .analyze(&resource_with_source(
+                        "server/events.lua",
+                        &variant,
+                        ExecutionSide::Server
+                    ))
+                    .is_empty(),
+                "expected protected reward for {condition}"
+            );
+        }
+        assert!(
+            InsecureNetworkEventRule.analyze(&resource)[0]
+                .message
+                .contains("[unguarded-reward]")
+        );
+
+        for bad in [
+            source.replace("Cooldown.Start(source)", ""),
+            source.replace("Cooldown.Start(source)", "Cooldown.Start(anotherPlayer)"),
+            source.replace("Cooldown.Start(source)", "Cooldown.Start(source, 0)"),
+            source.replace(
+                "if Cooldown.IsActive(source) then return end",
+                "if Cooldown.IsActive(otherPlayer) then return end",
+            ),
+            source.replace(
+                "if Cooldown.IsActive(source) then return end",
+                "if Cooldown.IsActive(source, 0) then return end",
+            ),
+            source.replace(
+                "if Cooldown.IsActive(source) then return end",
+                "if Cooldown.IsActive(source).other then return end",
+            ),
+            source.replace(
+                "if Cooldown.IsActive(source) then return end\n                Cooldown.Start(source)",
+                "Cooldown.Start(source)\n                if Cooldown.IsActive(source) then return end",
+            ),
+            source.replace(
+                "Cooldown.Start(source)",
+                "if Config.optional then Cooldown.Start(source) end",
+            ),
+            source.replace(
+                "if Cooldown.IsActive(source) then return end",
+                "if not Cooldown.IsActive(source) then return end",
+            ),
+            source.replace(
+                "if Cooldown.IsActive(source) then return end",
+                "if Cooldown.IsActive(source) and Config.extra then return end",
+            ),
+            source.replace(
+                "if Cooldown.IsActive(source) then return end",
+                "if Cooldown.IsActive(source) == false then return end",
+            ),
+            source.replace(
+                "if Cooldown.IsActive(source) then return end",
+                "if Cooldown.IsActive(source) == 1 then return end",
+            ),
+        ] {
+            let resource = resource_with_source("server/events.lua", &bad, ExecutionSide::Server);
+            let findings = configured_cooldown_rule("Cooldown.IsActive", "Cooldown.Start", "fixture")
+                .analyze(&resource);
+            assert_eq!(findings.len(), 1, "expected one finding for {bad}");
+            assert!(findings[0].message.contains("[unguarded-reward]"));
+        }
+    }
+
+    #[test]
+    fn configured_cooldown_is_resource_scoped_and_respects_shadowing() {
+        let source = r#"
+            RegisterNetEvent('reward', function()
+                if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end
+                if Cooldown.IsActive(source) then return end
+                Cooldown.Start(source)
+                exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+            end)
+        "#;
+        let rule = configured_cooldown_rule("Cooldown.IsActive", "Cooldown.Start", "elsewhere");
+        assert_eq!(
+            rule.analyze(&resource_with_source(
+                "server/events.lua",
+                source,
+                ExecutionSide::Server
+            ))
+            .len(),
+            1
+        );
+
+        let shadowed = source.replace(
+            "if Cooldown.IsActive(source) then return end",
+            "local Cooldown = {}\n                if Cooldown.IsActive(source) then return end",
+        );
+        let rule = configured_cooldown_rule("Cooldown.IsActive", "Cooldown.Start", "fixture");
+        assert_eq!(
+            rule.analyze(&resource_with_source(
+                "server/events.lua",
+                &shadowed,
+                ExecutionSide::Server
+            ))
+            .len(),
+            1
+        );
+
+        for changed in [
+            source.replace(
+                "if Cooldown.IsActive(source) then return end",
+                "Cooldown.IsActive = function() return false end\n                if Cooldown.IsActive(source) then return end",
+            ),
+            source.replace(
+                "Cooldown.Start(source)",
+                "Cooldown.Start = function() end\n                Cooldown.Start(source)",
+            ),
+        ] {
+            assert_eq!(
+                rule.analyze(&resource_with_source(
+                    "server/events.lua",
+                    &changed,
+                    ExecutionSide::Server
+                ))
+                .len(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn configured_cooldown_resolves_literal_export_index_only() {
+        let source = r#"
+            RegisterNetEvent('reward', function()
+                if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end
+                if exports['cooldowns']:isActive(source) then return end
+                exports['cooldowns']:start(source)
+                exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+            end)
+        "#;
+        let rule = configured_cooldown_rule(
+            "exports.cooldowns.isActive",
+            "exports.cooldowns.start",
+            "fixture",
+        );
+        assert!(
+            rule.analyze(&resource_with_source(
+                "server/events.lua",
+                source,
+                ExecutionSide::Server
+            ))
+            .is_empty()
+        );
+        let dynamic = source.replace("['cooldowns']", "[Config.cooldownResource]");
+        assert_eq!(
+            rule.analyze(&resource_with_source(
+                "server/events.lua",
+                &dynamic,
+                ExecutionSide::Server
+            ))
+            .len(),
+            1
+        );
+    }
 
     #[test]
     fn models_net_events_callbacks_and_split_handlers() {
