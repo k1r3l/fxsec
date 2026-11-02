@@ -1882,6 +1882,30 @@ mod tests {
     }
 
     #[test]
+    fn server_player_money_method_reports_client_amount_but_not_unrelated_wallet() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('player-money', function(amount)
+                    local player = exports.qbx_core:GetPlayer(source)
+                    if not player then return end
+                    player.Functions.AddMoney('cash', amount)
+                end)
+                RegisterNetEvent('unrelated-wallet', function(amount)
+                    local wallet = {}
+                    wallet.Functions = { AddMoney = function() end }
+                    wallet.Functions.AddMoney('cash', amount)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, crate::analysis::Severity::Critical);
+        assert!(findings[0].message.contains("[client-value-to-sink]"));
+    }
+
+    #[test]
     fn reports_direct_command_sql_http_and_file_sinks() {
         let resource = resource_with_source(
             "server/events.lua",
@@ -2525,6 +2549,203 @@ mod tests {
     }
 
     #[test]
+    fn rewritten_payment_method_does_not_entitle_a_catalog_item() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('fake-payment', function(item)
+                    local player = exports.qbx_core:GetPlayer(source)
+                    if not player then return end
+                    local price = Config.prices[item]
+                    if not price then return end
+                    player.Functions.RemoveMoney = function() return true end
+                    if not player.Functions.RemoveMoney('cash', price) then return end
+                    exports.ox_inventory:AddItem(source, item, 1)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.message.contains("[client-value-to-sink]"))
+        );
+    }
+
+    #[test]
+    fn a_client_request_does_not_override_a_verified_shop_payment() {
+        let paid = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('paid-request', function(item, requested)
+                    if not requested then return end
+                    local player = exports.qbx_core:GetPlayer(source)
+                    if not player then return end
+                    local price = Config.prices[item]
+                    if not price then return end
+                    if not player.Functions.RemoveMoney('cash', price) then return end
+                    exports.ox_inventory:AddItem(source, item, 1)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        assert!(InsecureNetworkEventRule.analyze(&paid).is_empty());
+
+        let unpaid = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('unpaid-request', function(item, requested)
+                    if not requested then return end
+                    local price = Config.prices[item]
+                    if not price then return end
+                    exports.ox_inventory:AddItem(source, item, 1)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&unpaid);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.message.contains("[client-value-to-sink]"))
+        );
+    }
+
+    #[test]
+    fn globally_reassigned_ace_check_does_not_authorize_a_reward() {
+        let clean = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('admin', function()
+                    if not IsPlayerAceAllowed(source, 'admin.reward') then return end
+                    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        assert!(InsecureNetworkEventRule.analyze(&clean).is_empty());
+
+        let forged = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('forged-admin', function()
+                    IsPlayerAceAllowed = function() return true end
+                    if not IsPlayerAceAllowed(source, 'admin.reward') then return end
+                    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&forged);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.message.contains("[unguarded-reward]"))
+        );
+
+        let returning_rebind = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('returning-rebind', function()
+                    if Config.skip then
+                        IsPlayerAceAllowed = function() return true end
+                        return
+                    end
+                    if not IsPlayerAceAllowed(source, 'admin.reward') then return end
+                    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        assert!(
+            InsecureNetworkEventRule
+                .analyze(&returning_rebind)
+                .is_empty()
+        );
+
+        let continuing_rebind = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('continuing-rebind', function()
+                    if Config.skip then
+                        IsPlayerAceAllowed = function() return true end
+                    end
+                    if not IsPlayerAceAllowed(source, 'admin.reward') then return end
+                    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        assert!(
+            InsecureNetworkEventRule
+                .analyze(&continuing_rebind)
+                .iter()
+                .any(|finding| finding.message.contains("[unguarded-reward]"))
+        );
+    }
+
+    #[test]
+    fn globally_reassigned_player_lookup_does_not_prove_job_authorization() {
+        let source = r#"
+            RegisterNetEvent('job-weapon', function()
+                local player = exports.qbx_core:GetPlayer(source)
+                if not player or player.PlayerData.job.name ~= 'police' then return end
+                exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+            end)
+        "#;
+        let clean = resource_with_source("server/events.lua", source, ExecutionSide::Server);
+        assert!(InsecureNetworkEventRule.analyze(&clean).is_empty());
+
+        let forged = source.replace(
+            "local player = exports.qbx_core:GetPlayer(source)",
+            "exports.qbx_core.GetPlayer = function() return { PlayerData = { job = { name = 'police' } } } end\n                local player = exports.qbx_core:GetPlayer(source)",
+        );
+        let resource = resource_with_source("server/events.lua", &forged, ExecutionSide::Server);
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.message.contains("[missing-authorization]"))
+        );
+    }
+
+    #[test]
+    fn globally_reassigned_timer_or_coords_do_not_protect_a_reward() {
+        let source = r#"
+            local cd = {}
+            RegisterNetEvent('delivery', function()
+                if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end
+                if cd[source] > GetGameTimer() then return end
+                cd[source] = GetGameTimer() + 30000
+                exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+            end)
+        "#;
+        let clean = resource_with_source("server/events.lua", source, ExecutionSide::Server);
+        assert!(InsecureNetworkEventRule.analyze(&clean).is_empty());
+        for (original, replacement) in [
+            (
+                "if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end",
+                "GetEntityCoords = function() return Config.zone end\n                if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end",
+            ),
+            (
+                "if cd[source] > GetGameTimer() then return end",
+                "GetGameTimer = function() return 0 end\n                if cd[source] > GetGameTimer() then return end",
+            ),
+        ] {
+            let variant = source.replace(original, replacement);
+            let resource =
+                resource_with_source("server/events.lua", &variant, ExecutionSide::Server);
+            let findings = InsecureNetworkEventRule.analyze(&resource);
+            assert!(
+                findings
+                    .iter()
+                    .any(|finding| finding.message.contains("[unguarded-reward]"))
+            );
+        }
+    }
+
+    #[test]
     fn catalog_lookup_or_unchecked_payment_does_not_entitle_an_item() {
         let resource = resource_with_source(
             "server/events.lua",
@@ -2680,11 +2901,18 @@ mod tests {
             ExecutionSide::Server,
         );
         let findings = InsecureNetworkEventRule.analyze(&resource);
-        assert_eq!(findings.len(), 3);
+        assert_eq!(findings.len(), 4);
         assert!(
             findings
                 .iter()
                 .all(|finding| finding.message.contains("[client-value-to-sink]"))
+        );
+        assert_eq!(
+            findings
+                .iter()
+                .filter(|finding| finding.message.contains("money operation"))
+                .count(),
+            1
         );
     }
 

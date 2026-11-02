@@ -274,7 +274,7 @@ impl<'a> FlowVisitor<'a> {
         let target = call_target(call);
         if target
             .as_deref()
-            .is_some_and(|target| self.is_shadowed_root(target))
+            .is_some_and(|target| self.is_shadowed_root(target) || self.is_rebound_target(target))
         {
             return ValueFact::Unknown;
         }
@@ -425,6 +425,18 @@ impl<'a> FlowVisitor<'a> {
 
     fn is_shadowed_root(&self, target: &str) -> bool {
         let root = target.split('.').next().unwrap_or(target);
+        if self.facts.get(root) == Some(&ValueFact::ServerPlayer)
+            && target
+                .strip_prefix(&format!("{root}.Functions."))
+                .is_some_and(|method| {
+                    matches!(
+                        method,
+                        "AddMoney" | "RemoveMoney" | "AddItem" | "RemoveItem"
+                    )
+                })
+        {
+            return false;
+        }
         self.parameter_names.contains(root)
             || self
                 .local_scopes
@@ -1409,6 +1421,7 @@ impl FlowVisitor<'_> {
         truth
             && call_target(call).as_deref() == Some("IsPlayerAceAllowed")
             && !self.is_shadowed_root("IsPlayerAceAllowed")
+            && !self.is_rebound_target("IsPlayerAceAllowed")
             && call_arguments(call)
                 .first()
                 .is_some_and(|argument| self.fact(argument) == ValueFact::TrustedSource)

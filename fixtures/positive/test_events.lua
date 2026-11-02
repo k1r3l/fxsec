@@ -1,0 +1,840 @@
+-- FXSEC004 corpus. The harness scans each @case block separately.
+-- The stubs let this file load without a FiveM server.
+source = 1
+
+local registered = {}
+
+function RegisterNetEvent(name, fn)
+  registered[#registered + 1] = name
+end
+
+RegisterServerEvent = RegisterNetEvent
+function AddEventHandler(name, fn) end
+function TriggerServerEvent(...) end
+function TriggerClientEvent(...) end
+function CreateThread(fn) fn() end
+function GetGameTimer() return 0 end
+function GetPlayerPed(id) return id end
+function IsPlayerAceAllowed(id, ace) return false end
+function DropPlayer(id, reason) end
+function ExecuteCommand(cmd) end
+function PerformHttpRequest(url, cb, method, data, headers) end
+function SaveResourceFile(res, file, data, len) end
+function GetCurrentResourceName() return "sast_test" end
+function PlayerPedId() return 1 end
+function SetEntityCoords(ent, coords) end
+
+local Vector = {}
+Vector.__index = Vector
+Vector.__sub = function(a, b)
+  return setmetatable({ x = a.x - b.x, y = a.y - b.y, z = a.z - b.z }, Vector)
+end
+Vector.__len = function(a)
+  return math.sqrt(a.x * a.x + a.y * a.y + a.z * a.z)
+end
+function vector3(x, y, z)
+  return setmetatable({ x = x, y = y, z = z }, Vector)
+end
+function GetEntityCoords(ent) return vector3(0, 0, 0) end
+
+Config = {
+  prices = { burger = 10 },
+  zone = vector3(0, 0, 0),
+  reward = 250
+}
+
+local noop = function() end
+local fakePlayer = {
+  PlayerData = { job = { name = "police" } },
+  Functions = { AddMoney = noop }
+}
+
+exports = setmetatable({}, {
+  __index = function()
+    return setmetatable({}, {
+      __index = function(_, fn)
+        if fn == "GetPlayer" then
+          return function() return fakePlayer end
+        end
+        return noop
+      end
+    })
+  end
+})
+
+MySQL = {
+  query = { await = noop },
+  insert = { await = noop },
+  update = { await = noop }
+}
+lib = { callback = { register = function(name, fn) end, await = noop } }
+QBCore = { Functions = { CreateCallback = function(name, fn) end } }
+
+-- Class 1: client value to sink
+
+-- @case id=E1.01 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- Client-supplied amount reaches the economy sink directly.
+do
+  RegisterNetEvent('sast:E1.01:pay', function(amount)
+    exports.qbx_core:AddMoney(source, 'cash', amount, 'pay')
+  end)
+end
+
+-- @case id=E1.02 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- Both src and amount come from the client.
+do
+  RegisterNetEvent('sast:E1.02:pay', function(src, amount)
+    exports.qbx_core:AddMoney(src, 'cash', amount)
+  end)
+end
+
+-- @case id=E1.03 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- Arithmetic preserves client control.
+do
+  RegisterNetEvent('sast:E1.03:payArith', function(amount)
+    local total = amount * 2
+    exports.qbx_core:AddMoney(source, 'cash', total, 'pay')
+  end)
+end
+
+-- @case id=E1.04 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- Client control flows through a table field.
+do
+  RegisterNetEvent('sast:E1.04:payTable', function(data)
+    local payout = { cash = data.amount }
+    exports.qbx_core:AddMoney(source, 'cash', payout.cash, 'pay')
+  end)
+end
+
+-- @case id=E1.05 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL hard=yes
+-- The sink is inside a same-file helper.
+do
+  local function giveMoney(target, value)
+    exports.qbx_core:AddMoney(target, 'cash', value, 'pay')
+  end
+  RegisterNetEvent('sast:E1.05:payHelper', function(amount)
+    giveMoney(source, amount)
+  end)
+end
+
+-- @case id=E1.06 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- Checking that the player exists does not validate the amount.
+do
+  RegisterNetEvent('sast:E1.06:payPlayerObj', function(amount)
+    local player = exports.qbx_core:GetPlayer(source)
+    if not player then return end
+    player.Functions.AddMoney('cash', amount)
+  end)
+end
+
+-- @case id=E1.07 class=1 expect=clean rule=client-value-to-sink hard=yes
+-- The client selects a key; the amount comes from a server table.
+do
+  local cooldowns = {}
+  RegisterNetEvent('sast:E1.07:sellItem', function(item)
+    local src = source
+    if (cooldowns[src] or 0) > GetGameTimer() then return end
+    cooldowns[src] = GetGameTimer() + 5000
+    local price = Config.prices[item]
+    if not price then return end
+    if not exports.ox_inventory:RemoveItem(src, item, 1) then return end
+    exports.qbx_core:AddMoney(src, 'cash', price, 'sell-item')
+  end)
+end
+
+-- @case id=E1.08 class=1 expect=ambiguous rule=client-value-to-sink max=MEDIUM
+-- The client chooses a bounded amount; repeated calls can still farm it.
+do
+  local cooldowns = {}
+  RegisterNetEvent('sast:E1.08:payBounded', function(amount)
+    local src = source
+    if type(amount) ~= 'number' or amount < 1 or amount > 100 then return end
+    if (cooldowns[src] or 0) > GetGameTimer() then return end
+    cooldowns[src] = GetGameTimer() + 10000
+    exports.qbx_core:AddMoney(src, 'cash', amount, 'pay')
+  end)
+end
+
+-- @case id=E1.09 class=1 expect=detect rule=client-value-to-sink severity=HIGH
+-- A client-supplied negative RemoveMoney amount can add money.
+do
+  RegisterNetEvent('sast:E1.09:fee', function(amount)
+    exports.qbx_core:RemoveMoney(source, 'cash', amount, 'fee')
+  end)
+end
+
+-- Class 2: client-controlled identity
+
+-- @case id=E2.01 class=2 expect=detect rule=client-identity severity=HIGH
+-- The client chooses the recipient of a fixed payment.
+do
+  RegisterNetEvent('sast:E2.01:giveTo', function(target)
+    exports.qbx_core:AddMoney(target, 'cash', 100, 'gift')
+  end)
+end
+
+-- @case id=E2.02 class=2 expect=detect rule=client-identity severity=HIGH
+-- The recipient is inside a client-supplied table.
+do
+  RegisterNetEvent('sast:E2.02:giveToData', function(data)
+    exports.qbx_core:AddMoney(data.target, 'cash', 100, 'gift')
+  end)
+end
+
+-- @case id=E2.03 class=2 expect=clean rule=client-identity strict=yes
+-- Trusted source, fixed amount, server job check, and cooldown.
+do
+  local cd = {}
+  RegisterNetEvent('sast:E2.03:paySelf', function()
+    local src = source
+    local player = exports.qbx_core:GetPlayer(src)
+    if not player or player.PlayerData.job.name ~= 'police' then return end
+    if (cd[src] or 0) > GetGameTimer() then return end
+    cd[src] = GetGameTimer() + 60000
+    exports.qbx_core:AddMoney(src, 'cash', 100, 'salary')
+  end)
+end
+
+-- @case id=E2.04 class=2 expect=detect rule=client-identity severity=HIGH
+-- Detection must not depend on the parameter being named src.
+do
+  RegisterNetEvent('sast:E2.04:givePlayerId', function(playerId)
+    exports.qbx_core:AddMoney(playerId, 'cash', 100, 'gift')
+  end)
+end
+
+-- @case id=E2.05 class=2 expect=detect rule=client-identity severity=HIGH
+-- tonumber does not remove client control.
+do
+  RegisterNetEvent('sast:E2.05:giveToNumber', function(target)
+    local id = tonumber(target)
+    if not id then return end
+    exports.qbx_core:AddMoney(id, 'cash', 100, 'gift')
+  end)
+end
+
+-- Class 3: missing authorization
+
+-- @case id=E3.01 class=3 expect=detect rule=missing-authorization severity=MEDIUM
+-- Weapon grant without a job, permission, or state check.
+do
+  RegisterNetEvent('sast:E3.01:giveWeapon', function()
+    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+  end)
+end
+
+-- @case id=E3.02 class=3 expect=clean rule=missing-authorization
+-- Legitimate job guard based on server player data.
+do
+  RegisterNetEvent('sast:E3.02:giveWeaponJob', function()
+    local player = exports.qbx_core:GetPlayer(source)
+    if not player or player.PlayerData.job.name ~= 'police' then return end
+    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+  end)
+end
+
+-- @case id=E3.03 class=3 expect=clean rule=missing-authorization
+-- ACE permission guard.
+do
+  RegisterNetEvent('sast:E3.03:giveWeaponAce', function()
+    if not IsPlayerAceAllowed(source, 'sast.giveweapon') then return end
+    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+  end)
+end
+
+-- @case id=E3.04 class=3 expect=detect rule=guard-on-client-data severity=HIGH
+-- A client-supplied flag cannot authorize this grant.
+do
+  RegisterNetEvent('sast:E3.04:giveWeaponClientFlag', function(data)
+    if data.isPolice then
+      exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+    end
+  end)
+end
+
+-- @case id=E3.05 class=3 expect=detect rule=missing-authorization severity=HIGH
+-- Administrative action without permission against a client-selected target.
+do
+  RegisterNetEvent('sast:E3.05:kick', function(target)
+    DropPlayer(target, 'kicked')
+  end)
+end
+
+-- @case id=E3.06 class=3 expect=clean rule=client-value-to-sink strict=yes
+-- Public shop: server catalog and checked payment authorize the grant without ACE.
+do
+  RegisterNetEvent('sast:E3.06:buyItem', function(item)
+    local src = source
+    local player = exports.qbx_core:GetPlayer(src)
+    if not player then return end
+    local price = Config.prices[item]
+    if not price then return end
+    if not player.Functions.RemoveMoney('cash', price) then return end
+    exports.ox_inventory:AddItem(src, item, 1)
+  end)
+end
+
+-- @case id=E3.07 class=3 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- A catalog lookup alone does not prove payment.
+do
+  RegisterNetEvent('sast:E3.07:freeCatalogItem', function(item)
+    local price = Config.prices[item]
+    if not price then return end
+    exports.ox_inventory:AddItem(source, item, 1)
+  end)
+end
+
+-- @case id=E3.08 class=3 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- Ignoring RemoveMoney success allows failed payments.
+do
+  RegisterNetEvent('sast:E3.08:uncheckedPayment', function(item)
+    local player = exports.qbx_core:GetPlayer(source)
+    local price = Config.prices[item]
+    if not price then return end
+    player.Functions.RemoveMoney('cash', price)
+    exports.ox_inventory:AddItem(source, item, 1)
+  end)
+end
+
+-- @case id=E3.09 class=3 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- Charging a client-selected price does not validate the item.
+do
+  RegisterNetEvent('sast:E3.09:clientPrice', function(item, price)
+    local player = exports.qbx_core:GetPlayer(source)
+    if not player.Functions.RemoveMoney('cash', price) then return end
+    exports.ox_inventory:AddItem(source, item, 1)
+  end)
+end
+
+-- @case id=E3.10 class=3 expect=detect rule=missing-authorization severity=MEDIUM
+-- Rewriting the job before checking it does not prove permission.
+do
+  RegisterNetEvent('sast:E3.10:forgedJob', function()
+    local player = exports.qbx_core:GetPlayer(source)
+    player.PlayerData.job.name = 'police'
+    if player.PlayerData.job.name ~= 'police' then return end
+    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+  end)
+end
+
+-- @case id=E3.11 class=3 expect=clean rule=guard-on-client-data
+-- The client request cannot bypass the ACE check in an and branch.
+do
+  RegisterNetEvent('sast:E3.11:aceAndRequest', function(requested)
+    if IsPlayerAceAllowed(source, 'sast.giveweapon') and requested then
+      exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+    end
+  end)
+end
+
+-- @case id=E3.12 class=3 expect=detect rule=guard-on-client-data severity=HIGH
+-- The or branch lets the client bypass ACE.
+do
+  RegisterNetEvent('sast:E3.12:aceOrRequest', function(requested)
+    if IsPlayerAceAllowed(source, 'sast.giveweapon') or requested then
+      exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+    end
+  end)
+end
+
+-- @case id=E3.13 class=3 expect=clean rule=client-value-to-sink strict=yes
+-- The elseif chain grants the item only when the price exists and payment succeeds.
+do
+  RegisterNetEvent('sast:E3.13:paidElseif', function(item)
+    local player = exports.qbx_core:GetPlayer(source)
+    local price = Config.prices[item]
+    if not price then
+      return
+    elseif not player.Functions.RemoveMoney('cash', price) then
+      return
+    else
+      exports.ox_inventory:AddItem(source, item, 1)
+    end
+  end)
+end
+
+-- @case id=E3.14 class=3 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- This branch grants the item when payment fails.
+do
+  RegisterNetEvent('sast:E3.14:unpaidElseif', function(item)
+    local player = exports.qbx_core:GetPlayer(source)
+    local price = Config.prices[item]
+    if not price then
+      return
+    elseif player.Functions.RemoveMoney('cash', price) then
+      return
+    else
+      exports.ox_inventory:AddItem(source, item, 1)
+    end
+  end)
+end
+
+-- Class 4: unguarded rewards
+
+-- @case id=E4.01 class=4 expect=detect rule=unguarded-reward severity=MEDIUM
+-- Fixed reward from anywhere with no replay control.
+do
+  RegisterNetEvent('sast:E4.01:deliveryDone', function()
+    exports.qbx_core:AddMoney(source, 'cash', 250, 'delivery')
+  end)
+end
+
+-- @case id=E4.02 class=4 expect=clean rule=unguarded-reward
+-- Server-derived proximity and cooldown.
+do
+  local cd = {}
+  RegisterNetEvent('sast:E4.02:deliveryDoneGuarded', function()
+    local src = source
+    local coords = GetEntityCoords(GetPlayerPed(src))
+    if #(coords - Config.zone) > 5.0 then return end
+    if (cd[src] or 0) > GetGameTimer() then return end
+    cd[src] = GetGameTimer() + 30000
+    exports.qbx_core:AddMoney(src, 'cash', 250, 'delivery')
+  end)
+end
+
+-- @case id=E4.03 class=4 expect=ambiguous rule=unguarded-reward max=MEDIUM hard=yes
+-- Server state machine with an unvalidated start event.
+do
+  local active = {}
+  RegisterNetEvent('sast:E4.03:deliveryStart', function()
+    active[source] = true
+  end)
+  RegisterNetEvent('sast:E4.03:deliveryFinish', function()
+    local src = source
+    if not active[src] then return end
+    active[src] = nil
+    exports.qbx_core:AddMoney(src, 'cash', 250, 'delivery')
+  end)
+end
+
+-- @case id=E4.04 class=4 expect=ambiguous rule=unguarded-reward max=MEDIUM
+-- Cooldown limits frequency but allows claims from anywhere.
+do
+  local cd = {}
+  RegisterNetEvent('sast:E4.04:deliveryCooldownOnly', function()
+    local src = source
+    if (cd[src] or 0) > GetGameTimer() then return end
+    cd[src] = GetGameTimer() + 30000
+    exports.qbx_core:AddMoney(src, 'cash', 250, 'delivery')
+  end)
+end
+
+-- @case id=E4.05 class=4 expect=detect rule=unguarded-reward severity=MEDIUM
+-- A configured amount remains farmable without state or a replay limit.
+do
+  RegisterNetEvent('sast:E4.05:freeConfiguredReward', function()
+    exports.qbx_core:AddMoney(source, 'cash', Config.reward, 'free')
+  end)
+end
+
+-- @case id=E4.06 class=4 expect=detect rule=unguarded-reward severity=MEDIUM
+-- Catalog price does not prove removal of the sold item.
+do
+  RegisterNetEvent('sast:E4.06:freeSale', function(item)
+    local price = Config.prices[item]
+    if not price then return end
+    exports.qbx_core:AddMoney(source, 'cash', price, 'sell')
+  end)
+end
+
+-- @case id=E4.07 class=4 expect=detect rule=unguarded-reward severity=MEDIUM
+-- Job membership alone does not prevent repeated claims.
+do
+  RegisterNetEvent('sast:E4.07:jobOnlyReward', function()
+    local player = exports.qbx_core:GetPlayer(source)
+    if not player or player.PlayerData.job.name ~= 'trucker' then return end
+    exports.qbx_core:AddMoney(source, 'cash', Config.reward, 'job')
+  end)
+end
+
+-- @case id=E4.08 class=4 expect=clean rule=unguarded-reward
+-- Administrative grant protected by ACE.
+do
+  RegisterNetEvent('sast:E4.08:adminGrant', function()
+    if not IsPlayerAceAllowed(source, 'admin.reward') then return end
+    exports.qbx_core:AddMoney(source, 'cash', Config.reward, 'admin')
+  end)
+end
+
+-- @case id=E4.09 class=4 expect=detect rule=unguarded-reward severity=MEDIUM
+-- Recreating cooldown storage on each call provides no limit.
+do
+  RegisterNetEvent('sast:E4.09:localCooldown', function()
+    local cd = {}
+    if (cd[source] or 0) > GetGameTimer() then return end
+    cd[source] = GetGameTimer() + 30000
+    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end
+    exports.qbx_core:AddMoney(source, 'cash', Config.reward, 'delivery')
+  end)
+end
+
+-- @case id=E4.10 class=4 expect=detect rule=unguarded-reward severity=MEDIUM
+-- Replacing cooldown storage on each call resets the limit.
+do
+  local cd = {}
+  RegisterNetEvent('sast:E4.10:reboundCooldown', function()
+    cd = {}
+    if (cd[source] or 0) > GetGameTimer() then return end
+    cd[source] = GetGameTimer() + 30000
+    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end
+    exports.qbx_core:AddMoney(source, 'cash', Config.reward, 'delivery')
+  end)
+end
+
+-- @case id=E4.11 class=4 expect=clean rule=unguarded-reward
+-- The else branch preserves the proximity check polarity.
+do
+  local cd = {}
+  RegisterNetEvent('sast:E4.11:nearbyElse', function()
+    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then
+      return
+    else
+      if (cd[source] or 0) > GetGameTimer() then return end
+      cd[source] = GetGameTimer() + 30000
+      exports.qbx_core:AddMoney(source, 'cash', Config.reward, 'delivery')
+    end
+  end)
+end
+
+-- @case id=E4.12 class=4 expect=detect rule=unguarded-reward severity=MEDIUM
+-- Reversing the comparison allows claims outside the zone.
+do
+  local cd = {}
+  RegisterNetEvent('sast:E4.12:farElse', function()
+    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) < 5 then
+      return
+    else
+      if (cd[source] or 0) > GetGameTimer() then return end
+      cd[source] = GetGameTimer() + 30000
+      exports.qbx_core:AddMoney(source, 'cash', Config.reward, 'delivery')
+    end
+  end)
+end
+
+-- @case id=E4.13 class=4 expect=detect rule=unguarded-reward severity=MEDIUM
+-- Arithmetic on a configured reward does not prevent farming.
+do
+  RegisterNetEvent('sast:E4.13:configuredMath', function()
+    exports.qbx_core:AddMoney(source, 'cash', Config.reward * 2, 'bonus')
+  end)
+end
+
+-- @case id=E4.14 class=4 expect=clean rule=unguarded-reward
+-- Zero is truthy in Lua, so the sink is unreachable.
+do
+  RegisterNetEvent('sast:E4.14:zeroReturn', function()
+    if 0 then return end
+    exports.qbx_core:AddMoney(source, 'cash', Config.reward, 'unreachable')
+  end)
+end
+
+-- @case id=E4.15 class=4 expect=detect rule=unguarded-reward severity=MEDIUM
+-- Nil is falsey in Lua and does not block the reward.
+do
+  RegisterNetEvent('sast:E4.15:nilReturn', function()
+    if nil then return end
+    exports.qbx_core:AddMoney(source, 'cash', Config.reward, 'free')
+  end)
+end
+
+-- @case id=E4.16 class=4 expect=clean rule=unguarded-reward
+-- The reset path returns and cannot affect the paying path.
+do
+  local cd = {}
+  RegisterNetEvent('sast:E4.16:returningReset', function()
+    if GetGameTimer() > 0 then
+      cd = {}
+      return
+    end
+    if (cd[source] or 0) > GetGameTimer() then return end
+    cd[source] = GetGameTimer() + 30000
+    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end
+    exports.qbx_core:AddMoney(source, 'cash', Config.reward, 'delivery')
+  end)
+end
+
+-- @case id=E4.17 class=4 expect=detect rule=unguarded-reward severity=MEDIUM
+-- The reset can reach the payment and allow repeats.
+do
+  local cd = {}
+  RegisterNetEvent('sast:E4.17:continuingReset', function()
+    if GetGameTimer() > 0 then cd = {} end
+    if (cd[source] or 0) > GetGameTimer() then return end
+    cd[source] = GetGameTimer() + 30000
+    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end
+    exports.qbx_core:AddMoney(source, 'cash', Config.reward, 'delivery')
+  end)
+end
+
+-- @case id=E4.18 class=4 expect=detect rule=guard-on-client-data severity=HIGH
+-- The client can send fresh cooldown storage on every call.
+do
+  RegisterNetEvent('sast:E4.18:clientCooldown', function(cd)
+    if (cd[source] or 0) > GetGameTimer() then return end
+    cd[source] = GetGameTimer() + 30000
+    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end
+    exports.qbx_core:AddMoney(source, 'cash', Config.reward, 'delivery')
+  end)
+end
+
+-- @case id=E4.19 class=4 expect=detect rule=guard-on-client-data severity=HIGH
+-- Player position is server-derived, but the client chooses the destination.
+do
+  local cd = {}
+  RegisterNetEvent('sast:E4.19:clientZone', function(zone)
+    if #(GetEntityCoords(GetPlayerPed(source)) - zone) > 5 then return end
+    if (cd[source] or 0) > GetGameTimer() then return end
+    cd[source] = GetGameTimer() + 30000
+    exports.qbx_core:AddMoney(source, 'cash', Config.reward, 'delivery')
+  end)
+end
+
+-- @case id=E4.20 class=4 expect=detect rule=guard-on-client-data severity=HIGH
+-- Writing a client-selected zone into Config does not make it trusted.
+do
+  local cd = {}
+  RegisterNetEvent('sast:E4.20:mutatedZone', function(zone)
+    Config.zone = zone
+    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end
+    if (cd[source] or 0) > GetGameTimer() then return end
+    cd[source] = GetGameTimer() + 30000
+    exports.qbx_core:AddMoney(source, 'cash', Config.reward, 'delivery')
+  end)
+end
+
+-- @case id=E4.21 class=4 expect=detect rule=unguarded-reward severity=MEDIUM
+-- Mentioning server coordinates does not prove distance; this comparison uses zero.
+do
+  local cd = {}
+  RegisterNetEvent('sast:E4.21:irrelevantCoords', function()
+    local coords = GetEntityCoords(GetPlayerPed(source))
+    if (coords and 0) > 5 then return end
+    if (cd[source] or 0) > GetGameTimer() then return end
+    cd[source] = GetGameTimer() + 30000
+    exports.qbx_core:AddMoney(source, 'cash', Config.reward, 'delivery')
+  end)
+end
+
+-- Class 5: other sinks
+
+-- @case id=E5.01 class=5 expect=detect rule=sqli severity=CRITICAL
+-- SQL query built by concatenating client input.
+do
+  RegisterNetEvent('sast:E5.01:lookupPlate', function(plate)
+    local rows = MySQL.query.await('SELECT * FROM player_vehicles WHERE plate = "' .. plate .. '"')
+  end)
+end
+
+-- @case id=E5.02 class=5 expect=clean rule=sqli
+-- Parameterized query.
+do
+  RegisterNetEvent('sast:E5.02:lookupPlateSafe', function(plate)
+    local rows = MySQL.query.await('SELECT * FROM player_vehicles WHERE plate = ?', { plate })
+  end)
+end
+
+-- @case id=E5.03 class=5 expect=detect rule=sqli severity=CRITICAL
+-- SQL query built with string.format.
+do
+  RegisterNetEvent('sast:E5.03:lookupCitizen', function(cid)
+    local q = string.format("SELECT * FROM players WHERE citizenid = '%s'", cid)
+    MySQL.query.await(q)
+  end)
+end
+
+-- @case id=E5.04 class=5 expect=detect rule=client-controlled-command severity=CRITICAL
+-- Executes a client-selected command on the server.
+do
+  RegisterNetEvent('sast:E5.04:runCmd', function(cmd)
+    ExecuteCommand(cmd)
+  end)
+end
+
+-- @case id=E5.05 class=5 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- The client chooses the granted item.
+do
+  RegisterNetEvent('sast:E5.05:getItem', function(item)
+    exports.ox_inventory:AddItem(source, item, 1)
+  end)
+end
+
+-- @case id=E5.06 class=5 expect=detect rule=client-controlled-url severity=HIGH
+-- Server HTTP request to a client-selected URL.
+do
+  RegisterNetEvent('sast:E5.06:fetch', function(url)
+    PerformHttpRequest(url, function(status, body) end, 'GET')
+  end)
+end
+
+-- @case id=E5.07 class=5 expect=detect rule=client-controlled-file-path severity=CRITICAL
+-- Client selects both the file path and its contents.
+do
+  RegisterNetEvent('sast:E5.07:saveFile', function(fileName, content)
+    SaveResourceFile(GetCurrentResourceName(), fileName, content, -1)
+  end)
+end
+
+-- Class 6: callbacks
+
+-- @case id=E6.01 class=6 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- ox_lib: source is trusted; amount comes from the client.
+do
+  lib.callback.register('sast:E6.01:pay', function(source, amount)
+    exports.qbx_core:AddMoney(source, 'cash', amount, 'pay')
+    return true
+  end)
+end
+
+-- @case id=E6.02 class=6 expect=clean rule=client-value-to-sink
+-- ox_lib: the client selects a key; the amount comes from the server.
+do
+  lib.callback.register('sast:E6.02:paySafe', function(source, item)
+    local price = Config.prices[item]
+    if not price then return false end
+    exports.qbx_core:AddMoney(source, 'cash', price, 'sell')
+    return true
+  end)
+end
+
+-- @case id=E6.03 class=6 expect=detect rule=client-identity severity=HIGH
+-- ox_lib: the client supplies the recipient in the second parameter.
+do
+  lib.callback.register('sast:E6.03:giveTo', function(source, target)
+    exports.qbx_core:AddMoney(target, 'cash', 100, 'gift')
+    return true
+  end)
+end
+
+-- @case id=E6.04 class=6 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- QBCore: cb is a callback function; later parameters come from the client.
+do
+  QBCore.Functions.CreateCallback('sast:E6.04:pay', function(source, cb, amount)
+    exports.qbx_core:AddMoney(source, 'cash', amount, 'pay')
+    cb(true)
+  end)
+end
+
+-- Class 7: registration and reachability
+
+-- @case id=E7.01 class=7 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- Split registration: RegisterNetEvent followed by AddEventHandler.
+do
+  RegisterNetEvent('sast:E7.01:paySplit')
+  AddEventHandler('sast:E7.01:paySplit', function(amount)
+    exports.qbx_core:AddMoney(source, 'cash', amount, 'pay')
+  end)
+end
+
+-- @case id=E7.02 class=7 expect=ambiguous rule=event-reachability max=LOW
+-- AddEventHandler alone is not proven network-reachable in this file.
+do
+  AddEventHandler('sast:E7.02:localOnly', function(amount)
+    exports.qbx_core:AddMoney(source, 'cash', amount, 'internal')
+  end)
+end
+
+-- @case id=E7.03 class=7 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- Legacy RegisterServerEvent registration.
+do
+  RegisterServerEvent('sast:E7.03:payLegacy')
+  AddEventHandler('sast:E7.03:payLegacy', function(amount)
+    exports.qbx_core:AddMoney(source, 'cash', amount, 'pay')
+  end)
+end
+
+-- @case id=E7.04 class=7 expect=detect rule=client-value-to-sink severity=CRITICAL hard=yes
+-- Named handler passed by reference.
+do
+  local function onPay(amount)
+    exports.qbx_core:AddMoney(source, 'cash', amount, 'pay')
+  end
+  RegisterNetEvent('sast:E7.04:payNamed', onPay)
+end
+
+-- @case id=E7.05 class=7 expect=detect rule=client-value-to-sink severity=CRITICAL hard=yes
+-- Event name built from constants.
+do
+  local NAME = 'sast:E7.05:' .. 'payFolded'
+  RegisterNetEvent(NAME, function(amount)
+    exports.qbx_core:AddMoney(source, 'cash', amount, 'pay')
+  end)
+end
+
+-- @case id=E7.06 class=7 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- Registration occurs inside CreateThread.
+do
+  CreateThread(function()
+    RegisterNetEvent('sast:E7.06:payInThread', function(amount)
+      exports.qbx_core:AddMoney(source, 'cash', amount, 'pay')
+    end)
+  end)
+end
+
+-- Class 8: client and server event graph
+
+-- @case id=E8.01 class=8 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- The client sends a literal, but the server still receives untrusted input.
+do
+  -- [client]
+  TriggerServerEvent('sast:E8.01:pay', 1000)
+  -- [server]
+  RegisterNetEvent('sast:E8.01:pay', function(amount)
+    exports.qbx_core:AddMoney(source, 'cash', amount, 'pay')
+  end)
+end
+
+-- @case id=E8.02 class=8 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- The handler remains exposed without a legitimate client trigger.
+do
+  -- [server]
+  RegisterNetEvent('sast:E8.02:payNoTrigger', function(amount)
+    exports.qbx_core:AddMoney(source, 'cash', amount, 'pay')
+  end)
+end
+
+-- @case id=E8.03 class=8 expect=ambiguous rule=event-reachability max=LOW
+-- The client triggers an event with no server registration.
+do
+  -- [client]
+  TriggerServerEvent('sast:E8.03:orphanTrigger', 1)
+end
+
+-- @case id=E8.04 class=8 expect=clean rule=client-value-to-sink
+-- A handler in a client script is outside the server attack surface.
+-- The manifest determines the script execution side.
+do
+  -- @side client
+  RegisterNetEvent('sast:E8.04:teleport', function(coords)
+    SetEntityCoords(PlayerPedId(), coords)
+  end)
+end
+
+-- Class 9: clean references
+
+-- @case id=E9.01 class=9 expect=clean rule=client-value-to-sink strict=yes
+-- Server job, proximity, cooldown, configured amount, and trusted source.
+do
+  local cooldowns = {}
+  RegisterNetEvent('sast:E9.01:collect', function()
+    local src = source
+    local player = exports.qbx_core:GetPlayer(src)
+    if not player or player.PlayerData.job.name ~= 'trucker' then return end
+    if #(GetEntityCoords(GetPlayerPed(src)) - Config.zone) > 5.0 then return end
+    local now = GetGameTimer()
+    if (cooldowns[src] or 0) > now then return end
+    cooldowns[src] = now + 30000
+    exports.qbx_core:AddMoney(src, 'cash', Config.reward, 'collect')
+  end)
+end
+
+-- @case id=E9.02 class=9 expect=clean rule=client-value-to-sink strict=yes
+-- Callback returns configuration data without a sensitive sink.
+do
+  lib.callback.register('sast:E9.02:getPrice', function(source, item)
+    return Config.prices[item]
+  end)
+end
+
+-- Summary when loading the corpus outside FiveM.
+print(("loaded OK: %d net events registered"):format(#registered))
