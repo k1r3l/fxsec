@@ -14,10 +14,17 @@ use full_moon::{
 };
 
 use crate::analysis::{
-    ExecutionSide, Resource, SourceFile,
+    Resource,
     lua::{call_arguments, call_string_argument, constant_string},
-    resource::{manifest_glob_matches, normalize_manifest_path},
 };
+
+mod registration;
+mod sources;
+use registration::{
+    HandlerSignature, NATIVE_FIELD_PATHS, NATIVE_ROOTS, REGISTRATION_SPECS, RegistrationAlias,
+    RegistrationSpec, registration_alias_for_target,
+};
+use sources::ordered_server_sources;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ParameterTrust {
@@ -208,65 +215,8 @@ impl EventModel {
     }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum HandlerSignature {
-    Network,
-    OxLibCallback,
-    QbCoreCallback,
-}
-
-#[derive(Clone, Copy)]
-enum RegistrationSpec {
-    Network {
-        target: &'static str,
-    },
-    Callback {
-        target: &'static str,
-        signature: HandlerSignature,
-    },
-}
-
-const REGISTRATION_SPECS: [RegistrationSpec; 4] = [
-    RegistrationSpec::Network {
-        target: "RegisterNetEvent",
-    },
-    RegistrationSpec::Network {
-        target: "RegisterServerEvent",
-    },
-    RegistrationSpec::Callback {
-        target: "lib.callback.register",
-        signature: HandlerSignature::OxLibCallback,
-    },
-    RegistrationSpec::Callback {
-        target: "QBCore.Functions.CreateCallback",
-        signature: HandlerSignature::QbCoreCallback,
-    },
-];
-
 const MAX_MODEL_WORK: usize = 10_000;
 const MAX_LOCAL_CALL_DEPTH: usize = 16;
-const NATIVE_ROOTS: [&str; 9] = [
-    "RegisterNetEvent",
-    "RegisterServerEvent",
-    "AddEventHandler",
-    "lib",
-    "QBCore",
-    "Citizen",
-    "CreateThread",
-    "_G",
-    "_ENV",
-];
-const NATIVE_FIELD_PATHS: [&str; 8] = [
-    "lib",
-    "lib.callback",
-    "lib.callback.register",
-    "QBCore",
-    "QBCore.Functions",
-    "QBCore.Functions.CreateCallback",
-    "Citizen.CreateThread",
-    "CreateThread",
-];
-
 struct SourceEvents {
     path: PathBuf,
     registrations: Vec<Registration>,
@@ -305,60 +255,6 @@ enum Registration {
         line: usize,
         column: usize,
     },
-}
-
-fn ordered_server_sources(resource: &Resource) -> Vec<&SourceFile> {
-    let mut candidates = resource
-        .files()
-        .iter()
-        .filter(|source| {
-            matches!(
-                source.execution_side(),
-                ExecutionSide::Server | ExecutionSide::Shared
-            )
-        })
-        .collect::<Vec<_>>();
-    candidates.sort_by(|left, right| left.path().cmp(right.path()));
-
-    let mut entries = resource
-        .manifests()
-        .iter()
-        .enumerate()
-        .flat_map(|(manifest_index, manifest)| {
-            manifest
-                .model()
-                .server
-                .iter()
-                .chain(manifest.model().shared.iter())
-                .map(move |entry| (manifest_index, entry))
-        })
-        .collect::<Vec<_>>();
-    entries.sort_by_key(|(manifest_index, entry)| (*manifest_index, entry.line, entry.column));
-
-    let mut ordered = Vec::new();
-    let mut seen = HashSet::new();
-    for (_, entry) in entries {
-        if entry.value.starts_with('@') || entry.value.contains("://") {
-            continue;
-        }
-        for source in &candidates {
-            let Ok(relative) = source.path().strip_prefix(resource.root()) else {
-                continue;
-            };
-            let relative = normalize_manifest_path(&relative.to_string_lossy());
-            if manifest_glob_matches(&entry.value, &relative)
-                && seen.insert(source.path().to_path_buf())
-            {
-                ordered.push(*source);
-            }
-        }
-    }
-    ordered.extend(
-        candidates
-            .into_iter()
-            .filter(|source| seen.insert(source.path().to_path_buf())),
-    );
-    ordered
 }
 
 #[derive(Default)]
@@ -410,13 +306,6 @@ struct FunctionBinding {
     captured_names: Vec<HashSet<String>>,
     captured_scope_ids: Vec<usize>,
     captured_scopes: Vec<HashMap<String, Binding>>,
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum RegistrationAlias {
-    Network,
-    Callback(HandlerSignature),
-    Handler,
 }
 
 #[derive(Clone, PartialEq)]
@@ -1593,22 +1482,6 @@ impl EventCollector {
                 .insert(function.body() as *const _ as usize);
         }
     }
-}
-
-fn registration_alias_for_target(target: &str) -> Option<RegistrationAlias> {
-    if target == "AddEventHandler" {
-        return Some(RegistrationAlias::Handler);
-    }
-    REGISTRATION_SPECS.iter().find_map(|spec| match spec {
-        RegistrationSpec::Network {
-            target: known_target,
-        } if *known_target == target => Some(RegistrationAlias::Network),
-        RegistrationSpec::Callback {
-            target: known_target,
-            signature,
-        } if *known_target == target => Some(RegistrationAlias::Callback(*signature)),
-        RegistrationSpec::Network { .. } | RegistrationSpec::Callback { .. } => None,
-    })
 }
 
 fn static_value_target(

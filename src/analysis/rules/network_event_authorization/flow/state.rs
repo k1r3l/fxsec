@@ -1,0 +1,112 @@
+use std::collections::{HashMap, HashSet};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum ValueFact {
+    ClientControlled,
+    TrustedSource,
+    ServerDerived,
+    ServerConfigured,
+    ServerTimer,
+    ServerPlayer,
+    ServerCoordinates,
+    Bounded,
+    Unknown,
+}
+
+impl ValueFact {
+    pub(super) fn join(self, other: Self) -> Self {
+        use ValueFact::*;
+        match (self, other) {
+            (ClientControlled, _) | (_, ClientControlled) => ClientControlled,
+            (Unknown, _) | (_, Unknown) => Unknown,
+            (Bounded, _) | (_, Bounded) => Bounded,
+            (ServerConfigured, ServerConfigured) => ServerConfigured,
+            (ServerTimer, ServerTimer) => ServerTimer,
+            (ServerPlayer, ServerPlayer) => ServerPlayer,
+            (ServerCoordinates, ServerCoordinates) => ServerCoordinates,
+            (ServerPlayer | ServerCoordinates | ServerTimer, _)
+            | (_, ServerPlayer | ServerCoordinates | ServerTimer) => ServerDerived,
+            (ServerConfigured, _) | (_, ServerConfigured) => ServerDerived,
+            (ServerDerived, _) | (_, ServerDerived) => ServerDerived,
+            _ => TrustedSource,
+        }
+    }
+
+    pub(super) fn is_client_controlled(self) -> bool {
+        self == Self::ClientControlled
+    }
+
+    pub(super) fn is_bounded_client_value(self) -> bool {
+        self == Self::Bounded
+    }
+}
+
+#[derive(Clone, Default)]
+pub(super) struct Guards {
+    pub(super) authorization: bool,
+    pub(super) ace_privilege: bool,
+    pub(super) distance: bool,
+    pub(super) cooldown_table: Option<String>,
+    pub(super) cooldown_written_table: Option<String>,
+    pub(super) client_controlled: bool,
+    pub(super) shop_player: Option<String>,
+    pub(super) catalog_price: Option<(String, String)>,
+    pub(super) validated_price: Option<(String, String)>,
+    pub(super) paid_item: Option<String>,
+    pub(super) paid_fixed_item: bool,
+    pub(super) sold_price: Option<String>,
+}
+
+impl Guards {
+    pub(super) fn reward_is_protected(&self) -> bool {
+        self.ace_privilege
+            || ((self.authorization || self.distance)
+                && self.cooldown_table.is_some()
+                && self.cooldown_table == self.cooldown_written_table)
+    }
+
+    pub(super) fn join(&self, other: &Self) -> Self {
+        Self {
+            authorization: self.authorization && other.authorization,
+            ace_privilege: self.ace_privilege && other.ace_privilege,
+            distance: self.distance && other.distance,
+            cooldown_table: (self.cooldown_table == other.cooldown_table)
+                .then(|| self.cooldown_table.clone())
+                .flatten(),
+            cooldown_written_table: (self.cooldown_written_table == other.cooldown_written_table)
+                .then(|| self.cooldown_written_table.clone())
+                .flatten(),
+            client_controlled: self.client_controlled && other.client_controlled,
+            shop_player: same_option(&self.shop_player, &other.shop_player),
+            catalog_price: same_option(&self.catalog_price, &other.catalog_price),
+            validated_price: same_option(&self.validated_price, &other.validated_price),
+            paid_item: same_option(&self.paid_item, &other.paid_item),
+            paid_fixed_item: self.paid_fixed_item && other.paid_fixed_item,
+            sold_price: same_option(&self.sold_price, &other.sold_price),
+        }
+    }
+}
+
+fn same_option<T: Clone + PartialEq>(left: &Option<T>, right: &Option<T>) -> Option<T> {
+    (left == right).then(|| left.clone()).flatten()
+}
+
+pub(super) fn join_branch_facts(
+    outcomes: &[(HashMap<String, ValueFact>, Guards)],
+) -> HashMap<String, ValueFact> {
+    let names = outcomes
+        .iter()
+        .flat_map(|(facts, _)| facts.keys().cloned())
+        .collect::<HashSet<_>>();
+    names
+        .into_iter()
+        .map(|name| {
+            let fact = outcomes
+                .iter()
+                .map(|(facts, _)| facts.get(&name).copied().unwrap_or(ValueFact::Unknown))
+                .reduce(ValueFact::join)
+                .unwrap_or(ValueFact::Unknown);
+            (name, fact)
+        })
+        .collect()
+}

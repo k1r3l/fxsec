@@ -1,0 +1,287 @@
+use full_moon::ast::{
+    BinOp, Block, Call, Expression, FunctionArgs, FunctionCall, LastStmt, NumericFor, Prefix,
+    Suffix, UnOp, Var,
+};
+
+use crate::analysis::lua::constant_string;
+
+pub(super) fn block_returns(block: &Block) -> bool {
+    matches!(block.last_stmt(), Some(LastStmt::Return(_)))
+}
+
+pub(super) fn condition_proves(
+    condition: &Expression,
+    truth: bool,
+    atom: &impl Fn(&Expression, bool) -> bool,
+) -> bool {
+    match condition {
+        Expression::Parentheses { expression, .. } => condition_proves(expression, truth, atom),
+        Expression::UnaryOperator {
+            unop: UnOp::Not(_),
+            expression,
+        } => condition_proves(expression, !truth, atom),
+        Expression::BinaryOperator {
+            lhs,
+            binop: full_moon::ast::BinOp::And(_),
+            rhs,
+        } => {
+            if truth {
+                condition_proves(lhs, true, atom) || condition_proves(rhs, true, atom)
+            } else {
+                condition_proves(lhs, false, atom) && condition_proves(rhs, false, atom)
+            }
+        }
+        Expression::BinaryOperator {
+            lhs,
+            binop: full_moon::ast::BinOp::Or(_),
+            rhs,
+        } => {
+            if truth {
+                condition_proves(lhs, true, atom) && condition_proves(rhs, true, atom)
+            } else {
+                condition_proves(lhs, false, atom) || condition_proves(rhs, false, atom)
+            }
+        }
+        _ => atom(condition, truth),
+    }
+}
+
+pub(super) fn comparison_proves_not_greater(
+    binop: &BinOp,
+    truth: bool,
+    measured_on_left: bool,
+) -> bool {
+    if measured_on_left {
+        matches!(
+            (binop, truth),
+            (BinOp::GreaterThan(_), false) | (BinOp::LessThan(_), true)
+        )
+    } else {
+        matches!(
+            (binop, truth),
+            (BinOp::LessThan(_), false) | (BinOp::GreaterThan(_), true)
+        )
+    }
+}
+
+pub(super) fn direct_checked_call(condition: &Expression) -> Option<&Expression> {
+    match condition {
+        Expression::Parentheses { expression, .. }
+        | Expression::UnaryOperator {
+            unop: UnOp::Not(_),
+            expression,
+        } => direct_checked_call(expression),
+        Expression::FunctionCall(_) => Some(condition),
+        _ => None,
+    }
+}
+
+pub(super) fn collect_or_terms<'a>(expression: &'a Expression, terms: &mut Vec<&'a Expression>) {
+    match expression {
+        Expression::Parentheses { expression, .. } => collect_or_terms(expression, terms),
+        Expression::BinaryOperator {
+            lhs,
+            binop: BinOp::Or(_),
+            rhs,
+        } => {
+            collect_or_terms(lhs, terms);
+            collect_or_terms(rhs, terms);
+        }
+        _ => terms.push(expression),
+    }
+}
+
+pub(super) fn is_type_rejection(expression: &Expression, name: &str) -> bool {
+    let Expression::BinaryOperator {
+        lhs,
+        binop: BinOp::TildeEqual(_),
+        rhs,
+    } = expression
+    else {
+        return false;
+    };
+    lhs.to_string().replace(char::is_whitespace, "") == format!("type({name})")
+        && matches!(&**rhs, Expression::String(_))
+        && matches!(rhs.to_string().trim(), "'number'" | "\"number\"")
+}
+
+pub(super) fn bound_rejection(expression: &Expression, name: &str, lower: bool) -> Option<f64> {
+    let Expression::BinaryOperator { lhs, binop, rhs } = expression else {
+        return None;
+    };
+    let expected_op = if lower {
+        matches!(binop, BinOp::LessThan(_))
+    } else {
+        matches!(binop, BinOp::GreaterThan(_))
+    };
+    if !expected_op
+        || !matches!(&**lhs, Expression::Var(Var::Name(value)) if value.token().to_string() == name)
+    {
+        return None;
+    }
+    static_number(rhs).filter(|value| value.is_finite())
+}
+
+pub(super) fn static_truth(expression: &Expression) -> Option<bool> {
+    match expression {
+        Expression::Number(_) | Expression::String(_) | Expression::TableConstructor(_) => {
+            Some(true)
+        }
+        Expression::Symbol(token) => match token.token().to_string().as_str() {
+            "true" => Some(true),
+            "false" | "nil" => Some(false),
+            _ => None,
+        },
+        Expression::Parentheses { expression, .. } => static_truth(expression),
+        _ => None,
+    }
+}
+
+pub(super) fn boolean_literal(expression: &Expression) -> Option<bool> {
+    let Expression::Symbol(token) = expression else {
+        return None;
+    };
+    match token.token().to_string().as_str() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+pub(super) fn static_number(expression: &Expression) -> Option<f64> {
+    match expression {
+        Expression::Number(token) => token.token().to_string().parse().ok(),
+        Expression::Parentheses { expression, .. } => static_number(expression),
+        Expression::UnaryOperator {
+            unop: UnOp::Minus(_),
+            expression,
+        } => static_number(expression).map(|value| -value),
+        _ => None,
+    }
+}
+
+pub(super) fn numeric_for_runs(statement: &NumericFor) -> Option<bool> {
+    let (Some(start), Some(end)) = (
+        static_number(statement.start()),
+        static_number(statement.end()),
+    ) else {
+        return None;
+    };
+    let step = match statement.step() {
+        Some(expression) => static_number(expression)?,
+        None => 1.0,
+    };
+    if !start.is_finite() || !end.is_finite() || !step.is_finite() || step == 0.0 {
+        return None;
+    }
+    Some((end - start) / step >= 0.0)
+}
+
+pub(super) fn without_parentheses(mut expression: &Expression) -> &Expression {
+    while let Expression::Parentheses {
+        expression: inner, ..
+    } = expression
+    {
+        expression = inner;
+    }
+    expression
+}
+
+pub(super) fn call_target(call: &FunctionCall) -> Option<String> {
+    let Prefix::Name(name) = call.prefix() else {
+        return None;
+    };
+    let mut target = name.token().to_string();
+    for suffix in call.suffixes() {
+        match suffix {
+            Suffix::Index(full_moon::ast::Index::Dot { name, .. }) => {
+                target.push('.');
+                target.push_str(&name.token().to_string());
+            }
+            Suffix::Call(Call::AnonymousCall(_)) => return Some(target),
+            Suffix::Call(Call::MethodCall(method)) => {
+                target.push('.');
+                target.push_str(&method.name().token().to_string());
+                return Some(target);
+            }
+            Suffix::Index(_) => return None,
+            #[allow(unreachable_patterns)]
+            _ => return None,
+        }
+    }
+    None
+}
+
+pub(super) fn policy_call_target(call: &FunctionCall) -> Option<String> {
+    let Prefix::Name(name) = call.prefix() else {
+        return None;
+    };
+    let mut target = name.token().to_string();
+    let mut suffixes = call.suffixes().peekable();
+    while let Some(suffix) = suffixes.next() {
+        match suffix {
+            Suffix::Index(full_moon::ast::Index::Dot { name, .. }) => {
+                target.push('.');
+                target.push_str(&name.token().to_string());
+            }
+            Suffix::Index(full_moon::ast::Index::Brackets { expression, .. }) => {
+                let part = constant_string(expression)?;
+                if !part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                {
+                    return None;
+                }
+                target.push('.');
+                target.push_str(&part);
+            }
+            Suffix::Call(Call::AnonymousCall(_)) => {
+                return suffixes.peek().is_none().then_some(target);
+            }
+            Suffix::Call(Call::MethodCall(method)) => {
+                target.push('.');
+                target.push_str(&method.name().token().to_string());
+                return suffixes.peek().is_none().then_some(target);
+            }
+            #[allow(unreachable_patterns)]
+            _ => return None,
+        }
+    }
+    None
+}
+
+pub(super) fn call_arguments(call: &FunctionCall) -> Vec<&Expression> {
+    call.suffixes()
+        .find_map(|suffix| match suffix {
+            Suffix::Call(Call::AnonymousCall(FunctionArgs::Parentheses { arguments, .. })) => {
+                Some(arguments.iter().collect())
+            }
+            Suffix::Call(Call::MethodCall(method)) => match method.args() {
+                FunctionArgs::Parentheses { arguments, .. } => Some(arguments.iter().collect()),
+                _ => Some(Vec::new()),
+            },
+            _ => None,
+        })
+        .unwrap_or_default()
+}
+
+pub(super) fn variable_root_name(variable: &full_moon::ast::VarExpression) -> Option<String> {
+    match variable.prefix() {
+        Prefix::Name(name) => Some(name.token().to_string()),
+        Prefix::Expression(_) => None,
+        #[allow(unreachable_patterns)]
+        _ => None,
+    }
+}
+
+pub(super) fn static_field_path(variable: &full_moon::ast::VarExpression) -> Option<String> {
+    let mut path = variable_root_name(variable)?;
+    for suffix in variable.suffixes() {
+        let Suffix::Index(full_moon::ast::Index::Dot { name, .. }) = suffix else {
+            return None;
+        };
+        path.push('.');
+        path.push_str(&name.token().to_string());
+    }
+    Some(path)
+}
