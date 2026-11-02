@@ -13,18 +13,15 @@ use full_moon::{
     visitors::{Visit, Visitor},
 };
 
-use crate::analysis::{
-    Resource,
-    lua::{call_arguments, call_string_argument, constant_string},
-};
+use crate::analysis::lua::{call_arguments, call_string_argument, constant_string};
 
+mod link;
 mod registration;
 mod sources;
 use registration::{
     HandlerSignature, NATIVE_FIELD_PATHS, NATIVE_ROOTS, REGISTRATION_SPECS, RegistrationAlias,
     RegistrationSpec, registration_alias_for_target,
 };
-use sources::ordered_server_sources;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ParameterTrust {
@@ -73,131 +70,6 @@ pub(crate) struct EventModel {
 }
 
 impl EventModel {
-    pub(crate) fn from_resource(resource: &Resource) -> Self {
-        let mut collector = EventCollector::default();
-        let source_events = ordered_server_sources(resource)
-            .into_iter()
-            .map(|source| {
-                collector.path = source.path().to_path_buf();
-                collector.top_level_continues = true;
-                collector.top_level_diverges = false;
-                collector.visit_ast(source.ast());
-                SourceEvents {
-                    path: source.path().to_path_buf(),
-                    registrations: std::mem::take(&mut collector.registrations),
-                    terminal_arms: std::mem::take(&mut collector.terminal_arms),
-                }
-            })
-            .collect::<Vec<_>>();
-
-        let registered_events = source_events
-            .iter()
-            .flat_map(|source| {
-                source
-                    .registrations
-                    .iter()
-                    .map(move |registration| (source, registration))
-            })
-            .filter_map(|(source, registration)| match registration {
-                Registration::Network {
-                    event_name, path, ..
-                } => Some((
-                    event_name.clone(),
-                    source.path.clone(),
-                    path.clone(),
-                    source.terminal_arms.clone(),
-                )),
-                Registration::Callback { .. } | Registration::Handler { .. } => None,
-            })
-            .collect::<Vec<_>>();
-
-        let mut model = Self {
-            incomplete: collector.truncated,
-            ..Self::default()
-        };
-        for source in source_events {
-            for registration in source.registrations {
-                match registration {
-                    Registration::Network {
-                        event_name,
-                        handler,
-                        helpers,
-                        line,
-                        column,
-                        ..
-                    } => {
-                        if let Some(handler) = handler {
-                            model.handlers.push(build_handler(
-                                event_name,
-                                HandlerKind::NetworkEvent,
-                                handler,
-                                HandlerContext::new(source.path.clone(), helpers, line, column),
-                            ));
-                        }
-                    }
-                    Registration::Callback {
-                        event_name,
-                        signature,
-                        handler,
-                        helpers,
-                        line,
-                        column,
-                        ..
-                    } => {
-                        if let Some(handler) = handler {
-                            model.handlers.push(build_handler_with_signature(
-                                event_name,
-                                HandlerKind::Callback,
-                                signature,
-                                handler,
-                                HandlerContext::new(source.path.clone(), helpers, line, column),
-                            ));
-                        }
-                    }
-                    Registration::Handler {
-                        event_name,
-                        handler,
-                        helpers,
-                        path,
-                        line,
-                        column,
-                    } => {
-                        let Some(handler) = handler else {
-                            continue;
-                        };
-                        let is_network = registered_events.iter().any(
-                            |(name, origin, network_path, terminal_arms)| {
-                                name == &event_name
-                                    && (origin != &source.path
-                                        || (paths_compatible(network_path, &path)
-                                            && !terminal_arms.iter().any(|terminal| {
-                                                terminal
-                                                    .path
-                                                    .iter()
-                                                    .all(|branch| network_path.contains(branch))
-                                                    && (line, column)
-                                                        > (terminal.end_line, terminal.end_column)
-                                            })))
-                            },
-                        );
-                        let target = if is_network {
-                            &mut model.handlers
-                        } else {
-                            &mut model.local_handlers
-                        };
-                        target.push(build_handler(
-                            event_name,
-                            HandlerKind::NetworkEvent,
-                            handler,
-                            HandlerContext::new(source.path.clone(), helpers, line, column),
-                        ));
-                    }
-                }
-            }
-        }
-        model
-    }
-
     #[allow(
         dead_code,
         reason = "The event-flow component consumes reachable handlers after this reachability-only component."
