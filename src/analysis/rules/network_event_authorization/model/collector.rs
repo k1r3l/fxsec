@@ -1,0 +1,861 @@
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+};
+
+use full_moon::{
+    ast::{
+        Block, Expression, FunctionBody, FunctionCall, LastStmt, NumericFor, Prefix, Suffix, UnOp,
+        Var,
+    },
+    node::Node,
+    visitors::{Visit, Visitor},
+};
+
+use crate::analysis::{
+    SourceFile,
+    lua::{call_arguments, call_string_argument, constant_string},
+};
+
+use super::registration::{
+    HandlerSignature, NATIVE_FIELD_PATHS, NATIVE_ROOTS, REGISTRATION_SPECS, RegistrationAlias,
+    RegistrationSpec, registration_alias_for_target,
+};
+
+mod visitor;
+
+const MAX_MODEL_WORK: usize = 10_000;
+const MAX_LOCAL_CALL_DEPTH: usize = 16;
+pub(super) struct SourceEvents {
+    pub(super) path: PathBuf,
+    pub(super) registrations: Vec<Registration>,
+    pub(super) terminal_arms: Vec<TerminalExit>,
+}
+
+#[derive(Clone)]
+pub(super) struct TerminalExit {
+    pub(super) path: Vec<(usize, usize)>,
+    pub(super) end_line: usize,
+    pub(super) end_column: usize,
+}
+
+pub(super) enum Registration {
+    Network {
+        event_name: String,
+        handler: Option<FunctionBody>,
+        helpers: HashMap<String, FunctionBody>,
+        path: Vec<(usize, usize)>,
+        line: usize,
+        column: usize,
+    },
+    Callback {
+        event_name: String,
+        signature: HandlerSignature,
+        handler: Option<FunctionBody>,
+        helpers: HashMap<String, FunctionBody>,
+        line: usize,
+        column: usize,
+    },
+    Handler {
+        event_name: String,
+        handler: Option<FunctionBody>,
+        helpers: HashMap<String, FunctionBody>,
+        path: Vec<(usize, usize)>,
+        line: usize,
+        column: usize,
+    },
+}
+
+#[derive(Default)]
+pub(super) struct EventCollector {
+    path: PathBuf,
+    scopes: Vec<HashMap<String, Binding>>,
+    scope_ids: Vec<usize>,
+    next_scope_id: usize,
+    globals: HashMap<String, Binding>,
+    invalidated_native_fields: HashSet<String>,
+    execution_contexts: Vec<bool>,
+    top_level_continues: bool,
+    function_continues: Vec<bool>,
+    top_level_diverges: bool,
+    function_diverges: Vec<bool>,
+    diverging_bodies: HashSet<usize>,
+    eager_bodies: HashSet<usize>,
+    active_calls: HashSet<(usize, usize)>,
+    call_bindings: HashMap<usize, Vec<Binding>>,
+    pending_local_calls: HashMap<usize, (String, FunctionBinding)>,
+    pending_locals: Vec<Vec<(String, Binding)>>,
+    pending_assignments: Vec<PendingAssignment>,
+    registrations: Vec<Registration>,
+    branch_path: Vec<(usize, usize)>,
+    next_branch_id: usize,
+    suppressed_if_depth: usize,
+    work_units: usize,
+    truncated: bool,
+    terminal_arms: Vec<TerminalExit>,
+}
+
+struct PendingAssignment {
+    bindings: Vec<(String, Binding)>,
+    field_writes: Vec<(String, bool)>,
+}
+
+#[derive(Clone, PartialEq)]
+enum Binding {
+    Constant(String),
+    Function(FunctionBinding),
+    RegistrationAlias(RegistrationAlias),
+    TableAlias(String),
+    Unknown,
+}
+
+#[derive(Clone, PartialEq)]
+struct FunctionBinding {
+    body: Box<FunctionBody>,
+    captured_names: Vec<HashSet<String>>,
+    captured_scope_ids: Vec<usize>,
+    captured_scopes: Vec<HashMap<String, Binding>>,
+}
+
+#[derive(Clone, PartialEq)]
+struct BranchState {
+    scopes: Vec<HashMap<String, Binding>>,
+    scope_ids: Vec<usize>,
+    globals: HashMap<String, Binding>,
+    invalidated_native_fields: HashSet<String>,
+    continues: bool,
+    diverges: bool,
+}
+
+pub(super) fn paths_compatible(left: &[(usize, usize)], right: &[(usize, usize)]) -> bool {
+    left.iter().all(|(id, arm)| {
+        right
+            .iter()
+            .all(|(other_id, other_arm)| id != other_id || arm == other_arm)
+    })
+}
+
+fn field_invalidates_target(fields: &HashSet<String>, target: &str) -> bool {
+    fields
+        .iter()
+        .any(|field| target == field || target.starts_with(&format!("{field}.")))
+}
+
+fn static_truth(expression: &Expression) -> Option<bool> {
+    match expression {
+        Expression::Symbol(token) => match token.token().to_string().as_str() {
+            "true" => Some(true),
+            "false" | "nil" => Some(false),
+            _ => None,
+        },
+        Expression::Number(_) | Expression::String(_) | Expression::Function(_) => Some(true),
+        Expression::Parentheses { expression, .. } => static_truth(expression),
+        _ => None,
+    }
+}
+
+fn static_number(expression: &Expression) -> Option<f64> {
+    match expression {
+        Expression::Number(token) => token.token().to_string().parse().ok(),
+        Expression::Parentheses { expression, .. } => static_number(expression),
+        Expression::UnaryOperator {
+            unop: UnOp::Minus(_),
+            expression,
+        } => static_number(expression).map(|value| -value),
+        _ => None,
+    }
+}
+
+fn numeric_for_iteration_count(statement: &NumericFor) -> Option<usize> {
+    let (Some(start), Some(end)) = (
+        static_number(statement.start()),
+        static_number(statement.end()),
+    ) else {
+        return None;
+    };
+    let step = match statement.step() {
+        Some(expression) => static_number(expression)?,
+        None => 1.0,
+    };
+    if !start.is_finite() || !end.is_finite() || !step.is_finite() || step == 0.0 {
+        return None;
+    }
+    let span = (end - start) / step;
+    if span < 0.0 {
+        Some(0)
+    } else {
+        Some((span.floor() + 1.0).min(4.0) as usize)
+    }
+}
+
+#[derive(Default)]
+struct BreakScanner {
+    found: bool,
+    returns: bool,
+}
+
+impl Visitor for BreakScanner {
+    fn visit_last_stmt(&mut self, statement: &LastStmt) {
+        self.found |= matches!(statement, LastStmt::Break(_));
+        self.returns |= matches!(statement, LastStmt::Return(_));
+    }
+}
+
+fn merge_bindings<'a>(
+    maps: impl IntoIterator<Item = &'a HashMap<String, Binding>>,
+) -> HashMap<String, Binding> {
+    let maps = maps.into_iter().collect::<Vec<_>>();
+    let keys = maps
+        .iter()
+        .flat_map(|map| map.keys().cloned())
+        .collect::<HashSet<_>>();
+    keys.into_iter()
+        .map(|name| {
+            let first = maps[0].get(&name);
+            let binding = if first.is_some() && maps.iter().all(|map| map.get(&name) == first) {
+                first.cloned().unwrap_or(Binding::Unknown)
+            } else {
+                Binding::Unknown
+            };
+            (name, binding)
+        })
+        .collect()
+}
+
+impl EventCollector {
+    pub(super) fn collect_source(&mut self, source: &SourceFile) -> SourceEvents {
+        self.path = source.path().to_path_buf();
+        self.top_level_continues = true;
+        self.top_level_diverges = false;
+        self.visit_ast(source.ast());
+        SourceEvents {
+            path: source.path().to_path_buf(),
+            registrations: std::mem::take(&mut self.registrations),
+            terminal_arms: std::mem::take(&mut self.terminal_arms),
+        }
+    }
+
+    pub(super) fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+
+    fn static_field_key(&self, expression: &Expression) -> Option<String> {
+        constant_string(expression).or_else(|| {
+            let Expression::Var(Var::Name(name)) = expression else {
+                return None;
+            };
+            match self.resolve(&name.token().to_string())? {
+                Binding::Constant(value) => Some(value.clone()),
+                _ => None,
+            }
+        })
+    }
+
+    fn visit_optional_loop_body(
+        &mut self,
+        block: &Block,
+        names: &[String],
+        iterations: usize,
+        may_skip: bool,
+    ) {
+        let baseline = self.branch_state();
+        for _ in 0..iterations {
+            if !self.is_executing() || self.work_units >= MAX_MODEL_WORK {
+                break;
+            }
+            let before_iteration = self.branch_state();
+            self.push_scope();
+            for name in names {
+                self.bind_current(name.clone(), Binding::Unknown);
+            }
+            block.visit(self);
+            self.refresh_closed_captures();
+            let _ = self.scopes.pop();
+            let _ = self.scope_ids.pop();
+            if self.branch_state() == before_iteration {
+                break;
+            }
+        }
+        let after_iteration = self.branch_state();
+        self.merge_branch_states(if may_skip {
+            vec![baseline, after_iteration]
+        } else {
+            vec![after_iteration]
+        });
+    }
+
+    fn record_terminal_exit(&mut self, node: &impl Node) {
+        let end = node.end_position().unwrap_or_default();
+        self.terminal_arms.push(TerminalExit {
+            path: self.branch_path.clone(),
+            end_line: end.line(),
+            end_column: end.character(),
+        });
+    }
+
+    fn consume_work(&mut self) -> bool {
+        if self.work_units >= MAX_MODEL_WORK {
+            self.truncated = true;
+            return false;
+        }
+        self.work_units += 1;
+        true
+    }
+
+    fn branch_state(&self) -> BranchState {
+        BranchState {
+            scopes: self.scopes.clone(),
+            scope_ids: self.scope_ids.clone(),
+            globals: self.globals.clone(),
+            invalidated_native_fields: self.invalidated_native_fields.clone(),
+            continues: self.current_continues(),
+            diverges: self.current_diverges(),
+        }
+    }
+
+    fn restore_branch_state(&mut self, state: &BranchState) {
+        self.scopes = state.scopes.clone();
+        self.scope_ids = state.scope_ids.clone();
+        self.globals = state.globals.clone();
+        self.invalidated_native_fields = state.invalidated_native_fields.clone();
+        self.set_current_continues(state.continues);
+        self.set_current_diverges(state.diverges);
+    }
+
+    fn merge_branch_states(&mut self, outcomes: Vec<BranchState>) {
+        let continuing = outcomes
+            .iter()
+            .filter(|state| state.continues)
+            .collect::<Vec<_>>();
+        if continuing.is_empty() {
+            self.set_current_continues(false);
+            self.set_current_diverges(outcomes.iter().all(|state| state.diverges));
+            return;
+        }
+        let first = continuing[0];
+        self.scope_ids = first.scope_ids.clone();
+        self.scopes = (0..first.scopes.len())
+            .map(|index| merge_bindings(continuing.iter().map(|state| &state.scopes[index])))
+            .collect();
+        self.globals = merge_bindings(continuing.iter().map(|state| &state.globals));
+        for root in NATIVE_ROOTS {
+            if continuing
+                .iter()
+                .any(|state| !state.globals.contains_key(root))
+            {
+                self.globals.remove(root);
+            }
+        }
+        self.invalidated_native_fields = NATIVE_FIELD_PATHS
+            .iter()
+            .filter(|target| {
+                continuing
+                    .iter()
+                    .all(|state| field_invalidates_target(&state.invalidated_native_fields, target))
+            })
+            .map(|target| (*target).to_owned())
+            .collect();
+        self.set_current_continues(true);
+        self.set_current_diverges(false);
+    }
+
+    fn binding_for_expression(&self, expression: &Expression) -> Binding {
+        if let Some(value) = constant_string(expression) {
+            return Binding::Constant(value);
+        }
+        if let Expression::Function(body) = expression {
+            return Binding::Function(FunctionBinding {
+                body: Box::new(body.body().clone()),
+                captured_names: self.scope_names(),
+                captured_scope_ids: self.scope_ids.clone(),
+                captured_scopes: self.scopes.clone(),
+            });
+        }
+        let Some(target) = static_value_target(expression, &|key| self.static_field_key(key))
+        else {
+            return Binding::Unknown;
+        };
+        if let Some(Binding::Constant(value)) = self.resolve(&target) {
+            return Binding::Constant(value.clone());
+        }
+        if let Some(Binding::RegistrationAlias(alias)) = self.resolve(&target) {
+            return Binding::RegistrationAlias(*alias);
+        }
+        if let Some(Binding::TableAlias(alias)) = self.resolve(&target) {
+            return Binding::TableAlias(alias.clone());
+        }
+        if matches!(target.as_str(), "lib.callback" | "QBCore.Functions")
+            && self.native_target_is_unshadowed(&target)
+        {
+            return Binding::TableAlias(target);
+        }
+        if let Some(canonical) = self.canonical_native_target(&target)
+            && self.native_target_is_unshadowed(&canonical)
+            && let Some(alias) = registration_alias_for_target(&canonical)
+        {
+            return Binding::RegistrationAlias(alias);
+        }
+        Binding::Unknown
+    }
+
+    fn visit_called_local_function(
+        &mut self,
+        target: &str,
+        mut function: FunctionBinding,
+        call: &FunctionCall,
+    ) {
+        let position = function.body.start_position().unwrap_or_default();
+        let id = (position.line(), position.character());
+        if self.active_calls.len() >= MAX_LOCAL_CALL_DEPTH {
+            self.truncated = true;
+            return;
+        }
+        if !self.active_calls.insert(id) {
+            return;
+        }
+        let arguments = call_arguments(call)
+            .into_iter()
+            .map(|expression| self.argument_binding(expression))
+            .collect();
+        {
+            let saved_scopes = std::mem::take(&mut self.scopes);
+            let saved_scope_ids =
+                std::mem::replace(&mut self.scope_ids, function.captured_scope_ids.clone());
+            self.scopes = function
+                .captured_names
+                .iter()
+                .enumerate()
+                .map(|(index, names)| {
+                    let scope = saved_scope_ids
+                        .iter()
+                        .position(|id| Some(id) == function.captured_scope_ids.get(index))
+                        .and_then(|position| saved_scopes.get(position))
+                        .or_else(|| function.captured_scopes.get(index));
+                    scope
+                        .into_iter()
+                        .flat_map(|scope| scope.iter())
+                        .filter(|(name, _)| names.contains(*name))
+                        .map(|(name, binding)| (name.clone(), binding.clone()))
+                        .collect()
+                })
+                .collect();
+            let body = function.body.as_ref();
+            let key = body as *const _ as usize;
+            self.eager_bodies.insert(key);
+            self.call_bindings.insert(key, arguments);
+            body.visit(self);
+            let diverges = self.diverging_bodies.remove(&key);
+            self.eager_bodies.remove(&key);
+            let executed_scopes = std::mem::replace(&mut self.scopes, saved_scopes);
+            self.scope_ids = saved_scope_ids;
+            for (index, scope) in executed_scopes.into_iter().enumerate() {
+                if let Some(position) = self
+                    .scope_ids
+                    .iter()
+                    .position(|id| Some(id) == function.captured_scope_ids.get(index))
+                    && let Some(original) = self.scopes.get_mut(position)
+                {
+                    original.extend(scope);
+                } else if let Some(captured) = function.captured_scopes.get_mut(index) {
+                    *captured = scope;
+                }
+            }
+            if let Some(Binding::Function(current)) = self.resolve_mut(target)
+                && current.body == function.body
+            {
+                current.captured_scopes = function.captured_scopes;
+            }
+            if diverges {
+                self.set_current_continues(false);
+                self.set_current_diverges(true);
+            }
+        }
+        self.active_calls.remove(&id);
+    }
+
+    fn argument_binding(&self, expression: &Expression) -> Binding {
+        if let Expression::Var(Var::Name(name)) = expression
+            && let Some(binding) = self.resolve(&name.token().to_string())
+        {
+            return binding.clone();
+        }
+        self.binding_for_expression(expression)
+    }
+
+    fn scope_names(&self) -> Vec<HashSet<String>> {
+        self.scopes
+            .iter()
+            .map(|scope| scope.keys().cloned().collect())
+            .collect()
+    }
+
+    fn push_scope(&mut self) {
+        self.next_scope_id += 1;
+        self.scope_ids.push(self.next_scope_id);
+        self.scopes.push(HashMap::new());
+    }
+
+    fn refresh_closed_captures(&mut self) {
+        let (Some(id), Some(scope)) = (self.scope_ids.last(), self.scopes.last()) else {
+            return;
+        };
+        let scope = scope.clone();
+        let update = |binding: &mut Binding| {
+            let Binding::Function(function) = binding else {
+                return;
+            };
+            let Some(index) = function
+                .captured_scope_ids
+                .iter()
+                .position(|captured| captured == id)
+            else {
+                return;
+            };
+            function.captured_scopes[index] = scope
+                .iter()
+                .filter(|(name, _)| function.captured_names[index].contains(*name))
+                .map(|(name, binding)| (name.clone(), binding.clone()))
+                .collect();
+        };
+        let outer_count = self.scopes.len().saturating_sub(1);
+        for outer in self.scopes.iter_mut().take(outer_count) {
+            for binding in outer.values_mut() {
+                update(binding);
+            }
+        }
+        for binding in self.globals.values_mut() {
+            update(binding);
+        }
+    }
+
+    fn bind_current(&mut self, name: String, binding: Binding) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name, binding);
+        }
+    }
+
+    fn assign(&mut self, name: String, binding: Binding) {
+        if let Some(scope) = self
+            .scopes
+            .iter_mut()
+            .rev()
+            .find(|scope| scope.contains_key(&name))
+        {
+            scope.insert(name, binding);
+        } else {
+            // A bare assignment without a visible local writes a Lua global.
+            // Keep its value so subsequent calls cannot assume the original native.
+            self.globals.insert(name, binding);
+        }
+    }
+
+    fn is_executing(&self) -> bool {
+        self.execution_contexts.last().copied().unwrap_or(true) && self.current_continues()
+    }
+
+    fn current_continues(&self) -> bool {
+        self.function_continues
+            .last()
+            .copied()
+            .unwrap_or(self.top_level_continues)
+    }
+
+    fn set_current_continues(&mut self, continues: bool) {
+        if let Some(current) = self.function_continues.last_mut() {
+            *current = continues;
+        } else {
+            self.top_level_continues = continues;
+        }
+    }
+
+    fn current_diverges(&self) -> bool {
+        self.function_diverges
+            .last()
+            .copied()
+            .unwrap_or(self.top_level_diverges)
+    }
+
+    fn set_current_diverges(&mut self, diverges: bool) {
+        if let Some(current) = self.function_diverges.last_mut() {
+            *current = diverges;
+        } else {
+            self.top_level_diverges = diverges;
+        }
+    }
+
+    fn native_target_is_unshadowed(&self, target: &str) -> bool {
+        let root = target.split('.').next().unwrap_or(target);
+        self.resolve(root).is_none()
+            && !field_invalidates_target(&self.invalidated_native_fields, target)
+    }
+
+    fn canonical_native_target(&self, target: &str) -> Option<String> {
+        let Some((root, suffix)) = target.split_once('.') else {
+            return Some(target.to_owned());
+        };
+        if matches!(root, "_G" | "_ENV") {
+            return self.resolve(root).is_none().then(|| suffix.to_owned());
+        }
+        if let Some(Binding::TableAlias(parent)) = self.resolve(root) {
+            return Some(format!("{parent}.{suffix}"));
+        }
+        Some(target.to_owned())
+    }
+
+    fn mark_native_field_write(&mut self, target: &str) {
+        let Some(target) = self.canonical_native_target(target) else {
+            return;
+        };
+        if !target.contains('.') {
+            self.assign(target, Binding::Unknown);
+            return;
+        }
+        if self
+            .resolve(target.split('.').next().unwrap_or(&target))
+            .is_some()
+        {
+            return;
+        }
+        let is_known_target = REGISTRATION_SPECS.iter().any(|spec| {
+            let known_target = match spec {
+                RegistrationSpec::Network { target }
+                | RegistrationSpec::Callback { target, .. } => *target,
+            };
+            known_target == target || known_target.starts_with(&format!("{target}."))
+        }) || "Citizen.CreateThread" == target
+            || "Citizen.CreateThread".starts_with(&format!("{target}."));
+        if is_known_target {
+            self.invalidated_native_fields.insert(target);
+        }
+    }
+
+    fn mark_computed_field_write(&mut self, prefix: &str) {
+        if matches!(prefix, "_G" | "_ENV") {
+            if self.resolve(prefix).is_none() {
+                for root in ["RegisterNetEvent", "RegisterServerEvent", "AddEventHandler"] {
+                    self.globals.insert(root.to_owned(), Binding::Unknown);
+                }
+                for root in ["lib", "QBCore", "Citizen", "CreateThread"] {
+                    self.invalidated_native_fields.insert(root.to_owned());
+                }
+            }
+        } else {
+            self.mark_native_field_write(prefix);
+        }
+    }
+
+    fn resolve(&self, name: &str) -> Option<&Binding> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name))
+            .or_else(|| self.globals.get(name))
+    }
+
+    fn resolve_mut(&mut self, name: &str) -> Option<&mut Binding> {
+        if let Some(scope) = self
+            .scopes
+            .iter_mut()
+            .rev()
+            .find(|scope| scope.contains_key(name))
+        {
+            scope.get_mut(name)
+        } else {
+            self.globals.get_mut(name)
+        }
+    }
+
+    fn visible_functions(&self) -> HashMap<String, FunctionBody> {
+        let mut functions = HashMap::new();
+        for scope in &self.scopes {
+            for (name, binding) in scope {
+                match binding {
+                    Binding::Function(function) => {
+                        functions.insert(name.clone(), function.body.as_ref().clone());
+                    }
+                    Binding::Constant(_)
+                    | Binding::RegistrationAlias(_)
+                    | Binding::TableAlias(_)
+                    | Binding::Unknown => {
+                        functions.remove(name);
+                    }
+                }
+            }
+        }
+        functions
+    }
+
+    fn event_name(&self, call: &FunctionCall) -> Option<String> {
+        call_string_argument(call, 0).or_else(|| {
+            let expression = call_arguments(call).into_iter().next()?;
+            let Expression::Var(Var::Name(name)) = expression else {
+                return None;
+            };
+            match self.resolve(&name.token().to_string())? {
+                Binding::Constant(value) => Some(value.clone()),
+                Binding::Function(_)
+                | Binding::RegistrationAlias(_)
+                | Binding::TableAlias(_)
+                | Binding::Unknown => None,
+            }
+        })
+    }
+
+    fn handler_argument(&self, call: &FunctionCall, index: usize) -> Option<FunctionBody> {
+        match call_arguments(call).get(index)? {
+            Expression::Function(body) => Some(body.body().clone()),
+            Expression::Var(Var::Name(name)) => match self.resolve(&name.token().to_string())? {
+                Binding::Function(function) => Some(function.body.as_ref().clone()),
+                Binding::Constant(_)
+                | Binding::RegistrationAlias(_)
+                | Binding::TableAlias(_)
+                | Binding::Unknown => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn record_network(
+        &mut self,
+        call: &FunctionCall,
+        helpers: HashMap<String, FunctionBody>,
+        line: usize,
+        column: usize,
+    ) {
+        if let Some(event_name) = self.event_name(call) {
+            self.registrations.push(Registration::Network {
+                event_name,
+                handler: self.handler_argument(call, 1),
+                helpers,
+                path: self.branch_path.clone(),
+                line,
+                column,
+            });
+        }
+    }
+
+    fn record_callback(
+        &mut self,
+        call: &FunctionCall,
+        signature: HandlerSignature,
+        helpers: HashMap<String, FunctionBody>,
+        line: usize,
+        column: usize,
+    ) {
+        if let Some(event_name) = self.event_name(call) {
+            self.registrations.push(Registration::Callback {
+                event_name,
+                signature,
+                handler: self.handler_argument(call, 1),
+                helpers,
+                line,
+                column,
+            });
+        }
+    }
+
+    fn mark_immediately_executed_callback(&mut self, call: &FunctionCall) {
+        let Some(target) = event_call_target(call, &|expression| self.static_field_key(expression))
+        else {
+            return;
+        };
+        if !matches!(target.as_str(), "CreateThread" | "Citizen.CreateThread")
+            || !self.native_target_is_unshadowed(&target)
+        {
+            return;
+        }
+        for argument in call_arguments(call) {
+            if let Expression::Function(body) = argument {
+                self.eager_bodies.insert(body.body() as *const _ as usize);
+            }
+        }
+    }
+
+    fn mark_immediately_invoked_function(&mut self, call: &FunctionCall) {
+        let Prefix::Expression(expression) = call.prefix() else {
+            return;
+        };
+        let Expression::Parentheses { expression, .. } = expression.as_ref() else {
+            return;
+        };
+        let Expression::Function(function) = expression.as_ref() else {
+            return;
+        };
+        if matches!(call.suffixes().next(), Some(Suffix::Call(_))) {
+            self.eager_bodies
+                .insert(function.body() as *const _ as usize);
+        }
+    }
+}
+
+fn static_value_target(
+    expression: &Expression,
+    static_key: &impl Fn(&Expression) -> Option<String>,
+) -> Option<String> {
+    let Expression::Var(variable) = expression else {
+        return None;
+    };
+    let (target, dynamic) = variable_write_target(variable, static_key)?;
+    (!dynamic).then_some(target)
+}
+
+fn event_call_target(
+    call: &FunctionCall,
+    static_key: &impl Fn(&Expression) -> Option<String>,
+) -> Option<String> {
+    let Prefix::Name(name) = call.prefix() else {
+        return None;
+    };
+    let mut target = name.token().to_string();
+    for suffix in call.suffixes() {
+        match suffix {
+            Suffix::Index(full_moon::ast::Index::Dot { name, .. }) => {
+                target.push('.');
+                target.push_str(&name.token().to_string());
+            }
+            Suffix::Index(full_moon::ast::Index::Brackets { expression, .. }) => {
+                target.push('.');
+                target.push_str(&static_key(expression)?);
+            }
+            Suffix::Call(_) => return Some(target),
+            #[allow(unreachable_patterns)]
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn variable_write_target(
+    variable: &Var,
+    static_key: &impl Fn(&Expression) -> Option<String>,
+) -> Option<(String, bool)> {
+    if let Var::Name(name) = variable {
+        return Some((name.token().to_string(), false));
+    }
+    let Var::Expression(variable) = variable else {
+        return None;
+    };
+    let Prefix::Name(name) = variable.prefix() else {
+        return None;
+    };
+    let mut target = name.token().to_string();
+    for suffix in variable.suffixes() {
+        match suffix {
+            Suffix::Index(full_moon::ast::Index::Dot { name, .. }) => {
+                target.push('.');
+                target.push_str(&name.token().to_string());
+            }
+            Suffix::Index(full_moon::ast::Index::Brackets { expression, .. }) => {
+                let Some(key) = static_key(expression) else {
+                    return Some((target, true));
+                };
+                target.push('.');
+                target.push_str(&key);
+            }
+            Suffix::Call(_) => return None,
+            #[allow(unreachable_patterns)]
+            _ => return None,
+        }
+    }
+    Some((target, false))
+}

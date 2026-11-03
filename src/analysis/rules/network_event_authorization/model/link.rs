@@ -1,10 +1,9 @@
-use full_moon::visitors::Visitor;
-
 use crate::analysis::Resource;
 
 use super::{
-    EventCollector, EventModel, HandlerContext, HandlerKind, Registration, SourceEvents,
-    build_handler, build_handler_with_signature, paths_compatible, sources::ordered_server_sources,
+    EventModel, HandlerContext, HandlerKind, build_handler, build_handler_with_signature,
+    collector::{EventCollector, Registration, paths_compatible},
+    sources::ordered_server_sources,
 };
 
 impl EventModel {
@@ -12,17 +11,7 @@ impl EventModel {
         let mut collector = EventCollector::default();
         let source_events = ordered_server_sources(resource)
             .into_iter()
-            .map(|source| {
-                collector.path = source.path().to_path_buf();
-                collector.top_level_continues = true;
-                collector.top_level_diverges = false;
-                collector.visit_ast(source.ast());
-                SourceEvents {
-                    path: source.path().to_path_buf(),
-                    registrations: std::mem::take(&mut collector.registrations),
-                    terminal_arms: std::mem::take(&mut collector.terminal_arms),
-                }
-            })
+            .map(|source| collector.collect_source(source))
             .collect::<Vec<_>>();
 
         let registered_events = source_events
@@ -47,7 +36,7 @@ impl EventModel {
             .collect::<Vec<_>>();
 
         let mut model = Self {
-            incomplete: collector.truncated,
+            incomplete: collector.is_truncated(),
             ..Self::default()
         };
         for source in source_events {
