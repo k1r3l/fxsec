@@ -36,7 +36,7 @@ impl EventModel {
             .collect::<Vec<_>>();
 
         let mut model = Self {
-            incomplete: collector.is_truncated(),
+            incomplete_path: collector.incomplete_path().cloned(),
             ..Self::default()
         };
         for source in source_events {

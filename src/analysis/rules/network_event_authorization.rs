@@ -20,7 +20,7 @@ impl Rule for InsecureNetworkEventRule {
             slug: "network-event-authorization",
             title: "Insecure network event authorization",
             description: "Models server-reachable FiveM event and callback handlers before evaluating client-controlled data and authorization guards.",
-            severity: "low-critical",
+            severity: "info-critical",
         }
     }
 
@@ -47,7 +47,20 @@ fn analyze_resource(resource: &Resource, cooldowns: &[policy::CooldownSpec]) -> 
         .and_then(|name| name.to_str())
         .unwrap_or_default();
     let mut findings = flow::analyze(&model, cooldowns, resource_name);
-    if model.is_complete() {
+    if let Some(path) = model.incomplete_path() {
+        findings.push(Finding {
+            rule_id: RULE_ID,
+            severity: Severity::Info,
+            message: "[analysis-incomplete] Event registration analysis reached its work or call-depth limit; later handlers may be missed.".to_owned(),
+            location: Location {
+                path: path.to_path_buf(),
+                line: 1,
+                column: 1,
+                end_line: None,
+                end_column: None,
+            },
+        });
+    } else {
         findings.extend(model.local_handlers().iter().map(|handler| Finding {
                 rule_id: RULE_ID,
                 severity: Severity::Low,
@@ -72,7 +85,7 @@ mod tests {
     use std::path::PathBuf;
 
     use crate::{
-        analysis::{ExecutionSide, Resource, ResourceManifest, Rule, SourceFile},
+        analysis::{ExecutionSide, Resource, ResourceManifest, Rule, Severity, SourceFile},
         frontend::lua::parse_source,
     };
 
@@ -682,16 +695,71 @@ mod tests {
     }
 
     #[test]
-    fn exhausted_budget_does_not_claim_a_handler_is_local_only() {
+    fn exhausted_budget_reports_incomplete_analysis_without_local_only_claim() {
         let mut source = String::from("AddEventHandler('late:event', function(value) end)\n");
         source.push_str(&"local ignored = 1\n".repeat(10_100));
         source.push_str("RegisterNetEvent('late:event')\n");
         let resource = resource_with_source("server/events.lua", &source, ExecutionSide::Server);
         let model = super::model::EventModel::from_resource(&resource);
 
-        assert!(!model.is_complete());
+        assert!(model.incomplete_path().is_some());
         assert_eq!(model.local_handlers().len(), 1);
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, Severity::Info);
+        assert!(findings[0].message.contains("[analysis-incomplete]"));
+        assert!(!findings[0].message.contains("local-only"));
+        assert_eq!(
+            findings[0].location.path,
+            PathBuf::from("fixture/server/events.lua")
+        );
+    }
+
+    #[test]
+    fn complete_model_does_not_report_incomplete_analysis() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            "RegisterNetEvent('safe:event', function(value) end)",
+            ExecutionSide::Server,
+        );
+
+        assert!(
+            super::model::EventModel::from_resource(&resource)
+                .incomplete_path()
+                .is_none()
+        );
         assert!(InsecureNetworkEventRule.analyze(&resource).is_empty());
+    }
+
+    #[test]
+    fn exhausted_budget_between_loop_iterations_reports_incomplete_analysis() {
+        let mut source = "local ignored = 1\n".repeat(9_997);
+        source.push_str(
+            "for index = 1, 2 do\n  state = index\n  RegisterNetEvent('loop:event', function(value) end)\nend\n",
+        );
+        let resource = resource_with_source("server/events.lua", &source, ExecutionSide::Server);
+
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, Severity::Info);
+        assert!(findings[0].message.contains("[analysis-incomplete]"));
+    }
+
+    #[test]
+    fn exhausted_local_call_depth_reports_incomplete_analysis() {
+        let mut source = String::from(
+            "local function f17() RegisterNetEvent('deep:event', function(value) end) end\n",
+        );
+        for index in (1..17).rev() {
+            source.push_str(&format!("local function f{index}() f{}() end\n", index + 1));
+        }
+        source.push_str("f1()\n");
+        let resource = resource_with_source("server/events.lua", &source, ExecutionSide::Server);
+
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].severity, Severity::Info);
+        assert!(findings[0].message.contains("[analysis-incomplete]"));
     }
 
     #[test]

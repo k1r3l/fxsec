@@ -1,4 +1,7 @@
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use full_moon::ast::{FunctionBody, Parameter};
 
@@ -51,7 +54,7 @@ pub(crate) struct Handler {
 pub(crate) struct EventModel {
     handlers: Vec<Handler>,
     local_handlers: Vec<Handler>,
-    incomplete: bool,
+    incomplete_path: Option<PathBuf>,
 }
 
 impl EventModel {
@@ -67,8 +70,8 @@ impl EventModel {
         &self.local_handlers
     }
 
-    pub(crate) fn is_complete(&self) -> bool {
-        !self.incomplete
+    pub(crate) fn incomplete_path(&self) -> Option<&Path> {
+        self.incomplete_path.as_deref()
     }
 }
 

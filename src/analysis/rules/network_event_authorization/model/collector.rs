@@ -91,7 +91,7 @@ pub(super) struct EventCollector {
     next_branch_id: usize,
     suppressed_if_depth: usize,
     work_units: usize,
-    truncated: bool,
+    incomplete_path: Option<PathBuf>,
     terminal_arms: Vec<TerminalExit>,
 }
 
@@ -235,8 +235,13 @@ impl EventCollector {
         }
     }
 
-    pub(super) fn is_truncated(&self) -> bool {
-        self.truncated
+    pub(super) fn incomplete_path(&self) -> Option<&PathBuf> {
+        self.incomplete_path.as_ref()
+    }
+
+    fn mark_incomplete(&mut self) {
+        self.incomplete_path
+            .get_or_insert_with(|| self.path.clone());
     }
 
     fn static_field_key(&self, expression: &Expression) -> Option<String> {
@@ -260,7 +265,11 @@ impl EventCollector {
     ) {
         let baseline = self.branch_state();
         for _ in 0..iterations {
-            if !self.is_executing() || self.work_units >= MAX_MODEL_WORK {
+            if !self.is_executing() {
+                break;
+            }
+            if self.work_units >= MAX_MODEL_WORK {
+                self.mark_incomplete();
                 break;
             }
             let before_iteration = self.branch_state();
@@ -295,7 +304,7 @@ impl EventCollector {
 
     fn consume_work(&mut self) -> bool {
         if self.work_units >= MAX_MODEL_WORK {
-            self.truncated = true;
+            self.mark_incomplete();
             return false;
         }
         self.work_units += 1;
@@ -407,7 +416,7 @@ impl EventCollector {
         let position = function.body.start_position().unwrap_or_default();
         let id = (position.line(), position.character());
         if self.active_calls.len() >= MAX_LOCAL_CALL_DEPTH {
-            self.truncated = true;
+            self.mark_incomplete();
             return;
         }
         if !self.active_calls.insert(id) {
