@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     fs,
     path::{Path, PathBuf},
 };
@@ -11,6 +12,7 @@ use crate::{
         Finding, Resource, ResourceFile, ResourceManifest, RuleRegistry, SourceFile, Workspace,
     },
     frontend::lua::parse_source_with_limits,
+    policy::ScanPolicy,
     scan_limits::ScanLimits,
 };
 
@@ -27,6 +29,7 @@ pub struct ScanReport {
     pub files_parsed: usize,
     pub parse_errors: Vec<FileError>,
     pub findings: Vec<Finding>,
+    pub excluded_directories: Vec<PathBuf>,
 }
 
 impl ScanReport {
@@ -46,6 +49,15 @@ pub fn run_with_limits(
     rules: &RuleRegistry,
     limits: ScanLimits,
 ) -> Result<ScanReport> {
+    run_with_policy(root, rules, limits, &ScanPolicy::default())
+}
+
+pub fn run_with_policy(
+    root: &Path,
+    rules: &RuleRegistry,
+    limits: ScanLimits,
+    scan_policy: &ScanPolicy,
+) -> Result<ScanReport> {
     if !root.exists() {
         bail!("Path does not exist: {}", root.display());
     }
@@ -56,10 +68,12 @@ pub fn run_with_limits(
         files_parsed: 0,
         parse_errors: Vec::new(),
         findings: Vec::new(),
+        excluded_directories: Vec::new(),
     };
+    let is_included = |path: &Path| !scan_policy.is_excluded(root, path);
     let resource_roots = WalkDir::new(root)
         .into_iter()
-        .filter_entry(|entry| !is_ignored_directory(entry.path()))
+        .filter_entry(|entry| is_included(entry.path()))
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_file() && is_resource_manifest(entry.path()))
         .filter_map(|entry| entry.path().parent().map(Path::to_path_buf))
@@ -79,9 +93,18 @@ pub fn run_with_limits(
     let mut manifests = (0..resource_roots.len()).map(|_| None).collect::<Vec<_>>();
     let mut orphan_files = Vec::new();
 
+    let excluded_directories = RefCell::new(Vec::new());
     let walker = WalkDir::new(root)
         .into_iter()
-        .filter_entry(|entry| !is_ignored_directory(entry.path()))
+        .filter_entry(|entry| {
+            let included = is_included(entry.path());
+            if !included && entry.file_type().is_dir() {
+                excluded_directories
+                    .borrow_mut()
+                    .push(entry.path().to_path_buf());
+            }
+            included
+        })
         .filter_map(Result::ok)
         .filter(|entry| entry.file_type().is_file());
 
@@ -145,6 +168,7 @@ pub fn run_with_limits(
             }),
         }
     }
+    report.excluded_directories = excluded_directories.into_inner();
 
     let mut resources = resource_roots
         .into_iter()
@@ -173,13 +197,6 @@ pub fn run_with_limits(
     Ok(report)
 }
 
-fn is_ignored_directory(path: &Path) -> bool {
-    matches!(
-        path.file_name().and_then(|name| name.to_str()),
-        Some(".git" | "node_modules" | "target")
-    )
-}
-
 fn is_resource_manifest(path: &Path) -> bool {
     matches!(
         path.file_name().and_then(|name| name.to_str()),
@@ -189,14 +206,82 @@ fn is_resource_manifest(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
+    use std::{
+        fs,
+        path::Path,
+        sync::atomic::{AtomicU64, Ordering},
+    };
 
-    use super::is_resource_manifest;
+    use crate::{analysis::RuleRegistry, policy::Policy, scan_limits::ScanLimits};
+
+    use super::{is_resource_manifest, run_with_policy};
+
+    static NEXT_ROOT: AtomicU64 = AtomicU64::new(0);
 
     #[test]
     fn recognizes_current_and_legacy_resource_manifests() {
         assert!(is_resource_manifest(Path::new("fxmanifest.lua")));
         assert!(is_resource_manifest(Path::new("__resource.lua")));
         assert!(!is_resource_manifest(Path::new("manifest.lua")));
+    }
+
+    #[test]
+    fn target_is_a_resource_unless_its_exact_relative_path_is_excluded() {
+        let root = std::env::temp_dir().join(format!(
+            "fxsec-scan-policy-{}-{}",
+            std::process::id(),
+            NEXT_ROOT.fetch_add(1, Ordering::Relaxed)
+        ));
+        for resource in ["target", "vendor/target"] {
+            let directory = root.join(resource);
+            fs::create_dir_all(&directory).expect("create test resource");
+            fs::write(
+                directory.join("fxmanifest.lua"),
+                "server_script 'server.lua'",
+            )
+            .expect("write manifest");
+            fs::write(
+                directory.join("server.lua"),
+                "RegisterNetEvent('test', function(amount) exports.qbx_core:AddMoney(source, 'cash', amount) end)",
+            )
+            .expect("write server source");
+        }
+        let rules = RuleRegistry::with_default_rules();
+        let default = run_with_policy(
+            &root,
+            &rules,
+            ScanLimits::default(),
+            Policy::default().scan(),
+        )
+        .expect("default scan");
+        assert_eq!(default.resources_scanned, 2);
+        assert_eq!(
+            default
+                .findings
+                .iter()
+                .filter(|finding| finding.rule_id == "FXSEC004")
+                .count(),
+            2
+        );
+
+        let policy =
+            Policy::parse(r#"{"version":2,"scan":{"exclude_directories":["vendor/target"]}}"#)
+                .expect("scan policy");
+        let excluded = run_with_policy(&root, &rules, ScanLimits::default(), policy.scan())
+            .expect("scan with exclusion");
+        assert_eq!(excluded.resources_scanned, 1);
+        assert_eq!(
+            excluded
+                .findings
+                .iter()
+                .filter(|finding| finding.rule_id == "FXSEC004")
+                .count(),
+            1
+        );
+        assert_eq!(
+            excluded.excluded_directories,
+            vec![root.join("vendor/target")]
+        );
+        fs::remove_dir_all(&root).expect("remove test resources");
     }
 }

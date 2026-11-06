@@ -10,10 +10,8 @@ use full_moon::ast::{
 
 use crate::analysis::Finding;
 
-use super::{
-    model::{EventModel, Handler, ParameterTrust},
-    policy::CooldownSpec,
-};
+use super::model::{EventModel, Handler, ParameterTrust};
+use crate::policy::CooldownSpec;
 
 mod guards;
 mod sinks;

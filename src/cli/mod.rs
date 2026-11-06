@@ -5,10 +5,10 @@ use anstyle::{AnsiColor, Style};
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
-use crate::analysis::rules::CooldownPolicy;
 use crate::{
     analysis::{RuleMetadata, RuleRegistry, Severity},
-    workspace::{ScanLimits, ScanReport, run_with_limits},
+    policy::Policy,
+    workspace::{ScanLimits, ScanReport, run_with_policy},
 };
 
 const DEFAULT_MAX_PARSE_DIAGNOSTICS: usize = 3;
@@ -28,8 +28,11 @@ pub struct Cli {
 enum Command {
     Scan {
         path: PathBuf,
-        #[arg(long, help = "JSON policy object or path to a JSON policy file")]
-        policy: Option<String>,
+        #[arg(
+            long,
+            help = "Version 2 JSON policy object or file; repeat to combine policies"
+        )]
+        policy: Vec<String>,
         #[arg(long, value_enum, default_value_t = Format::Text)]
         format: Format,
         #[arg(long, value_enum)]
@@ -149,12 +152,8 @@ pub fn run_cli() -> Result<()> {
             max_delimiter_nesting,
             max_concat_operators,
         } => {
-            let rules = match policy {
-                Some(value) => {
-                    RuleRegistry::with_cooldown_policy(CooldownPolicy::from_argument(&value)?)
-                }
-                None => RuleRegistry::with_default_rules(),
-            };
+            let policy = Policy::from_arguments(&policy)?;
+            let rules = RuleRegistry::with_cooldowns(policy.cooldowns().to_vec());
             if matches!(format, Format::Text) {
                 ColorChoice::from(color).write_global();
             }
@@ -163,7 +162,7 @@ pub fn run_cli() -> Result<()> {
                 max_delimiter_nesting,
                 max_concat_operators,
             };
-            let report = run_with_limits(&path, &rules, limits)?;
+            let report = run_with_policy(&path, &rules, limits, policy.scan())?;
             print_report(&report, &rules, format, max_parse_errors)?;
 
             if !report.parse_errors.is_empty() {
@@ -224,14 +223,18 @@ fn print_report(
                     );
                 }
             }
+            for directory in &report.excluded_directories {
+                anstream::eprintln!("excluded directory: {}", directory.display());
+            }
             anstream::eprintln!(
-                "{} resource(s); {}/{} files parsed; {} finding(s) [{}]; {} file(s) not analyzed",
+                "{} resource(s); {}/{} files parsed; {} finding(s) [{}]; {} file(s) not analyzed; {} excluded directory(s)",
                 report.resources_scanned,
                 report.files_parsed,
                 report.files_scanned,
                 report.findings.len(),
                 severity_summary(report),
                 report.parse_errors.len(),
+                report.excluded_directories.len(),
             );
         }
         Format::Json => println!("{}", report_as_json(report)),
@@ -333,8 +336,18 @@ fn report_as_json(report: &ScanReport) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        r#"{{"resources_scanned":{},"files_scanned":{},"files_parsed":{},"parse_errors":[{}],"findings":[{}]}}"#,
-        report.resources_scanned, report.files_scanned, report.files_parsed, parse_errors, findings
+        r#"{{"resources_scanned":{},"files_scanned":{},"files_parsed":{},"parse_errors":[{}],"findings":[{}],"excluded_directories":[{}]}}"#,
+        report.resources_scanned,
+        report.files_scanned,
+        report.files_parsed,
+        parse_errors,
+        findings,
+        report
+            .excluded_directories
+            .iter()
+            .map(|path| json_string(&path.to_string_lossy()))
+            .collect::<Vec<_>>()
+            .join(",")
     )
 }
 
@@ -447,7 +460,7 @@ mod tests {
         let Command::Scan { policy, .. } = cli.command else {
             panic!("expected scan command");
         };
-        assert_eq!(policy.as_deref(), Some("ci/policy.json"));
+        assert_eq!(policy, vec!["ci/policy.json"]);
     }
 
     #[test]
@@ -457,7 +470,34 @@ mod tests {
         let Command::Scan { policy, .. } = cli.command else {
             panic!("expected scan command");
         };
-        assert_eq!(policy.as_deref(), Some(json));
+        assert_eq!(policy, vec![json]);
+    }
+
+    #[test]
+    fn scan_accepts_combined_or_split_policy_files() {
+        let combined = Cli::try_parse_from(["fxsec", "scan", "resources", "--policy", "all.json"])
+            .expect("combined policy");
+        let Command::Scan { policy, .. } = combined.command else {
+            panic!("expected scan")
+        };
+        assert_eq!(policy, vec!["all.json"]);
+
+        let split = Cli::try_parse_from([
+            "fxsec",
+            "scan",
+            "resources",
+            "--policy",
+            "qbox.json",
+            "--policy",
+            "script.json",
+            "--policy",
+            "excludes.json",
+        ])
+        .expect("split policies");
+        let Command::Scan { policy, .. } = split.command else {
+            panic!("expected scan")
+        };
+        assert_eq!(policy, vec!["qbox.json", "script.json", "excludes.json"]);
     }
 
     #[test]

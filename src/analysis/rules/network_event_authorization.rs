@@ -1,17 +1,16 @@
 mod flow;
 mod model;
-mod policy;
 
 use crate::analysis::{Finding, Location, Resource, Rule, RuleMetadata, Severity};
 
+use crate::policy::CooldownSpec;
 use model::EventModel;
-pub(crate) use policy::CooldownPolicy;
 
 const RULE_ID: &str = "FXSEC004";
 
 pub struct InsecureNetworkEventRule;
 
-pub(crate) struct ConfiguredNetworkEventRule(pub CooldownPolicy);
+pub(crate) struct ConfiguredNetworkEventRule(pub Vec<CooldownSpec>);
 
 impl Rule for InsecureNetworkEventRule {
     fn metadata(&self) -> RuleMetadata {
@@ -35,11 +34,11 @@ impl Rule for ConfiguredNetworkEventRule {
     }
 
     fn analyze(&self, resource: &Resource) -> Vec<Finding> {
-        analyze_resource(resource, self.0.specs())
+        analyze_resource(resource, &self.0)
     }
 }
 
-fn analyze_resource(resource: &Resource, cooldowns: &[policy::CooldownSpec]) -> Vec<Finding> {
+fn analyze_resource(resource: &Resource, cooldowns: &[CooldownSpec]) -> Vec<Finding> {
     let model = EventModel::from_resource(resource);
     let resource_name = resource
         .root()
@@ -90,9 +89,10 @@ mod tests {
     };
 
     use super::{
-        ConfiguredNetworkEventRule, CooldownPolicy, InsecureNetworkEventRule, RULE_ID,
+        ConfiguredNetworkEventRule, InsecureNetworkEventRule, RULE_ID,
         model::{HandlerKind, ParameterTrust},
     };
+    use crate::policy::Policy;
 
     fn configured_cooldown_rule(
         check: &str,
@@ -100,9 +100,9 @@ mod tests {
         resource: &str,
     ) -> ConfiguredNetworkEventRule {
         let json = format!(
-            r#"{{"version":1,"cooldowns":[{{"resource":"{resource}","check":"{check}","arm":"{arm}"}}]}}"#
+            r#"{{"version":2,"cooldowns":[{{"resource":"{resource}","check":"{check}","arm":"{arm}"}}]}}"#
         );
-        ConfiguredNetworkEventRule(CooldownPolicy::parse(&json).unwrap())
+        ConfiguredNetworkEventRule(Policy::parse(&json).unwrap().cooldowns().to_vec())
     }
 
     #[test]
