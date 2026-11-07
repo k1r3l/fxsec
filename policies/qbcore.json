@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "frameworks": [
+    {
+      "id": "qbcore",
+      "callbacks": [
+        { "target": "QBCore.Functions.CreateCallback", "signature": "source_reply_payload" }
+      ]
+    }
+  ]
+}

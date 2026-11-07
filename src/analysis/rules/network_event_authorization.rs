@@ -3,14 +3,14 @@ mod model;
 
 use crate::analysis::{Finding, Location, Resource, Rule, RuleMetadata, Severity};
 
-use crate::policy::CooldownSpec;
+use crate::policy::Policy;
 use model::EventModel;
 
 const RULE_ID: &str = "FXSEC004";
 
 pub struct InsecureNetworkEventRule;
 
-pub(crate) struct ConfiguredNetworkEventRule(pub Vec<CooldownSpec>);
+pub(crate) struct ConfiguredNetworkEventRule(pub Policy);
 
 impl Rule for InsecureNetworkEventRule {
     fn metadata(&self) -> RuleMetadata {
@@ -24,7 +24,7 @@ impl Rule for InsecureNetworkEventRule {
     }
 
     fn analyze(&self, resource: &Resource) -> Vec<Finding> {
-        analyze_resource(resource, &[])
+        analyze_resource(resource, &Policy::default())
     }
 }
 
@@ -38,14 +38,14 @@ impl Rule for ConfiguredNetworkEventRule {
     }
 }
 
-fn analyze_resource(resource: &Resource, cooldowns: &[CooldownSpec]) -> Vec<Finding> {
-    let model = EventModel::from_resource(resource);
+fn analyze_resource(resource: &Resource, policy: &Policy) -> Vec<Finding> {
+    let model = EventModel::from_resource_with_policy(resource, policy);
     let resource_name = resource
         .root()
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or_default();
-    let mut findings = flow::analyze(&model, cooldowns, resource_name);
+    let mut findings = flow::analyze(&model, policy, resource_name);
     if let Some(path) = model.incomplete_path() {
         findings.push(Finding {
             rule_id: RULE_ID,
@@ -102,7 +102,120 @@ mod tests {
         let json = format!(
             r#"{{"version":2,"cooldowns":[{{"resource":"{resource}","check":"{check}","arm":"{arm}"}}]}}"#
         );
-        ConfiguredNetworkEventRule(Policy::parse(&json).unwrap().cooldowns().to_vec())
+        ConfiguredNetworkEventRule(Policy::parse(&json).unwrap())
+    }
+
+    #[test]
+    fn custom_callback_profile_preserves_client_payload_trust() {
+        let policy = Policy::parse(r#"{"version":2,"frameworks":[{"id":"mi_core","callbacks":[{"target":"MyCore.RegisterCallback","signature":"source_reply_payload"}],"sinks":[{"target":"MyCore.GrantCash","kind":"money_add"}]}]}"#).unwrap();
+        let resource = resource_with_source(
+            "server/events.lua",
+            "MyCore.RegisterCallback('grant', function(src, reply, amount) MyCore.GrantCash(src, 'cash', amount) end)",
+            ExecutionSide::Server,
+        );
+        let model = super::model::EventModel::from_resource_with_policy(&resource, &policy);
+        assert_eq!(model.handlers().len(), 1);
+        assert_eq!(
+            model.handlers()[0].parameters[0].trust,
+            ParameterTrust::TrustedSource
+        );
+        assert_eq!(
+            model.handlers()[0].parameters[1].trust,
+            ParameterTrust::Callback
+        );
+        assert_eq!(
+            model.handlers()[0].parameters[2].trust,
+            ParameterTrust::ClientControlled
+        );
+        let findings = ConfiguredNetworkEventRule(policy).analyze(&resource);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.severity == Severity::Critical
+                    && finding.message.contains("client-value-to-sink"))
+        );
+        assert!(InsecureNetworkEventRule.analyze(&resource).is_empty());
+    }
+
+    #[test]
+    fn custom_callback_profile_rejects_shadowed_and_reassigned_registration() {
+        let policy = Policy::parse(r#"{"version":2,"frameworks":[{"id":"mi_core","callbacks":[{"target":"MyCore.RegisterCallback","signature":"source_payload"}]}]}"#).unwrap();
+        for source in [
+            "local MyCore = {}; MyCore.RegisterCallback('grant', function(src, amount) end)",
+            "MyCore.RegisterCallback = function() end; MyCore.RegisterCallback('grant', function(src, amount) end)",
+        ] {
+            let resource = resource_with_source("server/events.lua", source, ExecutionSide::Server);
+            let model = super::model::EventModel::from_resource_with_policy(&resource, &policy);
+            assert!(
+                model.handlers().is_empty(),
+                "modeled a fake registration: {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_lookup_and_inventory_sink_use_existing_flow_contracts() {
+        let policy = Policy::parse(r#"{"version":2,"frameworks":[{"id":"mi_core","player_lookups":["MyCore.GetPlayer"],"sinks":[{"target":"MyCore.GiveItem","kind":"inventory_add"}]}]}"#).unwrap();
+        let guarded = resource_with_source(
+            "server/events.lua",
+            "RegisterNetEvent('moderate', function() local player = MyCore.GetPlayer(source); if player.PlayerData.job.name ~= 'police' then return end; DropPlayer(source) end)",
+            ExecutionSide::Server,
+        );
+        assert!(
+            ConfiguredNetworkEventRule(policy.clone())
+                .analyze(&guarded)
+                .is_empty()
+        );
+        assert!(
+            InsecureNetworkEventRule
+                .analyze(&guarded)
+                .iter()
+                .any(|finding| finding.message.contains("missing-authorization"))
+        );
+
+        let client_selected = resource_with_source(
+            "server/events.lua",
+            "RegisterNetEvent('moderate', function(target) local player = MyCore.GetPlayer(target); if player.PlayerData.job.name ~= 'police' then return end; DropPlayer(source) end)",
+            ExecutionSide::Server,
+        );
+        let client_findings = ConfiguredNetworkEventRule(policy.clone()).analyze(&client_selected);
+        assert!(
+            client_findings
+                .iter()
+                .any(|finding| finding.message.contains("guard-on-client-data")),
+            "{client_findings:?}"
+        );
+
+        let grant = resource_with_source(
+            "server/events.lua",
+            "RegisterNetEvent('grant', function(item) MyCore.GiveItem(source, item, 1); MyCore.Unrelated(source, item, 1) end)",
+            ExecutionSide::Server,
+        );
+        let findings = ConfiguredNetworkEventRule(policy).analyze(&grant);
+        assert_eq!(
+            findings
+                .iter()
+                .filter(|finding| finding.message.contains("client-value-to-sink"))
+                .count(),
+            1
+        );
+        assert!(InsecureNetworkEventRule.analyze(&grant).is_empty());
+    }
+
+    #[test]
+    fn custom_callback_alias_keeps_registration_provenance() {
+        let policy = Policy::parse(r#"{"version":2,"frameworks":[{"id":"mi_core","callbacks":[{"target":"MyCore.RegisterCallback","signature":"source_payload"}]}]}"#).unwrap();
+        let resource = resource_with_source(
+            "server/events.lua",
+            "local register = MyCore.RegisterCallback; local function handler(src, amount) ExecuteCommand(amount) end; register('run', handler)",
+            ExecutionSide::Server,
+        );
+        let findings = ConfiguredNetworkEventRule(policy).analyze(&resource);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.message.contains("client-controlled-command"))
+        );
     }
 
     #[test]

@@ -4,6 +4,7 @@ use full_moon::{
 };
 
 use crate::analysis::{Finding, Location, Severity};
+use crate::policy::SinkKind;
 
 use super::super::RULE_ID;
 use super::{
@@ -74,9 +75,14 @@ impl FlowVisitor<'_> {
             return;
         }
         let arguments = call_arguments(call);
+        let sink_kind = self
+            .policy
+            .sink(&target)
+            .map(|sink| sink.kind)
+            .or_else(|| player_method_kind(&target));
 
-        if is_money_sink(&target) {
-            let value_severity = if target.ends_with(".RemoveMoney") {
+        if matches!(sink_kind, Some(SinkKind::MoneyAdd | SinkKind::MoneyRemove)) {
+            let value_severity = if sink_kind == Some(SinkKind::MoneyRemove) {
                 Severity::High
             } else {
                 Severity::Critical
@@ -110,7 +116,7 @@ impl FlowVisitor<'_> {
                     "Client-controlled identity reaches a money operation.",
                 );
             }
-            if target.ends_with(".AddMoney")
+            if sink_kind == Some(SinkKind::MoneyAdd)
                 && !arguments.get(value).is_some_and(|argument| {
                     self.fact(argument).is_client_controlled()
                         || self.fact(argument).is_bounded_client_value()
@@ -129,15 +135,18 @@ impl FlowVisitor<'_> {
             return;
         }
 
-        if is_inventory_sink(&target) {
-            let paid_catalog_item = target.ends_with(".AddItem")
+        if matches!(
+            sink_kind,
+            Some(SinkKind::InventoryAdd | SinkKind::InventoryRemove)
+        ) {
+            let paid_catalog_item = sink_kind == Some(SinkKind::InventoryAdd)
                 && arguments.get(1).is_some_and(|item| {
                     matches!(item, Expression::Var(Var::Name(name))
                         if self.guards.paid_item.as_deref() == Some(name.token().to_string().as_str()))
                         && arguments.first().is_some_and(|recipient| self.fact(recipient) == ValueFact::TrustedSource)
                         && arguments.get(2).is_some_and(|amount| is_single_item(amount))
                 });
-            if target.ends_with(".AddItem") && !paid_catalog_item {
+            if sink_kind == Some(SinkKind::InventoryAdd) && !paid_catalog_item {
                 self.report_client_argument(
                     call,
                     &arguments,
@@ -163,7 +172,7 @@ impl FlowVisitor<'_> {
                 "client-identity",
                 "Client-controlled identity reaches an inventory operation.",
             );
-            if target.ends_with(".AddItem")
+            if sink_kind == Some(SinkKind::InventoryAdd)
                 && !arguments
                     .iter()
                     .take(3)
@@ -171,7 +180,7 @@ impl FlowVisitor<'_> {
             {
                 self.report_protected_inventory_operation(call, &arguments);
             }
-            if target.ends_with(".AddItem") {
+            if sink_kind == Some(SinkKind::InventoryAdd) {
                 if paid_catalog_item {
                     self.guards.paid_item = None;
                 } else if self.paid_fixed_grant(&arguments) {
@@ -355,16 +364,16 @@ pub(super) fn is_single_item(expression: &Expression) -> bool {
     static_number(expression) == Some(1.0)
 }
 
-fn is_money_sink(target: &str) -> bool {
-    ["AddMoney", "RemoveMoney"].iter().any(|operation| {
-        target == format!("exports.qbx_core.{operation}")
-            || target.ends_with(&format!(".Functions.{operation}"))
-    })
-}
-
-fn is_inventory_sink(target: &str) -> bool {
-    ["AddItem", "RemoveItem"].iter().any(|operation| {
-        target == format!("exports.ox_inventory.{operation}")
-            || target.ends_with(&format!(".Functions.{operation}"))
-    })
+fn player_method_kind(target: &str) -> Option<SinkKind> {
+    if target.ends_with(".Functions.AddMoney") {
+        Some(SinkKind::MoneyAdd)
+    } else if target.ends_with(".Functions.RemoveMoney") {
+        Some(SinkKind::MoneyRemove)
+    } else if target.ends_with(".Functions.AddItem") {
+        Some(SinkKind::InventoryAdd)
+    } else if target.ends_with(".Functions.RemoveItem") {
+        Some(SinkKind::InventoryRemove)
+    } else {
+        None
+    }
 }

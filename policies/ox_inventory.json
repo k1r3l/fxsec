@@ -1,0 +1,12 @@
+{
+  "version": 2,
+  "frameworks": [
+    {
+      "id": "ox_inventory",
+      "sinks": [
+        { "target": "exports.ox_inventory.AddItem", "kind": "inventory_add" },
+        { "target": "exports.ox_inventory.RemoveItem", "kind": "inventory_remove", "verifies_sale_removal": true }
+      ]
+    }
+  ]
+}

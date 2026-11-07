@@ -105,7 +105,12 @@ impl FlowVisitor<'_> {
             return None;
         };
         let target = call_target(call)?;
-        if target != "exports.ox_inventory.RemoveItem" || self.is_shadowed_root(&target) {
+        if !self
+            .policy
+            .sink(&target)
+            .is_some_and(|sink| sink.verifies_sale_removal)
+            || self.is_shadowed_root(&target)
+        {
             return None;
         }
         let (price, item) = self.guards.validated_price.as_ref()?;

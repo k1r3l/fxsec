@@ -10,11 +10,37 @@ use serde::Deserialize;
 const POLICY_VERSION: u32 = 2;
 const MAX_COOLDOWNS: usize = 128;
 const MAX_EXCLUSIONS: usize = 128;
+const MAX_FRAMEWORK_CONTRACTS: usize = 256;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Policy {
     scan: ScanPolicy,
     cooldowns: Vec<CooldownSpec>,
+    callbacks: Vec<CallbackSpec>,
+    player_lookups: Vec<String>,
+    sinks: Vec<SinkSpec>,
+}
+
+impl Default for Policy {
+    fn default() -> Self {
+        let mut policy = Self {
+            scan: ScanPolicy::default(),
+            cooldowns: Vec::new(),
+            callbacks: Vec::new(),
+            player_lookups: Vec::new(),
+            sinks: Vec::new(),
+        };
+        for contents in [
+            include_str!("../policies/ox_lib.json"),
+            include_str!("../policies/qbcore.json"),
+            include_str!("../policies/qbox.json"),
+            include_str!("../policies/ox_inventory.json"),
+        ] {
+            let builtin = Policy::parse_document(contents).expect("bundled policy must parse");
+            policy.merge(builtin).expect("bundled policy must validate");
+        }
+        policy
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -52,6 +78,50 @@ pub struct CooldownSpec {
     pub arm: String,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CallbackSpec {
+    pub target: String,
+    pub signature: CallbackSignature,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum CallbackSignature {
+    SourcePayload,
+    SourceReplyPayload,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SinkSpec {
+    pub target: String,
+    pub kind: SinkKind,
+    #[serde(default)]
+    pub verifies_sale_removal: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum SinkKind {
+    MoneyAdd,
+    MoneyRemove,
+    InventoryAdd,
+    InventoryRemove,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FrameworkDocument {
+    id: String,
+    #[serde(default)]
+    callbacks: Vec<CallbackSpec>,
+    #[serde(default)]
+    player_lookups: Vec<String>,
+    #[serde(default)]
+    sinks: Vec<SinkSpec>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PolicyDocument {
@@ -60,6 +130,8 @@ struct PolicyDocument {
     scan: ScanDocument,
     #[serde(default)]
     cooldowns: Vec<CooldownSpec>,
+    #[serde(default)]
+    frameworks: Vec<FrameworkDocument>,
 }
 
 #[derive(Default, Deserialize)]
@@ -117,6 +189,18 @@ impl Policy {
         {
             bail!("policy has more than {MAX_EXCLUSIONS} excluded directories");
         }
+        let added_contracts = document
+            .frameworks
+            .iter()
+            .map(|framework| {
+                framework.callbacks.len() + framework.player_lookups.len() + framework.sinks.len()
+            })
+            .sum::<usize>();
+        if self.callbacks.len() + self.player_lookups.len() + self.sinks.len() + added_contracts
+            > MAX_FRAMEWORK_CONTRACTS
+        {
+            bail!("policy has more than {MAX_FRAMEWORK_CONTRACTS} framework contracts");
+        }
         let mut checks = self
             .cooldowns
             .iter()
@@ -160,8 +244,67 @@ impl Policy {
             }
             new_exclusions.push(path);
         }
+        let mut callbacks = self.callbacks.clone();
+        let mut player_lookups = self.player_lookups.clone();
+        let mut sinks = self.sinks.clone();
+        for framework in document.frameworks {
+            if !valid_resource(&framework.id) {
+                bail!("invalid framework id `{}`", framework.id);
+            }
+            for callback in framework.callbacks {
+                if !valid_target(&callback.target) {
+                    bail!("invalid callback target `{}`", callback.target);
+                }
+                if let Some(previous) = callbacks
+                    .iter()
+                    .find(|known| known.target == callback.target)
+                {
+                    if previous != &callback {
+                        bail!("conflicting callback contract `{}`", callback.target);
+                    }
+                } else {
+                    callbacks.push(callback);
+                }
+            }
+            for target in framework.player_lookups {
+                if !valid_target(&target) {
+                    bail!("invalid player lookup target `{target}`");
+                }
+                if !player_lookups.contains(&target) {
+                    player_lookups.push(target);
+                }
+            }
+            for sink in framework.sinks {
+                if !valid_target(&sink.target)
+                    || (sink.verifies_sale_removal && sink.kind != SinkKind::InventoryRemove)
+                {
+                    bail!("invalid sink contract `{}`", sink.target);
+                }
+                if let Some(previous) = sinks.iter().find(|known| known.target == sink.target) {
+                    if previous != &sink {
+                        bail!("conflicting sink contract `{}`", sink.target);
+                    }
+                } else {
+                    sinks.push(sink);
+                }
+            }
+        }
+        let mut targets = HashSet::new();
+        for target in callbacks
+            .iter()
+            .map(|spec| spec.target.as_str())
+            .chain(player_lookups.iter().map(String::as_str))
+            .chain(sinks.iter().map(|spec| spec.target.as_str()))
+        {
+            if !targets.insert(target) {
+                bail!("framework target `{target}` has conflicting roles");
+            }
+        }
         self.cooldowns.extend(document.cooldowns);
         self.scan.excluded_directories.extend(new_exclusions);
+        self.callbacks = callbacks;
+        self.player_lookups = player_lookups;
+        self.sinks = sinks;
         Ok(())
     }
 
@@ -170,6 +313,15 @@ impl Policy {
     }
     pub fn cooldowns(&self) -> &[CooldownSpec] {
         &self.cooldowns
+    }
+    pub fn callbacks(&self) -> &[CallbackSpec] {
+        &self.callbacks
+    }
+    pub fn is_player_lookup(&self, target: &str) -> bool {
+        self.player_lookups.iter().any(|known| known == target)
+    }
+    pub fn sink(&self, target: &str) -> Option<&SinkSpec> {
+        self.sinks.iter().find(|known| known.target == target)
     }
 }
 
@@ -222,12 +374,14 @@ mod tests {
 
     #[test]
     fn one_document_and_split_documents_have_the_same_result() {
-        let combined = Policy::parse(r#"{"version":2,"scan":{"exclude_directories":["vendor/cache"]},"cooldowns":[{"resource":"delivery","check":"Cooldown.IsActive","arm":"Cooldown.Start"}]}"#).unwrap();
+        let combined = Policy::parse(r#"{"version":2,"scan":{"exclude_directories":["vendor/cache"]},"frameworks":[{"id":"mi_core","callbacks":[{"target":"MyCore.RegisterCallback","signature":"source_payload"}]}],"cooldowns":[{"resource":"delivery","check":"Cooldown.IsActive","arm":"Cooldown.Start"}]}"#).unwrap();
         let split = Policy::from_arguments(&[
             r#"{"version":2,"scan":{"exclude_directories":["vendor/cache"]}}"#.into(),
+            r#"{"version":2,"frameworks":[{"id":"mi_core","callbacks":[{"target":"MyCore.RegisterCallback","signature":"source_payload"}]}]}"#.into(),
             r#"{"version":2,"cooldowns":[{"resource":"delivery","check":"Cooldown.IsActive","arm":"Cooldown.Start"}]}"#.into(),
         ]).unwrap();
         assert_eq!(combined.cooldowns().len(), split.cooldowns().len());
+        assert_eq!(combined.callbacks(), split.callbacks());
         assert_eq!(
             combined.scan().excluded_directories(),
             split.scan().excluded_directories()
@@ -269,5 +423,37 @@ mod tests {
         let policy = policy.expect("load and merge policies");
         assert_eq!(policy.cooldowns().len(), 1);
         assert_eq!(policy.scan().excluded_directories().len(), 2);
+    }
+
+    #[test]
+    fn combines_framework_sections_and_rejects_conflicting_contracts() {
+        let callbacks = r#"{"version":2,"frameworks":[{"id":"mi_core","callbacks":[{"target":"MyCore.RegisterCallback","signature":"source_payload"}]}]}"#;
+        let sinks = r#"{"version":2,"frameworks":[{"id":"mi_core","sinks":[{"target":"MyCore.GiveItem","kind":"inventory_add"}]}]}"#;
+        let combined = Policy::parse(r#"{"version":2,"frameworks":[{"id":"mi_core","callbacks":[{"target":"MyCore.RegisterCallback","signature":"source_payload"}],"sinks":[{"target":"MyCore.GiveItem","kind":"inventory_add"}]}]}"#).unwrap();
+        let split = Policy::from_arguments(&[callbacks.into(), sinks.into()]).unwrap();
+        assert_eq!(combined.callbacks(), split.callbacks());
+        assert_eq!(
+            combined.sink("MyCore.GiveItem"),
+            split.sink("MyCore.GiveItem")
+        );
+
+        let conflicting = r#"{"version":2,"frameworks":[{"id":"mi_core","callbacks":[{"target":"MyCore.RegisterCallback","signature":"source_reply_payload"}]}]}"#;
+        assert!(Policy::from_arguments(&[callbacks.into(), conflicting.into()]).is_err());
+        let wrong_sale = r#"{"version":2,"frameworks":[{"id":"mi_core","sinks":[{"target":"MyCore.GiveItem","kind":"inventory_add","verifies_sale_removal":true}]}]}"#;
+        assert!(Policy::parse(wrong_sale).is_err());
+        let conflicting_role = r#"{"version":2,"frameworks":[{"id":"mi_core","player_lookups":["MyCore.RegisterCallback"]}]}"#;
+        assert!(Policy::from_arguments(&[callbacks.into(), conflicting_role.into()]).is_err());
+    }
+
+    #[test]
+    fn bundled_profile_can_be_loaded_explicitly_without_changing_contracts() {
+        let default = Policy::default();
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/policies/qbox.json");
+        let repeated = Policy::from_arguments(&[path.to_owned()]).expect("bundled profile file");
+        assert_eq!(
+            default.sink("exports.qbx_core.AddMoney"),
+            repeated.sink("exports.qbx_core.AddMoney")
+        );
+        assert!(repeated.is_player_lookup("exports.qbx_core.GetPlayer"));
     }
 }

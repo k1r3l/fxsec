@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "frameworks": [
+    {
+      "id": "ox_lib",
+      "callbacks": [
+        { "target": "lib.callback.register", "signature": "source_payload" }
+      ]
+    }
+  ]
+}

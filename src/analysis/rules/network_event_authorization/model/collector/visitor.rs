@@ -7,7 +7,7 @@ use full_moon::{
     visitors::{Visit, Visitor},
 };
 
-use super::super::registration::{REGISTRATION_SPECS, RegistrationAlias, RegistrationSpec};
+use super::super::registration::{RegistrationAlias, registration_alias_for_target};
 use super::{
     Binding, BreakScanner, EventCollector, FunctionBinding, MAX_MODEL_WORK, PendingAssignment,
     Registration, event_call_target, numeric_for_iteration_count, static_truth,
@@ -282,22 +282,15 @@ impl Visitor for EventCollector {
             }
             Some(RegistrationAlias::Handler) => unreachable!("handled above"),
             None => {
-                for spec in REGISTRATION_SPECS {
-                    match spec {
-                        RegistrationSpec::Network {
-                            target: known_target,
-                        } if native_target.as_deref() == Some(known_target) && direct_native => {
-                            self.record_network(call, helpers, line, column);
-                            return;
+                if direct_native && let Some(target) = native_target.as_deref() {
+                    match registration_alias_for_target(target, &self.callbacks) {
+                        Some(RegistrationAlias::Network) => {
+                            self.record_network(call, helpers, line, column)
                         }
-                        RegistrationSpec::Callback {
-                            target: known_target,
-                            signature,
-                        } if native_target.as_deref() == Some(known_target) && direct_native => {
-                            self.record_callback(call, signature, helpers, line, column);
-                            return;
+                        Some(RegistrationAlias::Callback(signature)) => {
+                            self.record_callback(call, signature, helpers, line, column)
                         }
-                        RegistrationSpec::Network { .. } | RegistrationSpec::Callback { .. } => {}
+                        Some(RegistrationAlias::Handler) | None => {}
                     }
                 }
             }

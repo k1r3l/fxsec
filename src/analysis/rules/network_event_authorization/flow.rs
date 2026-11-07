@@ -11,7 +11,7 @@ use full_moon::ast::{
 use crate::analysis::Finding;
 
 use super::model::{EventModel, Handler, ParameterTrust};
-use crate::policy::CooldownSpec;
+use crate::policy::{CooldownSpec, Policy};
 
 mod guards;
 mod sinks;
@@ -23,30 +23,23 @@ use syntax::{
     static_truth, variable_root_name,
 };
 
-pub(super) fn analyze(
-    model: &EventModel,
-    cooldowns: &[CooldownSpec],
-    resource_name: &str,
-) -> Vec<Finding> {
+pub(super) fn analyze(model: &EventModel, policy: &Policy, resource_name: &str) -> Vec<Finding> {
     model
         .handlers()
         .iter()
-        .flat_map(|handler| analyze_handler(handler, cooldowns, resource_name))
+        .flat_map(|handler| analyze_handler(handler, policy, resource_name))
         .collect()
 }
 
-fn analyze_handler(
-    handler: &Handler,
-    cooldowns: &[CooldownSpec],
-    resource_name: &str,
-) -> Vec<Finding> {
-    let mut visitor = FlowVisitor::new(&handler.path, handler, cooldowns, resource_name);
+fn analyze_handler(handler: &Handler, policy: &Policy, resource_name: &str) -> Vec<Finding> {
+    let mut visitor = FlowVisitor::new(&handler.path, handler, policy, resource_name);
     visitor.analyze_block(handler.body.block());
     visitor.findings
 }
 
 struct FlowVisitor<'a> {
     path: &'a Path,
+    policy: &'a Policy,
     cooldowns: &'a [CooldownSpec],
     resource_name: &'a str,
     facts: HashMap<String, ValueFact>,
@@ -64,7 +57,7 @@ impl<'a> FlowVisitor<'a> {
     fn new(
         path: &'a Path,
         handler: &'a Handler,
-        cooldowns: &'a [CooldownSpec],
+        policy: &'a Policy,
         resource_name: &'a str,
     ) -> Self {
         let mut facts = HashMap::from([(String::from("source"), ValueFact::TrustedSource)]);
@@ -80,7 +73,8 @@ impl<'a> FlowVisitor<'a> {
         }
         Self {
             path,
-            cooldowns,
+            policy,
+            cooldowns: policy.cooldowns(),
             resource_name,
             facts,
             parameter_names: handler
@@ -182,20 +176,26 @@ impl<'a> FlowVisitor<'a> {
                 .iter()
                 .map(|argument| self.fact(argument))
                 .fold(ValueFact::ServerDerived, ValueFact::join),
-            Some("GetPlayerPed") | Some("exports.qbx_core.GetPlayer") => arguments
-                .first()
-                .map(|argument| match self.fact(argument) {
-                    ValueFact::TrustedSource | ValueFact::ServerDerived => {
-                        if target.as_deref() == Some("exports.qbx_core.GetPlayer") {
-                            ValueFact::ServerPlayer
-                        } else {
-                            ValueFact::ServerDerived
+            Some(known_target)
+                if known_target == "GetPlayerPed" || self.policy.is_player_lookup(known_target) =>
+            {
+                arguments
+                    .first()
+                    .map(|argument| match self.fact(argument) {
+                        ValueFact::TrustedSource | ValueFact::ServerDerived => {
+                            if self.policy.is_player_lookup(known_target) {
+                                ValueFact::ServerPlayer
+                            } else {
+                                ValueFact::ServerDerived
+                            }
                         }
-                    }
-                    ValueFact::ClientControlled | ValueFact::Bounded => ValueFact::ClientControlled,
-                    _ => ValueFact::Unknown,
-                })
-                .unwrap_or(ValueFact::Unknown),
+                        ValueFact::ClientControlled | ValueFact::Bounded => {
+                            ValueFact::ClientControlled
+                        }
+                        _ => ValueFact::Unknown,
+                    })
+                    .unwrap_or(ValueFact::Unknown)
+            }
             Some("GetEntityCoords") => arguments
                 .first()
                 .map(|argument| match self.fact(argument) {
@@ -494,7 +494,9 @@ impl FlowVisitor<'_> {
 
     fn record_purchase_binding(&mut self, name: &str, expression: &Expression) {
         if let Expression::FunctionCall(call) = expression
-            && call_target(call).as_deref() == Some("exports.qbx_core.GetPlayer")
+            && call_target(call)
+                .as_deref()
+                .is_some_and(|target| self.policy.is_player_lookup(target))
             && self.call_result_fact(call) == ValueFact::ServerPlayer
             && call_arguments(call)
                 .first()
@@ -831,6 +833,7 @@ impl FlowVisitor<'_> {
             .collect::<Vec<_>>();
         let mut child = Self {
             path: self.path,
+            policy: self.policy,
             cooldowns: self.cooldowns,
             resource_name: self.resource_name,
             facts: self.facts.clone(),

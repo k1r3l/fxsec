@@ -153,7 +153,7 @@ pub fn run_cli() -> Result<()> {
             max_concat_operators,
         } => {
             let policy = Policy::from_arguments(&policy)?;
-            let rules = RuleRegistry::with_cooldowns(policy.cooldowns().to_vec());
+            let rules = RuleRegistry::with_policy(policy.clone());
             if matches!(format, Format::Text) {
                 ColorChoice::from(color).write_global();
             }
@@ -390,9 +390,15 @@ fn report_as_sarif(report: &ScanReport, rules: &RuleRegistry) -> String {
         })
         .collect::<Vec<_>>()
         .join(",");
+    let excluded_directories = report
+        .excluded_directories
+        .iter()
+        .map(|path| json_string(&path.to_string_lossy().replace('\\', "/")))
+        .collect::<Vec<_>>()
+        .join(",");
     format!(
-        r#"{{"$schema":"https://json.schemastore.org/sarif-2.1.0.json","version":"2.1.0","runs":[{{"tool":{{"driver":{{"name":"fxsec","rules":[{}]}}}},"results":[{}]}}]}}"#,
-        rule_definitions, results
+        r#"{{"$schema":"https://json.schemastore.org/sarif-2.1.0.json","version":"2.1.0","runs":[{{"tool":{{"driver":{{"name":"fxsec","rules":[{}]}}}},"results":[{}],"properties":{{"excludedDirectories":[{}]}}}}]}}"#,
+        rule_definitions, results, excluded_directories
     )
 }
 
@@ -431,11 +437,14 @@ fn json_string(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use clap::Parser;
 
     use crate::analysis::Severity;
+    use crate::workspace::ScanReport;
 
-    use super::{Cli, Command, format_rules, parse_byte_size, sarif_level};
+    use super::{Cli, Command, format_rules, parse_byte_size, report_as_sarif, sarif_level};
     use crate::analysis::RuleRegistry;
 
     #[test]
@@ -443,6 +452,27 @@ mod tests {
         assert_eq!(sarif_level(Severity::Info), "note");
         assert_eq!(sarif_level(Severity::Medium), "warning");
         assert_eq!(sarif_level(Severity::Critical), "error");
+    }
+
+    #[test]
+    fn sarif_reports_excluded_directories_as_coverage_metadata() {
+        let report = ScanReport {
+            resources_scanned: 0,
+            files_scanned: 0,
+            files_parsed: 0,
+            parse_errors: Vec::new(),
+            findings: Vec::new(),
+            excluded_directories: vec![PathBuf::from("resources/vendor/cache")],
+        };
+        let sarif: serde_json::Value = serde_json::from_str(&report_as_sarif(
+            &report,
+            &RuleRegistry::with_default_rules(),
+        ))
+        .expect("valid SARIF JSON");
+        assert_eq!(
+            sarif["runs"][0]["properties"]["excludedDirectories"][0],
+            "resources/vendor/cache"
+        );
     }
 
     #[test]

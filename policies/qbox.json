@@ -1,0 +1,13 @@
+{
+  "version": 2,
+  "frameworks": [
+    {
+      "id": "qbox",
+      "player_lookups": ["exports.qbx_core.GetPlayer"],
+      "sinks": [
+        { "target": "exports.qbx_core.AddMoney", "kind": "money_add" },
+        { "target": "exports.qbx_core.RemoveMoney", "kind": "money_remove" }
+      ]
+    }
+  ]
+}

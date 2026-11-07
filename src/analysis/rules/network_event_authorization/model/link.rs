@@ -1,4 +1,5 @@
 use crate::analysis::Resource;
+use crate::policy::Policy;
 
 use super::{
     EventModel, HandlerContext, HandlerKind, build_handler, build_handler_with_signature,
@@ -7,8 +8,13 @@ use super::{
 };
 
 impl EventModel {
+    #[cfg(test)]
     pub(crate) fn from_resource(resource: &Resource) -> Self {
-        let mut collector = EventCollector::default();
+        Self::from_resource_with_policy(resource, &Policy::default())
+    }
+
+    pub(crate) fn from_resource_with_policy(resource: &Resource, policy: &Policy) -> Self {
+        let mut collector = EventCollector::with_callbacks(policy.callbacks());
         let source_events = ordered_server_sources(resource)
             .into_iter()
             .map(|source| collector.collect_source(source))

@@ -16,10 +16,11 @@ use crate::analysis::{
     SourceFile,
     lua::{call_arguments, call_string_argument, constant_string},
 };
+use crate::policy::CallbackSpec;
 
 use super::registration::{
-    HandlerSignature, NATIVE_FIELD_PATHS, NATIVE_ROOTS, REGISTRATION_SPECS, RegistrationAlias,
-    RegistrationSpec, registration_alias_for_target,
+    HandlerSignature, NATIVE_FIELD_PATHS, NATIVE_ROOTS, NETWORK_REGISTRATION_TARGETS,
+    RegistrationAlias, registration_alias_for_target,
 };
 
 mod visitor;
@@ -68,6 +69,9 @@ pub(super) enum Registration {
 
 #[derive(Default)]
 pub(super) struct EventCollector {
+    callbacks: Vec<CallbackSpec>,
+    callback_roots: Vec<String>,
+    callback_field_paths: Vec<String>,
     path: PathBuf,
     scopes: Vec<HashMap<String, Binding>>,
     scope_ids: Vec<usize>,
@@ -223,6 +227,34 @@ fn merge_bindings<'a>(
 }
 
 impl EventCollector {
+    pub(super) fn with_callbacks(callbacks: &[CallbackSpec]) -> Self {
+        let mut roots = HashSet::new();
+        let mut paths = HashSet::new();
+        for callback in callbacks {
+            if let Some(root) = callback.target.split('.').next() {
+                roots.insert(root.to_owned());
+            }
+            let mut prefix = String::new();
+            for part in callback.target.split('.') {
+                if !prefix.is_empty() {
+                    prefix.push('.');
+                }
+                prefix.push_str(part);
+                paths.insert(prefix.clone());
+            }
+        }
+        let mut roots = roots.into_iter().collect::<Vec<_>>();
+        roots.sort();
+        let mut paths = paths.into_iter().collect::<Vec<_>>();
+        paths.sort();
+        Self {
+            callbacks: callbacks.to_vec(),
+            callback_roots: roots,
+            callback_field_paths: paths,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn collect_source(&mut self, source: &SourceFile) -> SourceEvents {
         self.path = source.path().to_path_buf();
         self.top_level_continues = true;
@@ -347,22 +379,31 @@ impl EventCollector {
             .map(|index| merge_bindings(continuing.iter().map(|state| &state.scopes[index])))
             .collect();
         self.globals = merge_bindings(continuing.iter().map(|state| &state.globals));
-        for root in NATIVE_ROOTS {
+        let roots = NATIVE_ROOTS
+            .into_iter()
+            .map(str::to_owned)
+            .chain(self.callback_roots.iter().cloned())
+            .collect::<HashSet<_>>();
+        for root in roots {
             if continuing
                 .iter()
-                .any(|state| !state.globals.contains_key(root))
+                .any(|state| !state.globals.contains_key(&root))
             {
-                self.globals.remove(root);
+                self.globals.remove(&root);
             }
         }
-        self.invalidated_native_fields = NATIVE_FIELD_PATHS
+        let known_fields = NATIVE_FIELD_PATHS
             .iter()
+            .map(|target| (*target).to_owned())
+            .chain(self.callback_field_paths.iter().cloned())
+            .collect::<HashSet<_>>();
+        self.invalidated_native_fields = known_fields
+            .into_iter()
             .filter(|target| {
                 continuing
                     .iter()
                     .all(|state| field_invalidates_target(&state.invalidated_native_fields, target))
             })
-            .map(|target| (*target).to_owned())
             .collect();
         self.set_current_continues(true);
         self.set_current_diverges(false);
@@ -393,14 +434,17 @@ impl EventCollector {
         if let Some(Binding::TableAlias(alias)) = self.resolve(&target) {
             return Binding::TableAlias(alias.clone());
         }
-        if matches!(target.as_str(), "lib.callback" | "QBCore.Functions")
+        if self
+            .callbacks
+            .iter()
+            .any(|callback| callback.target.starts_with(&format!("{target}.")))
             && self.native_target_is_unshadowed(&target)
         {
             return Binding::TableAlias(target);
         }
         if let Some(canonical) = self.canonical_native_target(&target)
             && self.native_target_is_unshadowed(&canonical)
-            && let Some(alias) = registration_alias_for_target(&canonical)
+            && let Some(alias) = registration_alias_for_target(&canonical, &self.callbacks)
         {
             return Binding::RegistrationAlias(alias);
         }
@@ -625,12 +669,10 @@ impl EventCollector {
         {
             return;
         }
-        let is_known_target = REGISTRATION_SPECS.iter().any(|spec| {
-            let known_target = match spec {
-                RegistrationSpec::Network { target }
-                | RegistrationSpec::Callback { target, .. } => *target,
-            };
-            known_target == target || known_target.starts_with(&format!("{target}."))
+        let is_known_target = NETWORK_REGISTRATION_TARGETS.iter().any(|known_target| {
+            *known_target == target || known_target.starts_with(&format!("{target}."))
+        }) || self.callbacks.iter().any(|callback| {
+            callback.target == target || callback.target.starts_with(&format!("{target}."))
         }) || "Citizen.CreateThread" == target
             || "Citizen.CreateThread".starts_with(&format!("{target}."));
         if is_known_target {
@@ -644,8 +686,14 @@ impl EventCollector {
                 for root in ["RegisterNetEvent", "RegisterServerEvent", "AddEventHandler"] {
                     self.globals.insert(root.to_owned(), Binding::Unknown);
                 }
-                for root in ["lib", "QBCore", "Citizen", "CreateThread"] {
-                    self.invalidated_native_fields.insert(root.to_owned());
+                let roots = self
+                    .callback_roots
+                    .iter()
+                    .cloned()
+                    .chain(["Citizen", "CreateThread"].into_iter().map(str::to_owned))
+                    .collect::<HashSet<_>>();
+                for root in roots {
+                    self.invalidated_native_fields.insert(root);
                 }
             }
         } else {

@@ -142,12 +142,11 @@ fn build_handler_with_signature(
 
 fn parameter_trust(signature: HandlerSignature, index: usize) -> ParameterTrust {
     match (signature, index) {
-        (HandlerSignature::OxLibCallback, 0) | (HandlerSignature::QbCoreCallback, 0) => {
-            ParameterTrust::TrustedSource
-        }
-        (HandlerSignature::QbCoreCallback, 1) => ParameterTrust::Callback,
+        (HandlerSignature::SourcePayloadCallback, 0)
+        | (HandlerSignature::SourceReplyPayloadCallback, 0) => ParameterTrust::TrustedSource,
+        (HandlerSignature::SourceReplyPayloadCallback, 1) => ParameterTrust::Callback,
         (HandlerSignature::Network, _)
-        | (HandlerSignature::OxLibCallback, _)
-        | (HandlerSignature::QbCoreCallback, _) => ParameterTrust::ClientControlled,
+        | (HandlerSignature::SourcePayloadCallback, _)
+        | (HandlerSignature::SourceReplyPayloadCallback, _) => ParameterTrust::ClientControlled,
     }
 }
