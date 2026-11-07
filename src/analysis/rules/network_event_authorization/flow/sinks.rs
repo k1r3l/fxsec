@@ -71,7 +71,7 @@ impl FlowVisitor<'_> {
         let Some(target) = call_target(call) else {
             return;
         };
-        if self.is_shadowed_root(&target) {
+        if self.is_shadowed_root(&target) || self.is_definitely_rebound_target(&target) {
             return;
         }
         let arguments = call_arguments(call);

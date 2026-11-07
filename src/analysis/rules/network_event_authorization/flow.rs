@@ -5,7 +5,7 @@ use std::{
 
 use full_moon::ast::{
     Assignment, BinOp, Block, Call, Expression, Field, FunctionArgs, FunctionBody, FunctionCall,
-    If, LastStmt, LocalAssignment, Prefix, Stmt, Suffix, Var,
+    FunctionDeclaration, If, LastStmt, LocalAssignment, Prefix, Stmt, Suffix, Var,
 };
 
 use crate::analysis::Finding;
@@ -45,7 +45,9 @@ struct FlowVisitor<'a> {
     facts: HashMap<String, ValueFact>,
     parameter_names: HashSet<String>,
     local_scopes: Vec<HashMap<String, Option<ValueFact>>>,
+    local_rebound_scopes: Vec<HashMap<String, HashSet<String>>>,
     rebound_table_paths: HashSet<String>,
+    definitely_rebound_paths: HashSet<String>,
     helpers: &'a HashMap<String, FunctionBody>,
     active_helpers: HashSet<String>,
     guards: Guards,
@@ -83,7 +85,9 @@ impl<'a> FlowVisitor<'a> {
                 .map(|parameter| parameter.name.clone())
                 .collect(),
             local_scopes: Vec::new(),
+            local_rebound_scopes: Vec::new(),
             rebound_table_paths: HashSet::new(),
+            definitely_rebound_paths: HashSet::new(),
             helpers: &handler.helpers,
             active_helpers: HashSet::new(),
             guards: Guards::default(),
@@ -217,6 +221,7 @@ impl<'a> FlowVisitor<'a> {
             .local_scopes
             .iter()
             .any(|scope| scope.contains_key(&name))
+            && !self.parameter_names.contains(&name)
         {
             self.rebound_table_paths.insert(name.clone());
         }
@@ -270,6 +275,25 @@ impl<'a> FlowVisitor<'a> {
     }
 
     fn bind_local(&mut self, name: String, fact: ValueFact) {
+        if self
+            .local_scopes
+            .last()
+            .is_some_and(|scope| !scope.contains_key(&name))
+        {
+            let prefix = format!("{name}.");
+            let previous = self
+                .definitely_rebound_paths
+                .iter()
+                .filter(|path| *path == &name || path.starts_with(&prefix))
+                .cloned()
+                .collect();
+            self.local_rebound_scopes
+                .last_mut()
+                .expect("local rebound scope")
+                .insert(name.clone(), previous);
+            self.definitely_rebound_paths
+                .retain(|path| path != &name && !path.starts_with(&prefix));
+        }
         if let Some(scope) = self.local_scopes.last_mut() {
             scope
                 .entry(name.clone())
@@ -338,15 +362,52 @@ impl<'a> FlowVisitor<'a> {
     }
 
     fn is_rebound_target(&self, target: &str) -> bool {
-        self.rebound_table_paths
-            .iter()
-            .any(|path| target == path || target.starts_with(&format!("{path}.")))
+        Self::paths_rebind_target(&self.rebound_table_paths, target)
+    }
+
+    fn is_definitely_rebound_target(&self, target: &str) -> bool {
+        Self::paths_rebind_target(&self.definitely_rebound_paths, target)
+    }
+
+    fn is_local_path(&self, path: &str) -> bool {
+        let root = path.split('.').next().unwrap_or(path);
+        self.parameter_names.contains(root)
+            || self
+                .local_scopes
+                .iter()
+                .any(|scope| scope.contains_key(root))
+    }
+
+    fn paths_rebind_target(paths: &HashSet<String>, target: &str) -> bool {
+        let mut candidate = target;
+        loop {
+            if paths.contains(candidate) {
+                return true;
+            }
+            let Some((parent, _)) = candidate.rsplit_once('.') else {
+                return false;
+            };
+            candidate = parent;
+        }
+    }
+
+    fn intersect_rebound_paths(left: HashSet<String>, right: HashSet<String>) -> HashSet<String> {
+        left.iter()
+            .filter(|path| Self::paths_rebind_target(&right, path))
+            .chain(
+                right
+                    .iter()
+                    .filter(|path| Self::paths_rebind_target(&left, path)),
+            )
+            .cloned()
+            .collect()
     }
 }
 
 impl FlowVisitor<'_> {
     fn analyze_block(&mut self, block: &Block) {
         self.local_scopes.push(HashMap::new());
+        self.local_rebound_scopes.push(HashMap::new());
         for statement in block.stmts() {
             if self.terminated {
                 break;
@@ -354,6 +415,10 @@ impl FlowVisitor<'_> {
             match statement {
                 Stmt::LocalAssignment(assignment) => self.bind_local_assignment(assignment),
                 Stmt::Assignment(assignment) => self.bind_assignment(assignment),
+                Stmt::FunctionDeclaration(function) => self.bind_function_declaration(function),
+                Stmt::LocalFunction(function) => {
+                    self.bind_local(function.name().token().to_string(), ValueFact::Unknown);
+                }
                 Stmt::FunctionCall(call) => {
                     self.inspect_call_tree(call);
                     self.observe_cooldown_arm(call);
@@ -434,7 +499,17 @@ impl FlowVisitor<'_> {
     }
 
     fn exit_scope(&mut self) {
+        let saved_rebounds = self
+            .local_rebound_scopes
+            .pop()
+            .expect("local rebound scope");
         for (name, previous) in self.local_scopes.pop().expect("block scope") {
+            if let Some(saved) = saved_rebounds.get(&name) {
+                let prefix = format!("{name}.");
+                self.definitely_rebound_paths
+                    .retain(|path| path != &name && !path.starts_with(&prefix));
+                self.definitely_rebound_paths.extend(saved.iter().cloned());
+            }
             self.invalidate_purchase_name(&name);
             self.invalidate_cooldown_path(&name);
             if let Some(previous) = previous {
@@ -452,6 +527,7 @@ impl FlowVisitor<'_> {
         must_run: bool,
     ) {
         self.local_scopes.push(HashMap::new());
+        self.local_rebound_scopes.push(HashMap::new());
         for (name, fact) in bindings {
             self.bind_local(name, fact);
         }
@@ -553,6 +629,7 @@ impl FlowVisitor<'_> {
         let entry_facts = self.facts.clone();
         let entry_guards = self.guards.clone();
         let entry_rebound_tables = self.rebound_table_paths.clone();
+        let entry_definitely_rebound = self.definitely_rebound_paths.clone();
         self.analyze_block(block);
         if !self.terminated {
             self.facts = join_branch_facts(&[
@@ -560,10 +637,12 @@ impl FlowVisitor<'_> {
                 (self.facts.clone(), self.guards.clone()),
             ]);
             self.guards = entry_guards.join(&self.guards);
+            self.definitely_rebound_paths = entry_definitely_rebound;
         } else {
             self.facts = entry_facts;
             self.guards = entry_guards;
             self.rebound_table_paths = entry_rebound_tables;
+            self.definitely_rebound_paths = entry_definitely_rebound;
             self.terminated = false;
         }
     }
@@ -584,6 +663,11 @@ impl FlowVisitor<'_> {
             .collect::<Vec<_>>();
         for (index, variable) in assignment.variables().iter().enumerate() {
             let fact = values.get(index).copied().unwrap_or(ValueFact::Unknown);
+            let definitely_replaces_native = assignment
+                .expressions()
+                .iter()
+                .nth(index)
+                .is_none_or(Self::is_definite_non_native_value);
             if let Var::Expression(variable) = variable
                 && let Some(slot) = self.source_indexed_slot(variable)
             {
@@ -602,6 +686,15 @@ impl FlowVisitor<'_> {
             match variable {
                 Var::Name(name) => {
                     let name = name.token().to_string();
+                    if self.is_shadowed_root(&name) {
+                        self.forget_definite_rebound(&name);
+                    } else {
+                        if definitely_replaces_native {
+                            self.definitely_rebound_paths.insert(name.clone());
+                        } else {
+                            self.forget_definite_rebound(&name);
+                        }
+                    }
                     self.bind(name.clone(), fact);
                     if let Some(expression) = assignment.expressions().iter().nth(index) {
                         self.record_purchase_binding(&name, expression);
@@ -617,12 +710,7 @@ impl FlowVisitor<'_> {
                         self.guards.shop_player = None;
                     }
                     if let Some(path) = static_field_path(expression) {
-                        self.invalidate_cooldown_path(&path);
-                        if !self.local_scopes.iter().any(|scope| {
-                            scope.contains_key(path.split('.').next().unwrap_or(&path))
-                        }) {
-                            self.rebound_table_paths.insert(path.clone());
-                        }
+                        self.record_field_rebound(&path, definitely_replaces_native);
                         self.facts.insert(path, fact);
                     } else if let Some(root) = variable_root_name(expression) {
                         let aggregate =
@@ -634,6 +722,108 @@ impl FlowVisitor<'_> {
                 _ => {}
             }
         }
+    }
+
+    fn bind_function_declaration(&mut self, function: &FunctionDeclaration) {
+        let mut names = function
+            .name()
+            .names()
+            .iter()
+            .map(|name| name.token().to_string());
+        let Some(mut target) = names.next() else {
+            return;
+        };
+        for name in names {
+            target.push('.');
+            target.push_str(&name);
+        }
+        if let Some(method) = function.name().method_name() {
+            target.push('.');
+            target.push_str(&method.token().to_string());
+        }
+        if target.contains('.') {
+            self.record_field_rebound(&target, true);
+            self.facts.insert(target, ValueFact::Unknown);
+        } else {
+            if !self.is_shadowed_root(&target) {
+                self.definitely_rebound_paths.insert(target.clone());
+            }
+            self.bind(target, ValueFact::Unknown);
+        }
+    }
+
+    fn record_field_rebound(&mut self, path: &str, definitely_replaces_native: bool) {
+        let environment_target = ["_G", "_ENV"].into_iter().find_map(|root| {
+            path.strip_prefix(&format!("{root}."))
+                .filter(|_| !self.is_shadowed_root(root))
+                .map(|target| (root, target.to_owned()))
+        });
+        let environment_may_be_native = environment_target
+            .as_ref()
+            .is_some_and(|(root, _)| !self.is_definitely_rebound_target(root));
+        let environment_must_be_native = environment_target
+            .as_ref()
+            .is_some_and(|(root, _)| !self.is_rebound_target(root));
+        self.invalidate_cooldown_path(path);
+        let root = path.split('.').next().unwrap_or(path);
+        if self
+            .local_scopes
+            .iter()
+            .any(|scope| scope.contains_key(root))
+            || self.parameter_names.contains(root)
+        {
+            if self
+                .local_scopes
+                .iter()
+                .any(|scope| scope.contains_key(root))
+            {
+                if definitely_replaces_native {
+                    self.definitely_rebound_paths.insert(path.to_owned());
+                } else {
+                    self.forget_definite_rebound(path);
+                }
+            }
+            return;
+        }
+        self.rebound_table_paths.insert(path.to_owned());
+        if definitely_replaces_native {
+            self.definitely_rebound_paths.insert(path.to_owned());
+        } else {
+            self.forget_definite_rebound(path);
+        }
+        if let Some((_, target)) = environment_target {
+            if environment_may_be_native {
+                self.rebound_table_paths.insert(target.clone());
+            }
+            if environment_must_be_native && definitely_replaces_native {
+                self.definitely_rebound_paths.insert(target);
+            } else if !definitely_replaces_native {
+                self.forget_definite_rebound(&target);
+            }
+        }
+    }
+
+    fn is_definite_non_native_value(expression: &Expression) -> bool {
+        match expression {
+            Expression::Function(_)
+            | Expression::TableConstructor(_)
+            | Expression::Number(_)
+            | Expression::String(_) => true,
+            Expression::Symbol(token) => {
+                matches!(token.token().to_string().as_str(), "nil" | "true" | "false")
+            }
+            Expression::Parentheses { expression, .. } => {
+                Self::is_definite_non_native_value(expression)
+            }
+            _ => false,
+        }
+    }
+
+    fn forget_definite_rebound(&mut self, path: &str) {
+        let prefix = format!("{path}.");
+        self.definitely_rebound_paths.retain(|known| {
+            known != path && !known.starts_with(&prefix) && !path.starts_with(&format!("{known}."))
+        });
     }
 
     fn is_future_timer_write(&self, value: &Expression) -> bool {
@@ -738,8 +928,10 @@ impl FlowVisitor<'_> {
         let entry_facts = self.facts.clone();
         let entry_guards = self.guards.clone();
         let entry_rebound_tables = self.rebound_table_paths.clone();
+        let entry_definitely_rebound = self.definitely_rebound_paths.clone();
         let mut outcomes = Vec::new();
         let mut rebound_outcomes = Vec::new();
+        let mut definite_outcomes = Vec::new();
         let mut may_reach_next = true;
         let mut remaining_guards = entry_guards.clone();
         let branches = std::iter::once((statement.condition(), statement.block())).chain(
@@ -756,6 +948,7 @@ impl FlowVisitor<'_> {
             self.facts = entry_facts.clone();
             self.guards = remaining_guards.clone();
             self.rebound_table_paths = entry_rebound_tables.clone();
+            self.definitely_rebound_paths = entry_definitely_rebound.clone();
             self.terminated = false;
             self.inspect_expression_calls(condition);
             let truth = static_truth(condition);
@@ -765,6 +958,7 @@ impl FlowVisitor<'_> {
                 if !self.terminated && !block_returns(block) {
                     outcomes.push((self.facts.clone(), self.guards.clone()));
                     rebound_outcomes.push(self.rebound_table_paths.clone());
+                    definite_outcomes.push(self.definitely_rebound_paths.clone());
                 }
             }
             if truth == Some(true) {
@@ -773,6 +967,7 @@ impl FlowVisitor<'_> {
                 self.facts = entry_facts.clone();
                 self.guards = remaining_guards.clone();
                 self.rebound_table_paths = entry_rebound_tables.clone();
+                self.definitely_rebound_paths = entry_definitely_rebound.clone();
                 self.record_condition_guard(condition, false);
                 remaining_guards = self.guards.clone();
             }
@@ -781,12 +976,14 @@ impl FlowVisitor<'_> {
         self.facts = entry_facts;
         self.guards = remaining_guards;
         self.rebound_table_paths = entry_rebound_tables;
+        self.definitely_rebound_paths = entry_definitely_rebound;
         self.terminated = false;
         if may_reach_next && let Some(else_block) = statement.else_block() {
             self.analyze_block(else_block);
             if !self.terminated && !block_returns(else_block) {
                 outcomes.push((self.facts.clone(), self.guards.clone()));
                 rebound_outcomes.push(self.rebound_table_paths.clone());
+                definite_outcomes.push(self.definitely_rebound_paths.clone());
             }
         } else if may_reach_next {
             if block_returns(statement.block())
@@ -797,6 +994,7 @@ impl FlowVisitor<'_> {
             }
             outcomes.push((self.facts.clone(), self.guards.clone()));
             rebound_outcomes.push(self.rebound_table_paths.clone());
+            definite_outcomes.push(self.definitely_rebound_paths.clone());
         }
         if outcomes.is_empty() {
             self.terminated = true;
@@ -804,6 +1002,10 @@ impl FlowVisitor<'_> {
         }
         self.facts = join_branch_facts(&outcomes);
         self.rebound_table_paths = rebound_outcomes.into_iter().flatten().collect();
+        self.definitely_rebound_paths = definite_outcomes
+            .into_iter()
+            .reduce(Self::intersect_rebound_paths)
+            .unwrap_or_default();
         self.terminated = false;
         self.guards = outcomes
             .iter()
@@ -831,6 +1033,26 @@ impl FlowVisitor<'_> {
             .iter()
             .map(|argument| self.fact(argument))
             .collect::<Vec<_>>();
+        let local_rebounds = self
+            .definitely_rebound_paths
+            .iter()
+            .filter(|path| self.is_local_path(path))
+            .cloned()
+            .collect::<HashSet<_>>();
+        let mut helper_rebounds = self
+            .definitely_rebound_paths
+            .iter()
+            .filter(|path| !self.is_local_path(path))
+            .cloned()
+            .collect::<HashSet<_>>();
+        let mut restored_roots = HashSet::new();
+        for scope in &self.local_rebound_scopes {
+            for (root, saved) in scope {
+                if restored_roots.insert(root) {
+                    helper_rebounds.extend(saved.iter().cloned());
+                }
+            }
+        }
         let mut child = Self {
             path: self.path,
             policy: self.policy,
@@ -846,7 +1068,9 @@ impl FlowVisitor<'_> {
                 })
                 .collect(),
             local_scopes: Vec::new(),
+            local_rebound_scopes: Vec::new(),
             rebound_table_paths: self.rebound_table_paths.clone(),
+            definitely_rebound_paths: helper_rebounds,
             helpers: self.helpers,
             active_helpers: self.active_helpers.clone(),
             guards: self.guards.clone(),
@@ -859,6 +1083,24 @@ impl FlowVisitor<'_> {
             }
         }
         child.analyze_block(helper.block());
+        self.rebound_table_paths = child.rebound_table_paths;
+        let mut helper_rebounds = child.definitely_rebound_paths;
+        let mut restored_roots = HashSet::new();
+        for scope in &mut self.local_rebound_scopes {
+            for (root, saved) in scope {
+                if restored_roots.insert(root.clone()) {
+                    let prefix = format!("{root}.");
+                    *saved = helper_rebounds
+                        .iter()
+                        .filter(|path| *path == root || path.starts_with(&prefix))
+                        .cloned()
+                        .collect();
+                    helper_rebounds.retain(|path| path != root && !path.starts_with(&prefix));
+                }
+            }
+        }
+        self.definitely_rebound_paths = helper_rebounds;
+        self.definitely_rebound_paths.extend(local_rebounds);
         self.findings.extend(child.findings);
         self.active_helpers.remove(&target);
     }

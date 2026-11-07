@@ -2363,6 +2363,381 @@ mod tests {
     }
 
     #[test]
+    fn globally_replaced_sink_targets_are_not_reported_as_native_calls() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('replaced', function(target, command, url, path, content)
+                    DropPlayer = function() end
+                    DropPlayer(target)
+                    ExecuteCommand = function() end
+                    ExecuteCommand(command)
+                    PerformHttpRequest = function() end
+                    PerformHttpRequest(url)
+                    SaveResourceFile = function() end
+                    SaveResourceFile('resource', path, content)
+                    MySQL.query.await = function() end
+                    MySQL.query.await('SELECT ' .. command)
+                    exports.qbx_core.AddMoney = function() end
+                    exports.qbx_core:AddMoney(source, 'cash', target)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        assert!(InsecureNetworkEventRule.analyze(&resource).is_empty());
+    }
+
+    #[test]
+    fn sink_replacement_must_cover_every_continuing_path() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('sometimes-replaced', function(flag, command)
+                    if flag then ExecuteCommand = function() end end
+                    ExecuteCommand(command)
+                end)
+                RegisterNetEvent('always-replaced', function(flag, command)
+                    if flag then
+                        ExecuteCommand = function() end
+                    else
+                        ExecuteCommand = function() end
+                    end
+                    ExecuteCommand(command)
+                end)
+                RegisterNetEvent('returning-replacement', function(flag, command)
+                    if flag then ExecuteCommand = function() end return end
+                    ExecuteCommand(command)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.message.contains("client-controlled-command"))
+        );
+    }
+
+    #[test]
+    fn replacement_of_parent_or_child_on_each_path_removes_native_sink_provenance() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('replaced-sql', function(flag, fragment)
+                    if flag then
+                        MySQL = { query = { await = function() end } }
+                    else
+                        MySQL.query.await = function() end
+                    end
+                    MySQL.query.await('SELECT ' .. fragment)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        assert!(InsecureNetworkEventRule.analyze(&resource).is_empty());
+    }
+
+    #[test]
+    fn unshadowed_environment_write_replaces_a_global_sink() {
+        let replaced = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('env-replaced', function(command)
+                    _G.ExecuteCommand = function() end
+                    ExecuteCommand(command)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        assert!(InsecureNetworkEventRule.analyze(&replaced).is_empty());
+
+        let shadowed = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('env-shadowed', function(command)
+                    local _G = {}
+                    _G.ExecuteCommand = function() end
+                    ExecuteCommand(command)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&shadowed);
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("client-controlled-command"));
+    }
+
+    #[test]
+    fn assignment_that_may_preserve_a_native_sink_stays_reportable() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('native-still-possible', function(command)
+                    ExecuteCommand = ExecuteCommand
+                    ExecuteCommand(command)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("client-controlled-command"));
+    }
+
+    #[test]
+    fn restoring_an_original_sink_alias_makes_it_reportable_again() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('restored', function(command)
+                    local originalCommand = ExecuteCommand
+                    local originalSql = MySQL.query.await
+                    ExecuteCommand = function() end
+                    MySQL.query.await = function() end
+                    ExecuteCommand = originalCommand
+                    MySQL.query.await = originalSql
+                    ExecuteCommand(command)
+                    MySQL.query.await('SELECT ' .. command)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.message.contains("client-controlled-command"))
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.message.contains("[sqli]"))
+        );
+    }
+
+    #[test]
+    fn local_helper_sink_replacement_reaches_the_calling_handler() {
+        let replaced = resource_with_source(
+            "server/events.lua",
+            r#"
+                local function replaceCommand()
+                    ExecuteCommand = function() end
+                end
+                RegisterNetEvent('helper-replacement', function(command)
+                    replaceCommand()
+                    ExecuteCommand(command)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        assert!(InsecureNetworkEventRule.analyze(&replaced).is_empty());
+
+        let parameter_shadow = resource_with_source(
+            "server/events.lua",
+            r#"
+                local function replaceParameter(ExecuteCommand)
+                    ExecuteCommand = function() end
+                end
+                RegisterNetEvent('parameter-shadow', function(command)
+                    replaceParameter(nil)
+                    ExecuteCommand(command)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&parameter_shadow);
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("client-controlled-command"));
+    }
+
+    #[test]
+    fn function_declarations_respect_global_replacement_and_local_shadowing() {
+        let global = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('global-function', function(command)
+                    function ExecuteCommand() end
+                    ExecuteCommand(command)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        assert!(InsecureNetworkEventRule.analyze(&global).is_empty());
+
+        let local = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('local-function', function(command)
+                    local function ExecuteCommand() end
+                    ExecuteCommand(command)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        assert!(InsecureNetworkEventRule.analyze(&local).is_empty());
+    }
+
+    #[test]
+    fn replacing_a_server_player_method_removes_its_sink_identity() {
+        let replaced = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('replaced-player-method', function(amount)
+                    local player = exports.qbx_core:GetPlayer(source)
+                    player.Functions.AddMoney = function() end
+                    player.Functions.AddMoney('cash', amount)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        assert!(InsecureNetworkEventRule.analyze(&replaced).is_empty());
+
+        let native = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('native-player-method', function(amount)
+                    local player = exports.qbx_core:GetPlayer(source)
+                    player.Functions.AddMoney('cash', amount)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&native);
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("client-value-to-sink"));
+    }
+
+    #[test]
+    fn player_method_replacement_respects_branches_and_local_lifetimes() {
+        let conditional = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('conditional-player-method', function(amount, replace)
+                    local player = exports.qbx_core:GetPlayer(source)
+                    if replace then
+                        player.Functions.AddMoney = function() end
+                    end
+                    player.Functions.AddMoney('cash', amount)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        assert_eq!(InsecureNetworkEventRule.analyze(&conditional).len(), 1);
+
+        let shadowed = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('shadowed-player-method', function(amount)
+                    local player = exports.qbx_core:GetPlayer(source)
+                    do
+                        local player = exports.qbx_core:GetPlayer(source)
+                        player.Functions.AddMoney = function() end
+                    end
+                    player.Functions.AddMoney('cash', amount)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        assert_eq!(InsecureNetworkEventRule.analyze(&shadowed).len(), 1);
+
+        let rebound = resource_with_source(
+            "server/events.lua",
+            r#"
+                RegisterNetEvent('rebound-player-method', function(amount)
+                    local player = exports.qbx_core:GetPlayer(source)
+                    player.Functions.AddMoney = function() end
+                    player = exports.qbx_core:GetPlayer(source)
+                    player.Functions.AddMoney('cash', amount)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        assert_eq!(InsecureNetworkEventRule.analyze(&rebound).len(), 1);
+    }
+
+    #[test]
+    fn caller_local_replacement_does_not_shadow_helper_parameter() {
+        let resource = resource_with_source(
+            "server/events.lua",
+            r#"
+                local function pay(player, amount)
+                    player.Functions.AddMoney('cash', amount)
+                end
+                RegisterNetEvent('helper-player-method', function(amount)
+                    local player = exports.qbx_core:GetPlayer(source)
+                    player.Functions.AddMoney = function() end
+                    local other = exports.qbx_core:GetPlayer(source)
+                    pay(other, amount)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        let findings = InsecureNetworkEventRule.analyze(&resource);
+        assert_eq!(findings.len(), 1);
+        assert!(findings[0].message.contains("client-value-to-sink"));
+
+        let preserved = resource_with_source(
+            "server/events.lua",
+            r#"
+                local function unrelated() end
+                RegisterNetEvent('preserved-player-method', function(amount)
+                    local player = exports.qbx_core:GetPlayer(source)
+                    player.Functions.AddMoney = function() end
+                    unrelated()
+                    player.Functions.AddMoney('cash', amount)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        assert!(InsecureNetworkEventRule.analyze(&preserved).is_empty());
+
+        let global_before_shadow = resource_with_source(
+            "server/events.lua",
+            r#"
+                local function run(command)
+                    ExecuteCommand(command)
+                end
+                RegisterNetEvent('global-before-shadow', function(command)
+                    ExecuteCommand = function() end
+                    local ExecuteCommand = function() end
+                    run(command)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        assert!(
+            InsecureNetworkEventRule
+                .analyze(&global_before_shadow)
+                .is_empty()
+        );
+
+        let helper_replaces_global = resource_with_source(
+            "server/events.lua",
+            r#"
+                local function replaceGlobal()
+                    ExecuteCommand = function() end
+                end
+                RegisterNetEvent('helper-replaces-global', function(command)
+                    do
+                        local ExecuteCommand = function() end
+                        replaceGlobal()
+                    end
+                    ExecuteCommand(command)
+                end)
+            "#,
+            ExecutionSide::Server,
+        );
+        assert!(
+            InsecureNetworkEventRule
+                .analyze(&helper_replaces_global)
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn a_handler_parameter_can_shadow_a_visible_helper() {
         let resource = resource_with_source(
             "server/events.lua",
