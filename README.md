@@ -1,6 +1,7 @@
 # FXSEC
 
 **Static Application Security Testing (SAST) for CfxLua/FiveM resources.**
+
 It scans Lua code used in FiveM resources and reports security issues in the source code and parses Lua into an AST and uses that representation to inspect code structure, resolve local bindings and follow selected data flows. Scanned code is never executed.
 
 ## What it checks
