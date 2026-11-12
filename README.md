@@ -64,9 +64,36 @@ fxsec scan ./resources/my-resource --fail-on high
 
 Findings include the file path, line and column of the reported code.
 
-## Framework & Policies
+## Frameworks & Policies
 
-TODO
+FXSEC includes built-in profiles for commonly used FiveM frameworks and libraries:
+
+- **QBCore**
+- **Qbox**
+- **ox_lib**
+- **ox_inventory**
+
+These profiles provide API contracts used by the analyzer to recognize player lookups, network callbacks and sensitive operations such as money and inventory changes.
+
+### Custom Policies
+
+FXSEC supports custom JSON policies, allowing developers to extend framework recognition without modifying the Rust source code or rebuilding the analyzer.
+
+Custom policies can define:
+
+- Player lookup functions.
+- Network callback signatures.
+- Money and inventory operations.
+- Resource-specific cooldown checks.
+- Directories excluded from scanning.
+
+For example, a developer using a custom framework can define its API contracts in a JSON policy and use them during analysis.
+
+Policies are declarative configuration. They extend the framework knowledge available to FXSEC but cannot introduce new analysis algorithms or execute custom code.
+
+Custom policies can be loaded alongside the built-in profiles and combined with other policy files.
+
+See [Custom Policy Files](docs/POLICY.md) for the JSON format, supported contracts, validation rules and examples.
 
 ## Output
 
@@ -75,7 +102,6 @@ TODO
 - **SARIF** for static analysis reporting workflows.
 
 The text output includes source locations so findings can be traced back to the relevant code. JSON and SARIF can be used to process results outside FXSEC.
-
 
 ## License
 

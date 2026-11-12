@@ -1,0 +1,346 @@
+# Custom Policy Files
+
+Policy files that extend its built-in framework knowledge and scan configuration. This allow developers to describe framework APIs, network callbacks, player lookups, sinks, cooldown patterns, and excluded directories without modifying FXSEC's Rust source code.
+
+> Policies are declarative configuration. They describe contracts that the analyzer already understands; they cannot introduce new analysis algorithms or execute custom code.
+
+## Policy Format
+
+Every policy document must declare a version:
+
+```json
+{
+    "version": 2
+}
+```
+
+The current supported format is **version 2**. Documents using other versions are rejected.
+
+Unknown fields are also rejected. This helps detect misspelled properties and unsupported configuration instead of silently ignoring them.
+
+A policy can contain the following sections:
+
+| Section      | Purpose                                                  |
+| ------------ | -------------------------------------------------------- |
+| `scan`       | Configure directories excluded from scanning.            |
+| `cooldowns`  | Describe resource-specific cooldown check and arm calls. |
+| `frameworks` | Declare framework API contracts.                         |
+
+All sections are optional.
+
+## Framework Contracts
+
+The `frameworks` section describes APIs that FXSEC should recognize during analysis.
+
+Each entry has an `id` and can contain three types of contracts:
+
+- `callbacks`
+- `player_lookups`
+- `sinks`
+
+### Framework ID
+
+Every framework entry requires an identifier:
+
+```json
+{
+    "id": "my_framework"
+}
+```
+
+IDs must contain only ASCII letters, numbers, underscores, and hyphens.
+
+### Player Lookups
+
+Player lookups identify APIs used to retrieve a player object.
+
+```json
+{
+    "version": 2,
+    "frameworks": [
+        {
+            "id": "my_framework",
+            "player_lookups": ["exports.my_framework.GetPlayer"]
+        }
+    ]
+}
+```
+
+FXSEC uses these declarations to recognize player lookup operations during analysis.
+
+### Network Callbacks
+
+Callbacks describe APIs used to register network-accessible handlers.
+
+Each callback requires a target and a supported signature.
+
+```json
+{
+    "version": 2,
+    "frameworks": [
+        {
+            "id": "my_framework",
+            "callbacks": [
+                {
+                    "target": "MyFramework.RegisterCallback",
+                    "signature": "source_payload"
+                }
+            ]
+        }
+    ]
+}
+```
+
+Supported signatures:
+
+| Signature              | Description                                                |
+| ---------------------- | ---------------------------------------------------------- |
+| `source_payload`       | Callback receives the source and payload.                  |
+| `source_reply_payload` | Callback receives the source, reply function, and payload. |
+
+Only signatures explicitly supported by FXSEC can be declared.
+
+### Sinks
+
+Sinks identify operations that modify sensitive application state.
+
+Each sink requires a target and a supported kind.
+
+```json
+{
+    "version": 2,
+    "frameworks": [
+        {
+            "id": "my_framework",
+            "sinks": [
+                {
+                    "target": "MyFramework.AddMoney",
+                    "kind": "money_add"
+                }
+            ]
+        }
+    ]
+}
+```
+
+Supported sink kinds:
+
+| Kind               | Description                        |
+| ------------------ | ---------------------------------- |
+| `money_add`        | Adds money to a player.            |
+| `money_remove`     | Removes money from a player.       |
+| `inventory_add`    | Adds an item to an inventory.      |
+| `inventory_remove` | Removes an item from an inventory. |
+
+#### Sale Removal Verification
+
+Inventory removal sinks can optionally declare `verifies_sale_removal`:
+
+```json
+{
+    "target": "MyFramework.RemoveItem",
+    "kind": "inventory_remove",
+    "verifies_sale_removal": true
+}
+```
+
+This property is only valid for `inventory_remove` sinks.
+
+It provides additional semantic information to the analyzer when evaluating sale-related inventory operations. It does not automatically make a call safe or establish that the surrounding event is properly authorized.
+
+## Complete Framework Example
+
+The following example combines player lookups, callbacks, and sinks in one policy:
+
+```json
+{
+    "version": 2,
+    "frameworks": [
+        {
+            "id": "my_framework",
+            "player_lookups": ["exports.my_framework.GetPlayer"],
+            "callbacks": [
+                {
+                    "target": "MyFramework.RegisterCallback",
+                    "signature": "source_payload"
+                }
+            ],
+            "sinks": [
+                {
+                    "target": "MyFramework.AddMoney",
+                    "kind": "money_add"
+                },
+                {
+                    "target": "MyFramework.RemoveItem",
+                    "kind": "inventory_remove",
+                    "verifies_sale_removal": true
+                }
+            ]
+        }
+    ]
+}
+```
+
+You can combine multiple framework entries in the same document.
+
+## Cooldown Policies
+
+Cooldown policies describe resource-specific calls used to check and activate cooldowns.
+
+```json
+{
+    "version": 2,
+    "cooldowns": [
+        {
+            "resource": "delivery",
+            "check": "Cooldown.IsActive",
+            "arm": "Cooldown.Start"
+        }
+    ]
+}
+```
+
+Each entry requires:
+
+| Field      | Description                                          |
+| ---------- | ---------------------------------------------------- |
+| `resource` | Resource name to which the contract applies.         |
+| `check`    | Function used to check whether a cooldown is active. |
+| `arm`      | Function used to activate the cooldown.              |
+
+The check and arm targets must be different.
+
+Resource names and API targets must follow the supported identifier format.
+
+## Scan Configuration
+
+The `scan` section allows directories to be excluded from scanning.
+
+```json
+{
+    "version": 2,
+    "scan": {
+        "exclude_directories": ["vendor", "third_party/cache"]
+    }
+}
+```
+
+Excluded paths must be relative paths using forward slashes.
+
+The following are rejected:
+
+- Absolute paths.
+- Windows drive paths.
+- Paths containing `.` or `..` components.
+- Empty path components.
+- Wildcards and unsupported path characters.
+
+The `.git` directory is excluded by default.
+
+## Loading and Combining Policies
+
+Custom policies extend the built-in policy configuration.
+
+FXSEC loads its built-in profiles automatically:
+
+- `ox_lib`
+- `qbcore`
+- `qbox`
+- `ox_inventory`
+
+Additional policy documents are merged with these defaults.
+
+Multiple policy documents can be combined. Documents can contribute different sections or additional contracts to an existing framework.
+
+For example, one document can define callbacks while another defines sinks for the same framework.
+
+The merge process validates the combined configuration:
+
+- Identical contracts are accepted without duplication.
+- Conflicting callback or sink definitions are rejected.
+- A target cannot have conflicting framework roles.
+- Duplicate cooldown entries and excluded directories are rejected.
+
+A policy cannot silently override an existing contract with a different definition.
+
+## Validation and Limits
+
+FXSEC validates policy documents before using them.
+
+The current limits are:
+
+| Configuration        | Maximum entries |
+| -------------------- | --------------: |
+| Cooldown entries     |             128 |
+| Excluded directories |             128 |
+| Framework contracts  |             256 |
+
+Framework contracts include callbacks, player lookups, and sinks. These limits apply to the combined policy, including built-in contracts.
+
+Other validation requirements include:
+
+- Supported policy version.
+- Valid resource and framework identifiers.
+- Valid dotted API targets.
+- Supported callback signatures.
+- Supported sink kinds.
+- Valid sink-specific properties.
+- No unknown JSON fields.
+
+Invalid policies produce an error instead of being silently accepted.
+
+## Organizing Policy Files
+
+You can keep all custom policies in a single JSON document or split them across multiple files. FXSEC combines the loaded documents with its built-in profiles, so the choice is purely organizational.
+
+For example, you can use a single file:
+
+```text
+policies/
+└── custom.json
+```
+
+Or split your policies by framework or contract type:
+
+```text
+policies/
+├── frameworks.json
+├── inventory.json
+└── cooldowns.json
+```
+
+A possible organization would be:
+
+- `frameworks.json`: player lookups and network callbacks.
+- `inventory.json`: money and inventory sinks.
+- `cooldowns.json`: resource-specific cooldown contracts.
+
+Each file must be a valid policy document with its own `"version": 2` declaration. You can also define multiple sections in the same document.
+
+The SAST merges the loaded documents into a combined policy configuration. This means you can add new contracts in separate files without having to duplicate your existing configuration.
+
+Choose whichever structure makes your policies easier to maintain.
+
+## Limitations
+
+Custom policies extend the framework knowledge available to FXSEC. They do not extend the analyzer's underlying capabilities.
+
+For example, a policy can declare that a function adds money or registers a network callback, but it cannot define a new taint propagation algorithm or introduce a new authorization model.
+
+The analyzer remains responsible for interpreting the declared contracts and evaluating their use within the supported analysis model.
+
+Policies are JSON data. They are not Lua scripts, plugins, or executable extensions.
+
+## Contributing Framework Profiles
+
+If you maintain a FiveM framework or use a custom framework, you can create a policy describing its supported API contracts.
+
+When preparing a policy:
+
+1. Identify the framework APIs and their actual behavior.
+2. Select the corresponding supported contract types.
+3. Verify that the declared targets and signatures match the implementation.
+4. Test the policy against representative resources.
+5. Include both positive and negative cases when evaluating detection behavior.
+
+A useful framework policy should describe verified API contracts, not merely function names that look similar to existing ones.
