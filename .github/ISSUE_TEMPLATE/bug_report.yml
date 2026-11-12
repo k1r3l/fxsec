@@ -1,0 +1,87 @@
+name: Bug report
+description: Report a bug or unexpected behavior in FXSEC.
+title: '[Bug]: '
+labels:
+    - bug
+body:
+    - type: markdown
+      attributes:
+          value: |
+              Before submitting, check whether the issue has already been reported.
+
+              Please provide a reproducible example whenever possible.
+
+    - type: input
+      id: version
+      attributes:
+          label: FXSEC version
+          description: Which version of FXSEC are you using?
+          placeholder: '0.1.0'
+      validations:
+          required: true
+
+    - type: input
+      id: environment
+      attributes:
+          label: Environment
+          description: Operating system and architecture.
+          placeholder: 'Windows 11 x86_64'
+      validations:
+          required: true
+
+    - type: textarea
+      id: description
+      attributes:
+          label: Bug description
+          description: Describe what happened.
+          placeholder: Explain the issue and its impact.
+      validations:
+          required: true
+
+    - type: textarea
+      id: reproduction
+      attributes:
+          label: Steps to reproduce
+          description: Provide the steps needed to reproduce the issue.
+          placeholder: |
+              1. Run FXSEC against...
+              2. Use...
+              3. Observe...
+      validations:
+          required: true
+
+    - type: textarea
+      id: expected
+      attributes:
+          label: Expected behavior
+          description: What did you expect FXSEC to do?
+      validations:
+          required: true
+
+    - type: textarea
+      id: actual
+      attributes:
+          label: Actual behavior
+          description: What did FXSEC do instead?
+      validations:
+          required: true
+
+    - type: textarea
+      id: sample
+      attributes:
+          label: Minimal reproducible example
+          description: |
+              If possible, provide a small Lua snippet or resource structure
+              that reproduces the issue.
+          render: lua
+      validations:
+          required: false
+
+    - type: textarea
+      id: logs
+      attributes:
+          label: Logs and additional information
+          description: Include relevant output, errors or stack traces.
+          render: shell
+      validations:
+          required: false

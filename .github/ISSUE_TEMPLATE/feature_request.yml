@@ -1,0 +1,55 @@
+name: Feature request
+description: Suggest a new feature or improvement for FXSEC.
+title: '[Feature]: '
+labels:
+    - enhancement
+body:
+    - type: markdown
+      attributes:
+          value: |
+              Feature requests should describe a problem or use case that the proposed change would address.
+
+    - type: textarea
+      id: problem
+      attributes:
+          label: Problem or use case
+          description: What problem are you trying to solve?
+          placeholder: Describe the limitation or missing functionality.
+      validations:
+          required: true
+
+    - type: textarea
+      id: proposal
+      attributes:
+          label: Proposed solution
+          description: How would you like FXSEC to address this?
+          placeholder: Describe your proposed feature or improvement.
+      validations:
+          required: true
+
+    - type: textarea
+      id: examples
+      attributes:
+          label: Examples
+          description: |
+              Provide code snippets, resource examples or real-world scenarios
+              that demonstrate the use case, if applicable.
+          render: lua
+      validations:
+          required: false
+
+    - type: textarea
+      id: alternatives
+      attributes:
+          label: Alternatives considered
+          description: Have you considered any alternative approaches?
+      validations:
+          required: false
+
+    - type: textarea
+      id: additional
+      attributes:
+          label: Additional context
+          description: Add any other relevant information.
+      validations:
+          required: false
