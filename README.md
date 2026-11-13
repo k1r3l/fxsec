@@ -24,8 +24,8 @@ FXSEC currently includes four rules:
 Clone the repository and build the release binary:
 
 ```bash
-git clone https://github.com/k1r3l/FXSEC.git
-cd FXSEC
+git clone https://github.com/k1r3l/fxsec.git
+cd fxsec
 cargo build --release
 ```
 
