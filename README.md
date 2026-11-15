@@ -106,4 +106,4 @@ The text output includes source locations so findings can be traced back to the 
 
 ## License
 
-FXSEC is released under the GNU General Public License v3.0. See [LICENSE](LICENSE) for details.
+FXSEC is released under MIT. See [LICENSE](LICENSE) for details.
