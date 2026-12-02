@@ -836,5 +836,47 @@ do
   end)
 end
 
+-- Class 10: framework argument contracts
+
+-- @case id=E10.01 class=10 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- A trailing reason argument does not move the declared amount position.
+do
+  RegisterNetEvent('sast:E10.01:payWithReason', function(amount)
+    local player = exports.qbx_core:GetPlayer(source)
+    player.Functions.AddMoney('cash', amount, 'job-payment')
+  end)
+end
+
+-- @case id=E10.02 class=10 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- Player inventory methods take the item first and the amount second.
+do
+  RegisterNetEvent('sast:E10.02:fixedItemClientAmount', function(amount)
+    local player = exports.qbx_core:GetPlayer(source)
+    player.Functions.AddItem('bread', amount)
+  end)
+end
+
+-- @case id=E10.03 class=10 expect=clean rule=client-identity strict=yes
+-- Paid catalog grant through player methods on the paying player.
+do
+  RegisterNetEvent('sast:E10.03:buyWithPlayerMethods', function(item)
+    local player = exports.qbx_core:GetPlayer(source)
+    if not player then return end
+    local price = Config.prices[item]
+    if not price then return end
+    if not player.Functions.RemoveMoney('cash', price, 'shop') then return end
+    player.Functions.AddItem(item, 1)
+  end)
+end
+
+-- @case id=E10.04 class=10 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- A player method grant of a client-selected item without payment.
+do
+  RegisterNetEvent('sast:E10.04:freePlayerMethodItem', function(item)
+    local player = exports.qbx_core:GetPlayer(source)
+    player.Functions.AddItem(item, 1)
+  end)
+end
+
 -- Summary when loading the corpus outside FiveM.
 print(("loaded OK: %d net events registered"):format(#registered))

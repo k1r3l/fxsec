@@ -1,5 +1,7 @@
 use full_moon::ast::{BinOp, Expression, FunctionCall, Suffix, UnOp, Var};
 
+use crate::policy::SinkKind;
+
 use super::{
     FlowVisitor, ValueFact,
     sinks::is_single_item,
@@ -79,19 +81,22 @@ impl FlowVisitor<'_> {
         }
     }
 
+    /// A checked money removal from the paying client. Returns the validated
+    /// catalog item it pays for, or `None` for a fixed positive price.
     pub(super) fn verified_payment(&self, expression: &Expression) -> Option<Option<String>> {
         let Expression::FunctionCall(call) = expression else {
             return None;
         };
-        let player = self.guards.shop_player.as_deref()?;
-        if call_target(call).as_deref() != Some(&format!("{player}.Functions.RemoveMoney")) {
+        let payment = self.resolve_sink(call)?;
+        if payment.kind != SinkKind::MoneyRemove
+            || !self.recipient_is_source(&payment.recipient)
+            || payment
+                .account
+                .is_some_and(|account| !matches!(account, Expression::String(_)))
+        {
             return None;
         }
-        let arguments = call_arguments(call);
-        if !matches!(arguments.first(), Some(Expression::String(_))) {
-            return None;
-        }
-        let price = *arguments.get(1)?;
+        let price = payment.amount?;
         if static_number(price).is_some_and(|amount| amount.is_finite() && amount > 0.0) {
             return Some(None);
         }
@@ -100,26 +105,22 @@ impl FlowVisitor<'_> {
             .then(|| Some(item.clone()))
     }
 
+    /// A checked removal of one unit of the validated catalog item from the
+    /// selling client, through a contract marked `verifies_sale_removal`.
     pub(super) fn verified_sale_removal(&self, expression: &Expression) -> Option<String> {
         let Expression::FunctionCall(call) = expression else {
             return None;
         };
-        let target = call_target(call)?;
-        if !self
-            .policy
-            .sink(&target)
-            .is_some_and(|sink| sink.verifies_sale_removal)
-            || self.is_shadowed_root(&target)
-        {
+        let removal = self.resolve_sink(call)?;
+        if removal.kind != SinkKind::InventoryRemove || !removal.verifies_sale_removal {
             return None;
         }
         let (price, item) = self.guards.validated_price.as_ref()?;
-        let arguments = call_arguments(call);
-        if arguments.first().is_none_or(|source| self.fact(source) != ValueFact::TrustedSource)
-            || !arguments.get(1).is_some_and(|value| {
+        if !self.recipient_is_source(&removal.recipient)
+            || !removal.item.is_some_and(|value| {
                 matches!(value, Expression::Var(Var::Name(name)) if name.token().to_string() == *item)
             })
-            || !arguments.get(2).is_some_and(|amount| is_single_item(amount))
+            || !removal.amount.is_some_and(is_single_item)
         {
             return None;
         }

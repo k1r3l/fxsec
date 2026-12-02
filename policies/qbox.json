@@ -5,8 +5,22 @@
       "id": "qbox",
       "player_lookups": ["exports.qbx_core.GetPlayer"],
       "sinks": [
-        { "target": "exports.qbx_core.AddMoney", "kind": "money_add" },
-        { "target": "exports.qbx_core.RemoveMoney", "kind": "money_remove" }
+        {
+          "target": "exports.qbx_core.AddMoney",
+          "kind": "money_add",
+          "arguments": { "recipient": 1, "account": 2, "amount": 3 }
+        },
+        {
+          "target": "exports.qbx_core.RemoveMoney",
+          "kind": "money_remove",
+          "arguments": { "recipient": 1, "account": 2, "amount": 3 }
+        }
+      ],
+      "player_methods": [
+        { "method": "Functions.AddMoney", "kind": "money_add", "arguments": { "account": 1, "amount": 2 } },
+        { "method": "Functions.RemoveMoney", "kind": "money_remove", "arguments": { "account": 1, "amount": 2 } },
+        { "method": "Functions.AddItem", "kind": "inventory_add", "arguments": { "item": 1, "amount": 2 } },
+        { "method": "Functions.RemoveItem", "kind": "inventory_remove", "arguments": { "item": 1, "amount": 2 } }
       ]
     }
   ]

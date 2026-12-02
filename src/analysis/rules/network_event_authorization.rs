@@ -107,7 +107,7 @@ mod tests {
 
     #[test]
     fn custom_callback_profile_preserves_client_payload_trust() {
-        let policy = Policy::parse(r#"{"version":2,"frameworks":[{"id":"mi_core","callbacks":[{"target":"MyCore.RegisterCallback","signature":"source_reply_payload"}],"sinks":[{"target":"MyCore.GrantCash","kind":"money_add"}]}]}"#).unwrap();
+        let policy = Policy::parse(r#"{"version":2,"frameworks":[{"id":"mi_core","callbacks":[{"target":"MyCore.RegisterCallback","signature":"source_reply_payload"}],"sinks":[{"target":"MyCore.GrantCash","kind":"money_add","arguments":{"recipient":1,"account":2,"amount":3}}]}]}"#).unwrap();
         let resource = resource_with_source(
             "server/events.lua",
             "MyCore.RegisterCallback('grant', function(src, reply, amount) MyCore.GrantCash(src, 'cash', amount) end)",
@@ -154,8 +154,62 @@ mod tests {
     }
 
     #[test]
+    fn custom_player_methods_use_declared_argument_roles() {
+        let policy = Policy::parse(r#"{"version":2,"frameworks":[{"id":"mi_core","player_lookups":["MyCore.GetPlayer"],"player_methods":[{"method":"wallet.deposit","kind":"money_add","arguments":{"amount":2}},{"method":"bag.put","kind":"inventory_add","arguments":{"item":2,"amount":1}}]}]}"#).unwrap();
+        let findings_for = |source: &str| {
+            ConfiguredNetworkEventRule(policy.clone()).analyze(&resource_with_source(
+                "server/events.lua",
+                source,
+                ExecutionSide::Server,
+            ))
+        };
+
+        let amount = findings_for(
+            "RegisterNetEvent('pay', function(amount) local p = MyCore.GetPlayer(source); p.wallet.deposit('salary', amount) end)",
+        );
+        assert!(
+            amount
+                .iter()
+                .any(|finding| finding.severity == Severity::Critical
+                    && finding
+                        .message
+                        .contains("Client-controlled value reaches a money")),
+            "{amount:?}"
+        );
+        let reason_only = findings_for(
+            "RegisterNetEvent('pay', function(reason) local p = MyCore.GetPlayer(source); p.wallet.deposit(reason, 10) end)",
+        );
+        assert!(
+            reason_only
+                .iter()
+                .all(|finding| !finding.message.contains("client-value-to-sink")),
+            "{reason_only:?}"
+        );
+
+        let item = findings_for(
+            "RegisterNetEvent('give', function(count) local p = MyCore.GetPlayer(source); p.bag.put(count, 'bread') end)",
+        );
+        assert!(
+            item.iter()
+                .any(|finding| finding.message.contains("Client-controlled amount")),
+            "{item:?}"
+        );
+        assert!(
+            item.iter()
+                .all(|finding| !finding.message.contains("Client-controlled item")),
+            "{item:?}"
+        );
+
+        // A receiver that is not a configured player lookup result is not a sink.
+        let unrelated = findings_for(
+            "RegisterNetEvent('pay', function(amount) local p = Other.Get(source); p.wallet.deposit('salary', amount) end)",
+        );
+        assert!(unrelated.is_empty(), "{unrelated:?}");
+    }
+
+    #[test]
     fn custom_lookup_and_inventory_sink_use_existing_flow_contracts() {
-        let policy = Policy::parse(r#"{"version":2,"frameworks":[{"id":"mi_core","player_lookups":["MyCore.GetPlayer"],"sinks":[{"target":"MyCore.GiveItem","kind":"inventory_add"}]}]}"#).unwrap();
+        let policy = Policy::parse(r#"{"version":2,"frameworks":[{"id":"mi_core","player_lookups":["MyCore.GetPlayer"],"sinks":[{"target":"MyCore.GiveItem","kind":"inventory_add","arguments":{"recipient":1,"item":2,"amount":3}}]}]}"#).unwrap();
         let guarded = resource_with_source(
             "server/events.lua",
             "RegisterNetEvent('moderate', function() local player = MyCore.GetPlayer(source); if player.PlayerData.job.name ~= 'police' then return end; DropPlayer(source) end)",

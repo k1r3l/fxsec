@@ -32,11 +32,12 @@ All sections are optional.
 
 The `frameworks` section describes APIs that FXSEC should recognize during analysis.
 
-Each entry has an `id` and can contain three types of contracts:
+Each entry has an `id` and can contain these types of contracts:
 
 - `callbacks`
 - `player_lookups`
 - `sinks`
+- `player_methods`
 
 ### Framework ID
 
@@ -104,7 +105,7 @@ Only signatures explicitly supported by FXSEC can be declared.
 
 Sinks identify operations that modify sensitive application state.
 
-Each sink requires a target and a supported kind.
+Each sink requires a target, a supported kind, and the positions of the arguments it consumes.
 
 ```json
 {
@@ -115,13 +116,16 @@ Each sink requires a target and a supported kind.
             "sinks": [
                 {
                     "target": "MyFramework.AddMoney",
-                    "kind": "money_add"
+                    "kind": "money_add",
+                    "arguments": { "recipient": 1, "account": 2, "amount": 3 }
                 }
             ]
         }
     ]
 }
 ```
+
+This declares `MyFramework.AddMoney(playerId, account, amount, ...)`. FXSEC never infers argument positions from the number of arguments in a call: a trailing `reason` or metadata argument does not move the amount.
 
 Supported sink kinds:
 
@@ -132,6 +136,53 @@ Supported sink kinds:
 | `inventory_add`    | Adds an item to an inventory.      |
 | `inventory_remove` | Removes an item from an inventory. |
 
+#### Argument Roles
+
+`arguments` maps roles to **one-based** Lua argument positions (the first argument is `1`):
+
+| Role        | Meaning                                    | Money sinks | Inventory sinks |
+| ----------- | ------------------------------------------ | ----------- | --------------- |
+| `recipient` | Identity of the affected player.           | Optional    | Optional        |
+| `account`   | Account or money type, such as `'cash'`.   | Optional    | Not allowed     |
+| `amount`    | Money amount or item count.                | Required    | Optional        |
+| `item`      | Item name.                                 | Not allowed | Required        |
+
+Positions must be between 1 and 16 and distinct. Arguments that are not declared are not evaluated. A client-controlled `recipient` is reported as `client-identity`; a client-controlled `amount` or `item` is reported as `client-value-to-sink`.
+
+The roles also drive the bounded purchase model: a checked `money_remove` from the triggering player (`recipient` is `source`, `account` is a literal string when declared) is accepted as payment, and the grant must give one unit (`amount` is `1`) to that same player.
+
+### Player Methods
+
+Many frameworks return a player object whose methods change money or inventory, such as `Player.Functions.AddMoney('cash', amount)`. `player_methods` describes those methods by their path below the player object:
+
+```json
+{
+    "version": 2,
+    "frameworks": [
+        {
+            "id": "my_framework",
+            "player_lookups": ["MyFramework.GetPlayer"],
+            "player_methods": [
+                {
+                    "method": "Functions.AddMoney",
+                    "kind": "money_add",
+                    "arguments": { "account": 1, "amount": 2 }
+                },
+                {
+                    "method": "Functions.AddItem",
+                    "kind": "inventory_add",
+                    "arguments": { "item": 1, "amount": 2 }
+                }
+            ]
+        }
+    ]
+}
+```
+
+The receiver is the affected player, so player methods cannot declare a `recipient`. Positions do not count the receiver, also for `player:Method(...)` calls.
+
+On a local variable, a method is recognized only when the variable holds the result of a configured player lookup. A local bound to any other value is not treated as a player, which keeps unrelated APIs with the same method name out of the sink catalog. When the same method path is declared by several frameworks, the declarations must be identical.
+
 #### Sale Removal Verification
 
 Inventory removal sinks can optionally declare `verifies_sale_removal`:
@@ -140,11 +191,12 @@ Inventory removal sinks can optionally declare `verifies_sale_removal`:
 {
     "target": "MyFramework.RemoveItem",
     "kind": "inventory_remove",
+    "arguments": { "recipient": 1, "item": 2, "amount": 3 },
     "verifies_sale_removal": true
 }
 ```
 
-This property is only valid for `inventory_remove` sinks.
+This property is only valid for `inventory_remove` sinks and player methods.
 
 It provides additional semantic information to the analyzer when evaluating sale-related inventory operations. It does not automatically make a call safe or establish that the surrounding event is properly authorized.
 
@@ -168,12 +220,21 @@ The following example combines player lookups, callbacks, and sinks in one polic
             "sinks": [
                 {
                     "target": "MyFramework.AddMoney",
-                    "kind": "money_add"
+                    "kind": "money_add",
+                    "arguments": { "recipient": 1, "account": 2, "amount": 3 }
                 },
                 {
                     "target": "MyFramework.RemoveItem",
                     "kind": "inventory_remove",
+                    "arguments": { "recipient": 1, "item": 2, "amount": 3 },
                     "verifies_sale_removal": true
+                }
+            ],
+            "player_methods": [
+                {
+                    "method": "Functions.RemoveMoney",
+                    "kind": "money_remove",
+                    "arguments": { "account": 1, "amount": 2 }
                 }
             ]
         }
@@ -257,7 +318,7 @@ For example, one document can define callbacks while another defines sinks for t
 The merge process validates the combined configuration:
 
 - Identical contracts are accepted without duplication.
-- Conflicting callback or sink definitions are rejected.
+- Conflicting callback, sink, or player method definitions are rejected.
 - A target cannot have conflicting framework roles.
 - Duplicate cooldown entries and excluded directories are rejected.
 
@@ -275,7 +336,7 @@ The current limits are:
 | Excluded directories |             128 |
 | Framework contracts  |             256 |
 
-Framework contracts include callbacks, player lookups, and sinks. These limits apply to the combined policy, including built-in contracts.
+Framework contracts include callbacks, player lookups, sinks, and player methods. These limits apply to the combined policy, including built-in contracts.
 
 Other validation requirements include:
 
@@ -284,7 +345,7 @@ Other validation requirements include:
 - Valid dotted API targets.
 - Supported callback signatures.
 - Supported sink kinds.
-- Valid sink-specific properties.
+- Valid sink-specific properties and argument roles.
 - No unknown JSON fields.
 
 Invalid policies produce an error instead of being silently accepted.
@@ -312,7 +373,7 @@ policies/
 A possible organization would be:
 
 - `frameworks.json`: player lookups and network callbacks.
-- `inventory.json`: money and inventory sinks.
+- `inventory.json`: money and inventory sinks and player methods.
 - `cooldowns.json`: resource-specific cooldown contracts.
 
 Each file must be a valid policy document with its own `"version": 2` declaration. You can also define multiple sections in the same document.

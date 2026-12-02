@@ -4,13 +4,59 @@ use full_moon::{
 };
 
 use crate::analysis::{Finding, Location, Severity};
-use crate::policy::SinkKind;
+use crate::policy::{SinkArguments, SinkKind};
 
 use super::super::RULE_ID;
 use super::{
     FlowVisitor, ValueFact,
     syntax::{call_arguments, call_target, static_number},
 };
+
+/// The player affected by a recognized money or inventory operation.
+pub(super) enum Recipient<'a> {
+    /// A declared argument holds the player's identity.
+    Argument(&'a Expression),
+    /// The operation is a method on a player object held by this name.
+    Receiver(String),
+    /// The contract does not identify the affected player.
+    Unspecified,
+}
+
+/// A call matched against a framework sink contract, with its declared
+/// argument roles resolved to the call's expressions.
+pub(super) struct SinkCall<'a> {
+    pub(super) kind: SinkKind,
+    pub(super) verifies_sale_removal: bool,
+    pub(super) recipient: Recipient<'a>,
+    pub(super) account: Option<&'a Expression>,
+    pub(super) amount: Option<&'a Expression>,
+    pub(super) item: Option<&'a Expression>,
+}
+
+impl<'a> SinkCall<'a> {
+    fn new(
+        kind: SinkKind,
+        verifies_sale_removal: bool,
+        roles: &SinkArguments,
+        arguments: &[&'a Expression],
+        receiver: Option<&str>,
+    ) -> Self {
+        let argument = |index: Option<usize>| index.and_then(|index| arguments.get(index).copied());
+        let recipient = match (receiver, argument(roles.recipient())) {
+            (Some(receiver), _) => Recipient::Receiver(receiver.to_owned()),
+            (None, Some(expression)) => Recipient::Argument(expression),
+            (None, None) => Recipient::Unspecified,
+        };
+        Self {
+            kind,
+            verifies_sale_removal,
+            recipient,
+            account: argument(roles.account()),
+            amount: argument(roles.amount()),
+            item: argument(roles.item()),
+        }
+    }
+}
 
 impl FlowVisitor<'_> {
     pub(super) fn report(
@@ -44,26 +90,95 @@ impl FlowVisitor<'_> {
         category: &'static str,
         detail: &str,
     ) {
-        if arguments
-            .get(index)
-            .is_some_and(|argument| self.fact(argument).is_client_controlled())
-        {
+        self.report_client_value(
+            call,
+            arguments.get(index).copied(),
+            severity,
+            category,
+            detail,
+        );
+    }
+
+    fn report_client_value(
+        &mut self,
+        call: &FunctionCall,
+        value: Option<&Expression>,
+        severity: Severity,
+        category: &'static str,
+        detail: &str,
+    ) {
+        if value.is_some_and(|value| self.fact(value).is_client_controlled()) {
             self.report(call, severity, category, detail);
         }
     }
 
-    pub(super) fn report_bounded_client_argument(
+    fn report_bounded_client_value(
         &mut self,
         call: &FunctionCall,
-        arguments: &[&Expression],
-        index: usize,
+        value: Option<&Expression>,
         detail: &str,
     ) {
-        if arguments
-            .get(index)
-            .is_some_and(|argument| self.fact(argument).is_bounded_client_value())
-        {
+        if value.is_some_and(|value| self.fact(value).is_bounded_client_value()) {
             self.report(call, Severity::Medium, "client-value-to-sink", detail);
+        }
+    }
+
+    /// Matches a call against the configured target sinks and player methods.
+    /// A method is recognized on a local receiver only when that receiver
+    /// holds a player returned by a configured lookup.
+    pub(super) fn resolve_sink<'c>(&self, call: &'c FunctionCall) -> Option<SinkCall<'c>> {
+        let target = call_target(call)?;
+        if self.is_definitely_rebound_target(&target) {
+            return None;
+        }
+        let arguments = call_arguments(call);
+        if let Some(sink) = self.policy.sink(&target) {
+            if self.is_shadowed_root(&target) {
+                return None;
+            }
+            return Some(SinkCall::new(
+                sink.kind,
+                sink.verifies_sale_removal,
+                &sink.arguments,
+                &arguments,
+                None,
+            ));
+        }
+        let (receiver, method) = self.policy.player_method(&target)?;
+        if self.is_local_path(receiver) && !self.is_player_receiver(receiver) {
+            return None;
+        }
+        Some(SinkCall::new(
+            method.kind,
+            method.verifies_sale_removal,
+            &method.arguments,
+            &arguments,
+            Some(receiver),
+        ))
+    }
+
+    pub(super) fn is_player_receiver(&self, name: &str) -> bool {
+        self.facts.get(name) == Some(&ValueFact::ServerPlayer)
+    }
+
+    /// Whether the affected player is the client that triggered the event.
+    pub(super) fn recipient_is_source(&self, recipient: &Recipient) -> bool {
+        match recipient {
+            Recipient::Argument(expression) => self.fact(expression) == ValueFact::TrustedSource,
+            Recipient::Receiver(name) => self.guards.shop_player.as_deref() == Some(name.as_str()),
+            Recipient::Unspecified => false,
+        }
+    }
+
+    /// Whether the client chose the affected player.
+    pub(super) fn recipient_is_client_controlled(&self, recipient: &Recipient) -> bool {
+        match recipient {
+            Recipient::Argument(expression) => self.fact(expression).is_client_controlled(),
+            Recipient::Receiver(name) => self
+                .facts
+                .get(name)
+                .is_some_and(|fact| fact.is_client_controlled()),
+            Recipient::Unspecified => false,
         }
     }
 
@@ -71,124 +186,19 @@ impl FlowVisitor<'_> {
         let Some(target) = call_target(call) else {
             return;
         };
-        if self.is_shadowed_root(&target) || self.is_definitely_rebound_target(&target) {
-            return;
-        }
-        let arguments = call_arguments(call);
-        let sink_kind = self
-            .policy
-            .sink(&target)
-            .map(|sink| sink.kind)
-            .or_else(|| player_method_kind(&target));
-
-        if matches!(sink_kind, Some(SinkKind::MoneyAdd | SinkKind::MoneyRemove)) {
-            let value_severity = if sink_kind == Some(SinkKind::MoneyRemove) {
-                Severity::High
-            } else {
-                Severity::Critical
-            };
-            let (recipient, value) = if arguments.len() >= 3 {
-                (0, 2)
-            } else {
-                (usize::MAX, 1)
-            };
-            self.report_client_argument(
-                call,
-                &arguments,
-                value,
-                value_severity,
-                "client-value-to-sink",
-                "Client-controlled value reaches a money operation.",
-            );
-            self.report_bounded_client_argument(
-                call,
-                &arguments,
-                value,
-                "A range-limited client value reaches a money operation.",
-            );
-            if recipient != usize::MAX {
-                self.report_client_argument(
-                    call,
-                    &arguments,
-                    recipient,
-                    Severity::High,
-                    "client-identity",
-                    "Client-controlled identity reaches a money operation.",
-                );
-            }
-            if sink_kind == Some(SinkKind::MoneyAdd)
-                && !arguments.get(value).is_some_and(|argument| {
-                    self.fact(argument).is_client_controlled()
-                        || self.fact(argument).is_bounded_client_value()
-                })
-                && (recipient == usize::MAX
-                    || !arguments
-                        .get(recipient)
-                        .is_some_and(|argument| self.fact(argument).is_client_controlled()))
-            {
-                self.report_reward_or_bad_guard(
-                    call,
-                    arguments.get(value).copied(),
-                    arguments.get(recipient).copied(),
-                );
-            }
-            return;
-        }
-
-        if matches!(
-            sink_kind,
-            Some(SinkKind::InventoryAdd | SinkKind::InventoryRemove)
-        ) {
-            let paid_catalog_item = sink_kind == Some(SinkKind::InventoryAdd)
-                && arguments.get(1).is_some_and(|item| {
-                    matches!(item, Expression::Var(Var::Name(name))
-                        if self.guards.paid_item.as_deref() == Some(name.token().to_string().as_str()))
-                        && arguments.first().is_some_and(|recipient| self.fact(recipient) == ValueFact::TrustedSource)
-                        && arguments.get(2).is_some_and(|amount| is_single_item(amount))
-                });
-            if sink_kind == Some(SinkKind::InventoryAdd) && !paid_catalog_item {
-                self.report_client_argument(
-                    call,
-                    &arguments,
-                    1,
-                    Severity::Critical,
-                    "client-value-to-sink",
-                    "Client-controlled item reaches an inventory operation.",
-                );
-            }
-            self.report_client_argument(
-                call,
-                &arguments,
-                2,
-                Severity::Critical,
-                "client-value-to-sink",
-                "Client-controlled amount reaches an inventory operation.",
-            );
-            self.report_client_argument(
-                call,
-                &arguments,
-                0,
-                Severity::High,
-                "client-identity",
-                "Client-controlled identity reaches an inventory operation.",
-            );
-            if sink_kind == Some(SinkKind::InventoryAdd)
-                && !arguments
-                    .iter()
-                    .take(3)
-                    .any(|argument| self.fact(argument).is_client_controlled())
-            {
-                self.report_protected_inventory_operation(call, &arguments);
-            }
-            if sink_kind == Some(SinkKind::InventoryAdd) {
-                if paid_catalog_item {
-                    self.guards.paid_item = None;
-                } else if self.paid_fixed_grant(&arguments) {
-                    self.guards.paid_fixed_item = false;
+        if let Some(sink) = self.resolve_sink(call) {
+            match sink.kind {
+                SinkKind::MoneyAdd | SinkKind::MoneyRemove => self.inspect_money_sink(call, &sink),
+                SinkKind::InventoryAdd | SinkKind::InventoryRemove => {
+                    self.inspect_inventory_sink(call, &sink)
                 }
             }
             return;
         }
+        if self.is_shadowed_root(&target) || self.is_definitely_rebound_target(&target) {
+            return;
+        }
+        let arguments = call_arguments(call);
 
         if target == "DropPlayer" && !self.guards.authorization {
             let severity = if self.guards.client_controlled
@@ -265,18 +275,111 @@ impl FlowVisitor<'_> {
         }
     }
 
+    fn inspect_money_sink(&mut self, call: &FunctionCall, sink: &SinkCall) {
+        let value_severity = if sink.kind == SinkKind::MoneyRemove {
+            Severity::High
+        } else {
+            Severity::Critical
+        };
+        self.report_client_value(
+            call,
+            sink.amount,
+            value_severity,
+            "client-value-to-sink",
+            "Client-controlled value reaches a money operation.",
+        );
+        self.report_bounded_client_value(
+            call,
+            sink.amount,
+            "A range-limited client value reaches a money operation.",
+        );
+        let client_recipient = self.recipient_is_client_controlled(&sink.recipient);
+        if client_recipient {
+            self.report(
+                call,
+                Severity::High,
+                "client-identity",
+                "Client-controlled identity reaches a money operation.",
+            );
+        }
+        if sink.kind == SinkKind::MoneyAdd
+            && !sink.amount.is_some_and(|amount| {
+                self.fact(amount).is_client_controlled()
+                    || self.fact(amount).is_bounded_client_value()
+            })
+            && !client_recipient
+        {
+            let recipient_is_source = self.recipient_is_source(&sink.recipient);
+            self.report_reward_or_bad_guard(call, sink.amount, recipient_is_source);
+        }
+    }
+
+    fn inspect_inventory_sink(&mut self, call: &FunctionCall, sink: &SinkCall) {
+        let paid_catalog_item =
+            sink.kind == SinkKind::InventoryAdd && self.paid_catalog_grant(sink);
+        if sink.kind == SinkKind::InventoryAdd && !paid_catalog_item {
+            self.report_client_value(
+                call,
+                sink.item,
+                Severity::Critical,
+                "client-value-to-sink",
+                "Client-controlled item reaches an inventory operation.",
+            );
+        }
+        self.report_client_value(
+            call,
+            sink.amount,
+            Severity::Critical,
+            "client-value-to-sink",
+            "Client-controlled amount reaches an inventory operation.",
+        );
+        let client_recipient = self.recipient_is_client_controlled(&sink.recipient);
+        if client_recipient {
+            self.report(
+                call,
+                Severity::High,
+                "client-identity",
+                "Client-controlled identity reaches an inventory operation.",
+            );
+        }
+        if sink.kind == SinkKind::InventoryAdd
+            && !client_recipient
+            && ![sink.item, sink.amount]
+                .into_iter()
+                .flatten()
+                .any(|argument| self.fact(argument).is_client_controlled())
+        {
+            self.report_protected_inventory_operation(call, sink);
+        }
+        if sink.kind == SinkKind::InventoryAdd {
+            if paid_catalog_item {
+                self.guards.paid_item = None;
+            } else if self.paid_fixed_grant(sink) {
+                self.guards.paid_fixed_item = false;
+            }
+        }
+    }
+
+    /// A single unit of the paid catalog item granted to the paying client.
+    fn paid_catalog_grant(&self, sink: &SinkCall) -> bool {
+        sink.item.is_some_and(|item| {
+            matches!(item, Expression::Var(Var::Name(name))
+                if self.guards.paid_item.as_deref() == Some(name.token().to_string().as_str()))
+        }) && self.recipient_is_source(&sink.recipient)
+            && sink.amount.is_some_and(is_single_item)
+    }
+
     pub(super) fn report_reward_or_bad_guard(
         &mut self,
         call: &FunctionCall,
         amount: Option<&Expression>,
-        recipient: Option<&Expression>,
+        recipient_is_source: bool,
     ) {
         let sold_price_matches = amount.is_some_and(|amount| {
             matches!(amount, Expression::Var(Var::Name(name))
                 if self.guards.sold_price.as_deref() == Some(name.token().to_string().as_str()))
         });
-        let verified_sale = sold_price_matches
-            && recipient.is_some_and(|recipient| self.fact(recipient) == ValueFact::TrustedSource);
+        let verified_sale = sold_price_matches && recipient_is_source;
         if sold_price_matches {
             self.guards.sold_price = None;
         }
@@ -319,16 +422,13 @@ impl FlowVisitor<'_> {
         }
     }
 
-    pub(super) fn report_protected_inventory_operation(
-        &mut self,
-        call: &FunctionCall,
-        arguments: &[&Expression],
-    ) {
-        let item = arguments.get(1).copied();
-        let is_weapon = item.is_some_and(|item| item.to_string().contains("weapon_"));
+    fn report_protected_inventory_operation(&mut self, call: &FunctionCall, sink: &SinkCall) {
+        let is_weapon = sink
+            .item
+            .is_some_and(|item| item.to_string().contains("weapon_"));
         if self.guards.client_controlled
             && !self.guards.authorization
-            && !self.paid_fixed_grant(arguments)
+            && !self.paid_fixed_grant(sink)
         {
             self.report(
                 call,
@@ -336,7 +436,7 @@ impl FlowVisitor<'_> {
                 "guard-on-client-data",
                 "A client-controlled condition is used as the only guard for a protected inventory operation.",
             );
-        } else if is_weapon && !self.guards.authorization && !self.paid_fixed_grant(arguments) {
+        } else if is_weapon && !self.guards.authorization && !self.paid_fixed_grant(sink) {
             self.report(
                 call,
                 Severity::Medium,
@@ -346,34 +446,18 @@ impl FlowVisitor<'_> {
         }
     }
 
-    pub(super) fn paid_fixed_grant(&self, arguments: &[&Expression]) -> bool {
+    /// A single unit of a fixed item granted to the client after a checked
+    /// payment of a fixed price.
+    fn paid_fixed_grant(&self, sink: &SinkCall) -> bool {
         self.guards.paid_fixed_item
-            && arguments
-                .get(1)
+            && sink
+                .item
                 .is_some_and(|item| matches!(item, Expression::String(_)))
-            && arguments
-                .first()
-                .is_some_and(|recipient| self.fact(recipient) == ValueFact::TrustedSource)
-            && arguments
-                .get(2)
-                .is_some_and(|amount| is_single_item(amount))
+            && self.recipient_is_source(&sink.recipient)
+            && sink.amount.is_some_and(is_single_item)
     }
 }
 
 pub(super) fn is_single_item(expression: &Expression) -> bool {
     static_number(expression) == Some(1.0)
-}
-
-fn player_method_kind(target: &str) -> Option<SinkKind> {
-    if target.ends_with(".Functions.AddMoney") {
-        Some(SinkKind::MoneyAdd)
-    } else if target.ends_with(".Functions.RemoveMoney") {
-        Some(SinkKind::MoneyRemove)
-    } else if target.ends_with(".Functions.AddItem") {
-        Some(SinkKind::InventoryAdd)
-    } else if target.ends_with(".Functions.RemoveItem") {
-        Some(SinkKind::InventoryRemove)
-    } else {
-        None
-    }
 }

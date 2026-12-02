@@ -342,15 +342,10 @@ impl<'a> FlowVisitor<'a> {
 
     fn is_shadowed_root(&self, target: &str) -> bool {
         let root = target.split('.').next().unwrap_or(target);
-        if self.facts.get(root) == Some(&ValueFact::ServerPlayer)
-            && target
-                .strip_prefix(&format!("{root}.Functions."))
-                .is_some_and(|method| {
-                    matches!(
-                        method,
-                        "AddMoney" | "RemoveMoney" | "AddItem" | "RemoveItem"
-                    )
-                })
+        if self
+            .policy
+            .player_method(target)
+            .is_some_and(|(receiver, _)| self.is_player_receiver(receiver))
         {
             return false;
         }

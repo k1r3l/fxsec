@@ -19,6 +19,7 @@ pub struct Policy {
     callbacks: Vec<CallbackSpec>,
     player_lookups: Vec<String>,
     sinks: Vec<SinkSpec>,
+    player_methods: Vec<PlayerMethodSpec>,
 }
 
 impl Default for Policy {
@@ -29,6 +30,7 @@ impl Default for Policy {
             callbacks: Vec::new(),
             player_lookups: Vec::new(),
             sinks: Vec::new(),
+            player_methods: Vec::new(),
         };
         for contents in [
             include_str!("../policies/ox_lib.json"),
@@ -97,8 +99,91 @@ pub enum CallbackSignature {
 pub struct SinkSpec {
     pub target: String,
     pub kind: SinkKind,
+    pub arguments: SinkArguments,
     #[serde(default)]
     pub verifies_sale_removal: bool,
+}
+
+/// A sensitive method called on a player object returned by a configured
+/// player lookup, such as `Player.Functions.AddMoney`. The receiver is the
+/// affected player, so `arguments` cannot declare a recipient.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PlayerMethodSpec {
+    pub method: String,
+    pub kind: SinkKind,
+    pub arguments: SinkArguments,
+    #[serde(default)]
+    pub verifies_sale_removal: bool,
+}
+
+/// One-based Lua argument positions of the values a sink consumes.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SinkArguments {
+    recipient: Option<usize>,
+    account: Option<usize>,
+    amount: Option<usize>,
+    item: Option<usize>,
+}
+
+const MAX_ARGUMENT_POSITION: usize = 16;
+
+impl SinkArguments {
+    /// Zero-based index of the affected player's identity.
+    pub fn recipient(&self) -> Option<usize> {
+        self.recipient.map(|position| position - 1)
+    }
+    /// Zero-based index of the account or money type.
+    pub fn account(&self) -> Option<usize> {
+        self.account.map(|position| position - 1)
+    }
+    /// Zero-based index of the money amount or item count.
+    pub fn amount(&self) -> Option<usize> {
+        self.amount.map(|position| position - 1)
+    }
+    /// Zero-based index of the item name.
+    pub fn item(&self) -> Option<usize> {
+        self.item.map(|position| position - 1)
+    }
+
+    fn validate(&self, kind: SinkKind, allows_recipient: bool) -> Result<(), &'static str> {
+        let positions = [self.recipient, self.account, self.amount, self.item]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+        if positions
+            .iter()
+            .any(|position| !(1..=MAX_ARGUMENT_POSITION).contains(position))
+        {
+            return Err("argument positions must be between 1 and 16");
+        }
+        if positions.iter().collect::<HashSet<_>>().len() != positions.len() {
+            return Err("argument positions must be distinct");
+        }
+        if !allows_recipient && self.recipient.is_some() {
+            return Err("player methods act on their receiver and cannot declare a recipient");
+        }
+        match kind {
+            SinkKind::MoneyAdd | SinkKind::MoneyRemove => {
+                if self.amount.is_none() {
+                    return Err("money sinks must declare an amount argument");
+                }
+                if self.item.is_some() {
+                    return Err("money sinks cannot declare an item argument");
+                }
+            }
+            SinkKind::InventoryAdd | SinkKind::InventoryRemove => {
+                if self.item.is_none() {
+                    return Err("inventory sinks must declare an item argument");
+                }
+                if self.account.is_some() {
+                    return Err("inventory sinks cannot declare an account argument");
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
@@ -120,6 +205,8 @@ struct FrameworkDocument {
     player_lookups: Vec<String>,
     #[serde(default)]
     sinks: Vec<SinkSpec>,
+    #[serde(default)]
+    player_methods: Vec<PlayerMethodSpec>,
 }
 
 #[derive(Deserialize)]
@@ -193,10 +280,17 @@ impl Policy {
             .frameworks
             .iter()
             .map(|framework| {
-                framework.callbacks.len() + framework.player_lookups.len() + framework.sinks.len()
+                framework.callbacks.len()
+                    + framework.player_lookups.len()
+                    + framework.sinks.len()
+                    + framework.player_methods.len()
             })
             .sum::<usize>();
-        if self.callbacks.len() + self.player_lookups.len() + self.sinks.len() + added_contracts
+        if self.callbacks.len()
+            + self.player_lookups.len()
+            + self.sinks.len()
+            + self.player_methods.len()
+            + added_contracts
             > MAX_FRAMEWORK_CONTRACTS
         {
             bail!("policy has more than {MAX_FRAMEWORK_CONTRACTS} framework contracts");
@@ -247,6 +341,7 @@ impl Policy {
         let mut callbacks = self.callbacks.clone();
         let mut player_lookups = self.player_lookups.clone();
         let mut sinks = self.sinks.clone();
+        let mut player_methods = self.player_methods.clone();
         for framework in document.frameworks {
             if !valid_resource(&framework.id) {
                 bail!("invalid framework id `{}`", framework.id);
@@ -280,12 +375,38 @@ impl Policy {
                 {
                     bail!("invalid sink contract `{}`", sink.target);
                 }
+                if let Err(reason) = sink.arguments.validate(sink.kind, true) {
+                    bail!("invalid sink contract `{}`: {reason}", sink.target);
+                }
                 if let Some(previous) = sinks.iter().find(|known| known.target == sink.target) {
                     if previous != &sink {
                         bail!("conflicting sink contract `{}`", sink.target);
                     }
                 } else {
                     sinks.push(sink);
+                }
+            }
+            for method in framework.player_methods {
+                if !valid_method(&method.method)
+                    || (method.verifies_sale_removal && method.kind != SinkKind::InventoryRemove)
+                {
+                    bail!("invalid player method contract `{}`", method.method);
+                }
+                if let Err(reason) = method.arguments.validate(method.kind, false) {
+                    bail!(
+                        "invalid player method contract `{}`: {reason}",
+                        method.method
+                    );
+                }
+                if let Some(previous) = player_methods
+                    .iter()
+                    .find(|known| known.method == method.method)
+                {
+                    if previous != &method {
+                        bail!("conflicting player method contract `{}`", method.method);
+                    }
+                } else {
+                    player_methods.push(method);
                 }
             }
         }
@@ -305,6 +426,7 @@ impl Policy {
         self.callbacks = callbacks;
         self.player_lookups = player_lookups;
         self.sinks = sinks;
+        self.player_methods = player_methods;
         Ok(())
     }
 
@@ -323,6 +445,28 @@ impl Policy {
     pub fn sink(&self, target: &str) -> Option<&SinkSpec> {
         self.sinks.iter().find(|known| known.target == target)
     }
+    /// Resolves a `receiver.method` call target, where the method is the
+    /// longest configured path that ends the target and the receiver is the
+    /// non-empty path before it.
+    pub fn player_method<'t>(&self, target: &'t str) -> Option<(&'t str, &PlayerMethodSpec)> {
+        self.player_methods
+            .iter()
+            .filter_map(|known| {
+                let receiver = target.strip_suffix(&known.method)?.strip_suffix('.')?;
+                (!receiver.is_empty()).then_some((receiver, known))
+            })
+            .max_by_key(|(_, known)| known.method.len())
+    }
+}
+
+fn valid_method(value: &str) -> bool {
+    value.split('.').all(|part| {
+        let mut bytes = part.bytes();
+        bytes
+            .next()
+            .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+            && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    })
 }
 
 fn valid_exclusion(value: &str) -> Result<PathBuf> {
@@ -428,8 +572,8 @@ mod tests {
     #[test]
     fn combines_framework_sections_and_rejects_conflicting_contracts() {
         let callbacks = r#"{"version":2,"frameworks":[{"id":"mi_core","callbacks":[{"target":"MyCore.RegisterCallback","signature":"source_payload"}]}]}"#;
-        let sinks = r#"{"version":2,"frameworks":[{"id":"mi_core","sinks":[{"target":"MyCore.GiveItem","kind":"inventory_add"}]}]}"#;
-        let combined = Policy::parse(r#"{"version":2,"frameworks":[{"id":"mi_core","callbacks":[{"target":"MyCore.RegisterCallback","signature":"source_payload"}],"sinks":[{"target":"MyCore.GiveItem","kind":"inventory_add"}]}]}"#).unwrap();
+        let sinks = r#"{"version":2,"frameworks":[{"id":"mi_core","sinks":[{"target":"MyCore.GiveItem","kind":"inventory_add","arguments":{"recipient":1,"item":2,"amount":3}}]}]}"#;
+        let combined = Policy::parse(r#"{"version":2,"frameworks":[{"id":"mi_core","callbacks":[{"target":"MyCore.RegisterCallback","signature":"source_payload"}],"sinks":[{"target":"MyCore.GiveItem","kind":"inventory_add","arguments":{"recipient":1,"item":2,"amount":3}}]}]}"#).unwrap();
         let split = Policy::from_arguments(&[callbacks.into(), sinks.into()]).unwrap();
         assert_eq!(combined.callbacks(), split.callbacks());
         assert_eq!(
@@ -439,10 +583,64 @@ mod tests {
 
         let conflicting = r#"{"version":2,"frameworks":[{"id":"mi_core","callbacks":[{"target":"MyCore.RegisterCallback","signature":"source_reply_payload"}]}]}"#;
         assert!(Policy::from_arguments(&[callbacks.into(), conflicting.into()]).is_err());
-        let wrong_sale = r#"{"version":2,"frameworks":[{"id":"mi_core","sinks":[{"target":"MyCore.GiveItem","kind":"inventory_add","verifies_sale_removal":true}]}]}"#;
+        let wrong_sale = r#"{"version":2,"frameworks":[{"id":"mi_core","sinks":[{"target":"MyCore.GiveItem","kind":"inventory_add","arguments":{"recipient":1,"item":2,"amount":3},"verifies_sale_removal":true}]}]}"#;
         assert!(Policy::parse(wrong_sale).is_err());
         let conflicting_role = r#"{"version":2,"frameworks":[{"id":"mi_core","player_lookups":["MyCore.RegisterCallback"]}]}"#;
         assert!(Policy::from_arguments(&[callbacks.into(), conflicting_role.into()]).is_err());
+    }
+
+    #[test]
+    fn validates_declared_sink_argument_roles() {
+        let accepted = Policy::parse(r#"{"version":2,"frameworks":[{"id":"mi_core","sinks":[{"target":"MyCore.Pay","kind":"money_add","arguments":{"recipient":1,"account":2,"amount":3}}],"player_methods":[{"method":"Functions.Give","kind":"inventory_add","arguments":{"item":1,"amount":2}}]}]}"#).unwrap();
+        let sink = accepted.sink("MyCore.Pay").unwrap();
+        assert_eq!(sink.arguments.recipient(), Some(0));
+        assert_eq!(sink.arguments.account(), Some(1));
+        assert_eq!(sink.arguments.amount(), Some(2));
+        assert_eq!(sink.arguments.item(), None);
+
+        for json in [
+            // `arguments` is required.
+            r#"{"version":2,"frameworks":[{"id":"mi_core","sinks":[{"target":"MyCore.Pay","kind":"money_add"}]}]}"#,
+            // Money needs an amount and cannot take an item.
+            r#"{"version":2,"frameworks":[{"id":"mi_core","sinks":[{"target":"MyCore.Pay","kind":"money_add","arguments":{"recipient":1}}]}]}"#,
+            r#"{"version":2,"frameworks":[{"id":"mi_core","sinks":[{"target":"MyCore.Pay","kind":"money_add","arguments":{"amount":1,"item":2}}]}]}"#,
+            // Inventory needs an item and cannot take an account.
+            r#"{"version":2,"frameworks":[{"id":"mi_core","sinks":[{"target":"MyCore.Give","kind":"inventory_add","arguments":{"amount":1}}]}]}"#,
+            r#"{"version":2,"frameworks":[{"id":"mi_core","sinks":[{"target":"MyCore.Give","kind":"inventory_add","arguments":{"item":1,"account":2}}]}]}"#,
+            // Positions are one-based, bounded, and distinct.
+            r#"{"version":2,"frameworks":[{"id":"mi_core","sinks":[{"target":"MyCore.Pay","kind":"money_add","arguments":{"amount":0}}]}]}"#,
+            r#"{"version":2,"frameworks":[{"id":"mi_core","sinks":[{"target":"MyCore.Pay","kind":"money_add","arguments":{"amount":17}}]}]}"#,
+            r#"{"version":2,"frameworks":[{"id":"mi_core","sinks":[{"target":"MyCore.Pay","kind":"money_add","arguments":{"recipient":1,"amount":1}}]}]}"#,
+            r#"{"version":2,"frameworks":[{"id":"mi_core","sinks":[{"target":"MyCore.Pay","kind":"money_add","arguments":{"amount":1,"extra":2}}]}]}"#,
+            // Player methods act on their receiver.
+            r#"{"version":2,"frameworks":[{"id":"mi_core","player_methods":[{"method":"Functions.Pay","kind":"money_add","arguments":{"recipient":1,"amount":2}}]}]}"#,
+            r#"{"version":2,"frameworks":[{"id":"mi_core","player_methods":[{"method":"Functions..Pay","kind":"money_add","arguments":{"amount":1}}]}]}"#,
+            r#"{"version":2,"frameworks":[{"id":"mi_core","player_methods":[{"method":"Functions.Give","kind":"inventory_add","arguments":{"item":1},"verifies_sale_removal":true}]}]}"#,
+        ] {
+            assert!(Policy::parse(json).is_err(), "accepted {json}");
+        }
+
+        let first = r#"{"version":2,"frameworks":[{"id":"a","player_methods":[{"method":"Functions.Pay","kind":"money_add","arguments":{"account":1,"amount":2}}]}]}"#;
+        let same = r#"{"version":2,"frameworks":[{"id":"b","player_methods":[{"method":"Functions.Pay","kind":"money_add","arguments":{"account":1,"amount":2}}]}]}"#;
+        let moved = r#"{"version":2,"frameworks":[{"id":"b","player_methods":[{"method":"Functions.Pay","kind":"money_add","arguments":{"amount":1}}]}]}"#;
+        assert!(Policy::from_arguments(&[first.into(), same.into()]).is_ok());
+        assert!(Policy::from_arguments(&[first.into(), moved.into()]).is_err());
+    }
+
+    #[test]
+    fn resolves_player_methods_by_their_longest_suffix() {
+        let policy = Policy::parse(r#"{"version":2,"frameworks":[{"id":"mi_core","player_methods":[{"method":"pay","kind":"money_add","arguments":{"amount":1}},{"method":"wallet.pay","kind":"money_remove","arguments":{"amount":1}}]}]}"#).unwrap();
+        let (receiver, method) = policy.player_method("player.wallet.pay").unwrap();
+        assert_eq!((receiver, method.method.as_str()), ("player", "wallet.pay"));
+        let (receiver, method) = policy.player_method("player.pay").unwrap();
+        assert_eq!((receiver, method.method.as_str()), ("player", "pay"));
+        assert!(policy.player_method("pay").is_none());
+        assert!(policy.player_method("player.repay").is_none());
+        assert!(
+            Policy::default()
+                .player_method("Player.Functions.AddMoney")
+                .is_some()
+        );
     }
 
     #[test]
