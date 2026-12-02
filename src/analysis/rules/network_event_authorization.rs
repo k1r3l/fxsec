@@ -154,6 +154,71 @@ mod tests {
     }
 
     #[test]
+    fn core_object_factories_keep_framework_callbacks_recognized() {
+        let handlers = |source: &str| {
+            let resource = resource_with_source("server/events.lua", source, ExecutionSide::Server);
+            super::model::EventModel::from_resource_with_policy(&resource, &Policy::default())
+                .handlers()
+                .len()
+        };
+        let callback = "Functions.CreateCallback('cb', function(source, cb, item) end)";
+        for registered in [
+            format!("local QBCore = exports['qb-core']:GetCoreObject()\nQBCore.{callback}"),
+            format!("QBCore = exports['qb-core']:GetCoreObject()\nQBCore.{callback}"),
+            format!("local Core = exports['qb-core']:GetCoreObject()\nCore.{callback}"),
+            format!("local QBCore = exports['qb-core'].GetCoreObject()\nQBCore.{callback}"),
+            format!(
+                "local key = 'qb-core'\nlocal QBCore = exports[key]:GetCoreObject()\nQBCore.{callback}"
+            ),
+            format!("local QBCore = QBCore\nQBCore.{callback}"),
+        ] {
+            assert_eq!(
+                handlers(&registered),
+                1,
+                "missed registration: {registered}"
+            );
+        }
+        for unregistered in [
+            // Another resource's factory, or an unrelated call, is not the core object.
+            format!("local QBCore = exports['qb-other']:GetCoreObject()\nQBCore.{callback}"),
+            format!("local QBCore = GetCoreObject()\nQBCore.{callback}"),
+            // Indexing the result yields a different value.
+            format!("local QBCore = exports['qb-core']:GetCoreObject().Shared\nQBCore.{callback}"),
+            // A shadowed `exports` is not the native export table.
+            format!(
+                "local exports = {{}}\nlocal QBCore = exports['qb-core']:GetCoreObject()\nQBCore.{callback}"
+            ),
+            // Replacing the callback field through the alias replaces the native.
+            format!(
+                "local QBCore = exports['qb-core']:GetCoreObject()\nQBCore.Functions.CreateCallback = function() end\nQBCore.{callback}"
+            ),
+            format!(
+                "local QBCore = exports['qb-core']:GetCoreObject()\nQBCore = {{}}\nQBCore.{callback}"
+            ),
+        ] {
+            assert_eq!(
+                handlers(&unregistered),
+                0,
+                "modeled a fake registration: {unregistered}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_core_object_contracts() {
+        for json in [
+            r#"{"version":2,"frameworks":[{"id":"x","core_objects":[{"factory":"GetCoreObject","root":"X"}]}]}"#,
+            r#"{"version":2,"frameworks":[{"id":"x","core_objects":[{"factory":"exports.x..Get","root":"X"}]}]}"#,
+            r#"{"version":2,"frameworks":[{"id":"x","core_objects":[{"factory":"exports.x.Get","root":"X.Y"}]}]}"#,
+            r#"{"version":2,"frameworks":[{"id":"x","core_objects":[{"factory":"exports.x.Get","root":""}]}]}"#,
+            r#"{"version":2,"frameworks":[{"id":"x","core_objects":[{"factory":"exports.qb-core.GetCoreObject","root":"Other"}]}]}"#,
+        ] {
+            assert!(Policy::parse(json).is_err(), "accepted {json}");
+        }
+        assert!(Policy::parse(r#"{"version":2,"frameworks":[{"id":"x","core_objects":[{"factory":"exports.my-core.GetObject","root":"MyCore"}]}]}"#).is_ok());
+    }
+
+    #[test]
     fn custom_player_methods_use_declared_argument_roles() {
         let policy = Policy::parse(r#"{"version":2,"frameworks":[{"id":"mi_core","player_lookups":["MyCore.GetPlayer"],"player_methods":[{"method":"wallet.deposit","kind":"money_add","arguments":{"amount":2}},{"method":"bag.put","kind":"inventory_add","arguments":{"item":2,"amount":1}}]}]}"#).unwrap();
         let findings_for = |source: &str| {

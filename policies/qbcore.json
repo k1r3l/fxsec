@@ -3,9 +3,13 @@
   "frameworks": [
     {
       "id": "qbcore",
+      "core_objects": [
+        { "factory": "exports.qb-core.GetCoreObject", "root": "QBCore" }
+      ],
       "callbacks": [
         { "target": "QBCore.Functions.CreateCallback", "signature": "source_reply_payload" }
       ],
+      "player_lookups": ["QBCore.Functions.GetPlayer", "QBCore.Functions.GetPlayerByCitizenId"],
       "player_methods": [
         { "method": "Functions.AddMoney", "kind": "money_add", "arguments": { "account": 1, "amount": 2 } },
         { "method": "Functions.RemoveMoney", "kind": "money_remove", "arguments": { "account": 1, "amount": 2 } },

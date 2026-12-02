@@ -16,7 +16,7 @@ use crate::analysis::{
     SourceFile,
     lua::{call_arguments, call_string_argument, constant_string},
 };
-use crate::policy::CallbackSpec;
+use crate::policy::{CallbackSpec, CoreObjectSpec};
 
 use super::registration::{
     HandlerSignature, NATIVE_FIELD_PATHS, NATIVE_ROOTS, NETWORK_REGISTRATION_TARGETS,
@@ -70,6 +70,7 @@ pub(super) enum Registration {
 #[derive(Default)]
 pub(super) struct EventCollector {
     callbacks: Vec<CallbackSpec>,
+    core_objects: Vec<CoreObjectSpec>,
     callback_roots: Vec<String>,
     callback_field_paths: Vec<String>,
     path: PathBuf,
@@ -227,7 +228,10 @@ fn merge_bindings<'a>(
 }
 
 impl EventCollector {
-    pub(super) fn with_callbacks(callbacks: &[CallbackSpec]) -> Self {
+    pub(super) fn with_contracts(
+        callbacks: &[CallbackSpec],
+        core_objects: &[CoreObjectSpec],
+    ) -> Self {
         let mut roots = HashSet::new();
         let mut paths = HashSet::new();
         for callback in callbacks {
@@ -249,6 +253,7 @@ impl EventCollector {
         paths.sort();
         Self {
             callbacks: callbacks.to_vec(),
+            core_objects: core_objects.to_vec(),
             callback_roots: roots,
             callback_field_paths: paths,
             ..Self::default()
@@ -420,6 +425,11 @@ impl EventCollector {
                 captured_scope_ids: self.scope_ids.clone(),
                 captured_scopes: self.scopes.clone(),
             });
+        }
+        if let Expression::FunctionCall(call) = expression
+            && let Some(root) = self.core_object_root(call)
+        {
+            return Binding::TableAlias(root);
         }
         let Some(target) = static_value_target(expression, &|key| self.static_field_key(key))
         else {
@@ -638,8 +648,33 @@ impl EventCollector {
 
     fn native_target_is_unshadowed(&self, target: &str) -> bool {
         let root = target.split('.').next().unwrap_or(target);
-        self.resolve(root).is_none()
+        self.root_holds_native(root)
             && !field_invalidates_target(&self.invalidated_native_fields, target)
+    }
+
+    /// Whether a name still refers to the native table of the same name: it
+    /// is not bound, or it is bound to an alias of that same table, as in
+    /// `local QBCore = exports['qb-core']:GetCoreObject()`.
+    fn root_holds_native(&self, root: &str) -> bool {
+        match self.resolve(root) {
+            None => true,
+            Some(Binding::TableAlias(table)) => table == root,
+            Some(_) => false,
+        }
+    }
+
+    /// The framework root returned by a call to a configured core object
+    /// factory, when the call is not followed by further indexing.
+    fn core_object_root(&self, call: &FunctionCall) -> Option<String> {
+        let target = factory_call_target(call, &|key| self.static_field_key(key))?;
+        let root = target.split('.').next()?;
+        if self.resolve(root).is_some() {
+            return None;
+        }
+        self.core_objects
+            .iter()
+            .find(|core| core.factory == target)
+            .map(|core| core.root.clone())
     }
 
     fn canonical_native_target(&self, target: &str) -> Option<String> {
@@ -663,10 +698,7 @@ impl EventCollector {
             self.assign(target, Binding::Unknown);
             return;
         }
-        if self
-            .resolve(target.split('.').next().unwrap_or(&target))
-            .is_some()
-        {
+        if !self.root_holds_native(target.split('.').next().unwrap_or(&target)) {
             return;
         }
         let is_known_target = NETWORK_REGISTRATION_TARGETS.iter().any(|known_target| {
@@ -854,6 +886,40 @@ fn static_value_target(
     };
     let (target, dynamic) = variable_write_target(variable, static_key)?;
     (!dynamic).then_some(target)
+}
+
+/// The dotted target of a call that ends the expression, including the
+/// method name of a `:` call and static bracket keys.
+fn factory_call_target(
+    call: &FunctionCall,
+    static_key: &impl Fn(&Expression) -> Option<String>,
+) -> Option<String> {
+    let Prefix::Name(name) = call.prefix() else {
+        return None;
+    };
+    let mut target = name.token().to_string();
+    let mut suffixes = call.suffixes().peekable();
+    while let Some(suffix) = suffixes.next() {
+        let last = suffixes.peek().is_none();
+        match suffix {
+            Suffix::Index(full_moon::ast::Index::Dot { name, .. }) => {
+                target.push('.');
+                target.push_str(&name.token().to_string());
+            }
+            Suffix::Index(full_moon::ast::Index::Brackets { expression, .. }) => {
+                target.push('.');
+                target.push_str(&static_key(expression)?);
+            }
+            Suffix::Call(full_moon::ast::Call::AnonymousCall(_)) if last => return Some(target),
+            Suffix::Call(full_moon::ast::Call::MethodCall(method)) if last => {
+                target.push('.');
+                target.push_str(&method.name().token().to_string());
+                return Some(target);
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 fn event_call_target(

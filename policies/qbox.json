@@ -3,7 +3,7 @@
   "frameworks": [
     {
       "id": "qbox",
-      "player_lookups": ["exports.qbx_core.GetPlayer"],
+      "player_lookups": ["exports.qbx_core.GetPlayer", "exports.qbx_core.GetPlayerByCitizenId"],
       "sinks": [
         {
           "target": "exports.qbx_core.AddMoney",

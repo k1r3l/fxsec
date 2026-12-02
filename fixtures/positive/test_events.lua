@@ -907,5 +907,37 @@ do
   end)
 end
 
+-- @case id=E10.05 class=10 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- The standard QBCore core object local keeps callback registration visible.
+do
+  local QBCore = exports['qb-core']:GetCoreObject()
+  QBCore.Functions.CreateCallback('sast:E10.05:give', function(source, cb, item, count)
+    local player = QBCore.Functions.GetPlayer(source)
+    player.Functions.AddItem(item, count)
+    cb(true)
+  end)
+end
+
+-- @case id=E10.06 class=10 expect=clean rule=client-value-to-sink strict=yes
+-- Another resource's GetCoreObject is not the QBCore object.
+do
+  local QBCore = exports['sast-other']:GetCoreObject()
+  QBCore.Functions.CreateCallback('sast:E10.06:give', function(source, cb, item, count)
+    exports.ox_inventory:AddItem(source, item, count)
+  end)
+end
+
+-- @case id=E10.07 class=10 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- QBCore.Functions.GetPlayer is a player lookup.
+do
+  local QBCore = exports['qb-core']:GetCoreObject()
+  RegisterNetEvent('sast:E10.07:sellFish', function(amount)
+    local src = source
+    local player = QBCore.Functions.GetPlayer(src)
+    if not player then return end
+    player.Functions.AddMoney('cash', amount)
+  end)
+end
+
 -- Summary when loading the corpus outside FiveM.
 print(("loaded OK: %d net events registered"):format(#registered))

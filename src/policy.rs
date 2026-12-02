@@ -20,6 +20,7 @@ pub struct Policy {
     player_lookups: Vec<String>,
     sinks: Vec<SinkSpec>,
     player_methods: Vec<PlayerMethodSpec>,
+    core_objects: Vec<CoreObjectSpec>,
 }
 
 impl Default for Policy {
@@ -31,6 +32,7 @@ impl Default for Policy {
             player_lookups: Vec::new(),
             sinks: Vec::new(),
             player_methods: Vec::new(),
+            core_objects: Vec::new(),
         };
         for contents in [
             include_str!("../policies/ox_lib.json"),
@@ -115,6 +117,17 @@ pub struct PlayerMethodSpec {
     pub arguments: SinkArguments,
     #[serde(default)]
     pub verifies_sale_removal: bool,
+}
+
+/// A call that returns a framework's shared object, such as
+/// `exports['qb-core']:GetCoreObject()`. A variable bound to its result
+/// holds the framework table named by `root`, so `root`-based contracts
+/// such as callbacks stay recognized through that variable.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CoreObjectSpec {
+    pub factory: String,
+    pub root: String,
 }
 
 /// One-based Lua argument positions of the values a sink consumes.
@@ -207,6 +220,8 @@ struct FrameworkDocument {
     sinks: Vec<SinkSpec>,
     #[serde(default)]
     player_methods: Vec<PlayerMethodSpec>,
+    #[serde(default)]
+    core_objects: Vec<CoreObjectSpec>,
 }
 
 #[derive(Deserialize)]
@@ -284,12 +299,14 @@ impl Policy {
                     + framework.player_lookups.len()
                     + framework.sinks.len()
                     + framework.player_methods.len()
+                    + framework.core_objects.len()
             })
             .sum::<usize>();
         if self.callbacks.len()
             + self.player_lookups.len()
             + self.sinks.len()
             + self.player_methods.len()
+            + self.core_objects.len()
             + added_contracts
             > MAX_FRAMEWORK_CONTRACTS
         {
@@ -342,6 +359,7 @@ impl Policy {
         let mut player_lookups = self.player_lookups.clone();
         let mut sinks = self.sinks.clone();
         let mut player_methods = self.player_methods.clone();
+        let mut core_objects = self.core_objects.clone();
         for framework in document.frameworks {
             if !valid_resource(&framework.id) {
                 bail!("invalid framework id `{}`", framework.id);
@@ -409,6 +427,24 @@ impl Policy {
                     player_methods.push(method);
                 }
             }
+            for core in framework.core_objects {
+                if !valid_factory(&core.factory)
+                    || !valid_method(&core.root)
+                    || core.root.contains('.')
+                {
+                    bail!("invalid core object contract `{}`", core.factory);
+                }
+                if let Some(previous) = core_objects
+                    .iter()
+                    .find(|known| known.factory == core.factory)
+                {
+                    if previous != &core {
+                        bail!("conflicting core object contract `{}`", core.factory);
+                    }
+                } else {
+                    core_objects.push(core);
+                }
+            }
         }
         let mut targets = HashSet::new();
         for target in callbacks
@@ -427,6 +463,7 @@ impl Policy {
         self.player_lookups = player_lookups;
         self.sinks = sinks;
         self.player_methods = player_methods;
+        self.core_objects = core_objects;
         Ok(())
     }
 
@@ -438,6 +475,9 @@ impl Policy {
     }
     pub fn callbacks(&self) -> &[CallbackSpec] {
         &self.callbacks
+    }
+    pub fn core_objects(&self) -> &[CoreObjectSpec] {
+        &self.core_objects
     }
     pub fn is_player_lookup(&self, target: &str) -> bool {
         self.player_lookups.iter().any(|known| known == target)
@@ -457,6 +497,22 @@ impl Policy {
             })
             .max_by_key(|(_, known)| known.method.len())
     }
+}
+
+/// A dotted call target whose segments after the first may contain `-`,
+/// as resource names in `exports['qb-core']` do.
+fn valid_factory(value: &str) -> bool {
+    let mut parts = value.split('.');
+    parts
+        .next()
+        .is_some_and(|first| valid_method(first) && !first.is_empty())
+        && value.contains('.')
+        && parts.all(|part| {
+            !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        })
 }
 
 fn valid_method(value: &str) -> bool {

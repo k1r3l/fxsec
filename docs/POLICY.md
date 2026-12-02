@@ -38,6 +38,7 @@ Each entry has an `id` and can contain these types of contracts:
 - `player_lookups`
 - `sinks`
 - `player_methods`
+- `core_objects`
 
 ### Framework ID
 
@@ -68,6 +69,35 @@ Player lookups identify APIs used to retrieve a player object.
 ```
 
 FXSEC uses these declarations to recognize player lookup operations during analysis.
+
+### Core Objects
+
+Frameworks often hand their API to resources through a factory call, for example `local QBCore = exports['qb-core']:GetCoreObject()`. Without a contract, that local shadows the global `QBCore`, and FXSEC cannot prove that `QBCore.Functions.CreateCallback` is still the framework's registration API.
+
+`core_objects` declares such factories and the framework root they return:
+
+```json
+{
+    "version": 2,
+    "frameworks": [
+        {
+            "id": "my_framework",
+            "core_objects": [
+                { "factory": "exports.my-framework.GetCoreObject", "root": "MyFramework" }
+            ],
+            "callbacks": [
+                { "target": "MyFramework.RegisterCallback", "signature": "source_payload" }
+            ]
+        }
+    ]
+}
+```
+
+A local or global assigned from the factory call refers to the `root` table, whatever its name: `local Core = exports['my-framework']:GetCoreObject()` makes `Core.RegisterCallback` a recognized registration. Static bracket keys and both `:` and `.` calls match. Export segments of `factory` may contain `-`, as resource names do.
+
+The binding is not recognized when `exports` is shadowed, when the call result is indexed further (`GetCoreObject().Shared`), or after the variable or the callback field is reassigned. Event-based acquisition, such as `TriggerEvent('QBCore:GetObject', function(obj) QBCore = obj end)`, is not modeled.
+
+Core objects affect registration discovery. Inside a handler, player lookups and sinks are matched by their spelled target, so `Core.Functions.GetPlayer` matches only a lookup declared with that spelling.
 
 ### Network Callbacks
 
@@ -318,7 +348,7 @@ For example, one document can define callbacks while another defines sinks for t
 The merge process validates the combined configuration:
 
 - Identical contracts are accepted without duplication.
-- Conflicting callback, sink, or player method definitions are rejected.
+- Conflicting callback, sink, player method, or core object definitions are rejected.
 - A target cannot have conflicting framework roles.
 - Duplicate cooldown entries and excluded directories are rejected.
 
@@ -336,7 +366,7 @@ The current limits are:
 | Excluded directories |             128 |
 | Framework contracts  |             256 |
 
-Framework contracts include callbacks, player lookups, sinks, and player methods. These limits apply to the combined policy, including built-in contracts.
+Framework contracts include callbacks, player lookups, sinks, player methods, and core objects. These limits apply to the combined policy, including built-in contracts.
 
 Other validation requirements include:
 

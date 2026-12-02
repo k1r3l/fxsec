@@ -14,7 +14,8 @@ impl EventModel {
     }
 
     pub(crate) fn from_resource_with_policy(resource: &Resource, policy: &Policy) -> Self {
-        let mut collector = EventCollector::with_callbacks(policy.callbacks());
+        let mut collector =
+            EventCollector::with_contracts(policy.callbacks(), policy.core_objects());
         let source_events = ordered_server_sources(resource)
             .into_iter()
             .map(|source| collector.collect_source(source))
