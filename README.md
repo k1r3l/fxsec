@@ -71,10 +71,11 @@ FXSEC includes built-in profiles for commonly used FiveM frameworks and librarie
 
 - **QBCore**
 - **Qbox**
+- **ESX** (Legacy)
 - **ox_lib**
 - **ox_inventory**
 
-These profiles provide API contracts used by the analyzer to recognize player lookups, network callbacks and sensitive operations such as money and inventory changes.
+These profiles provide API contracts used by the analyzer to recognize framework core objects (such as `exports['qb-core']:GetCoreObject()`), player lookups, network callbacks, permission checks, job fields and sensitive operations such as money and inventory changes, including the argument position of each value.
 
 ### Custom Policies
 
@@ -82,9 +83,11 @@ FXSEC supports custom JSON policies, allowing developers to extend framework rec
 
 Custom policies can define:
 
-- Player lookup functions.
+- Framework core object factories.
+- Player lookup functions and the player's job field.
 - Network callback signatures.
-- Money and inventory operations.
+- Permission checks equivalent to `IsPlayerAceAllowed`.
+- Money and inventory operations, as functions or as player object methods, with their argument roles.
 - Resource-specific cooldown checks.
 - Directories excluded from scanning.
 
@@ -95,6 +98,12 @@ Policies are declarative configuration. They extend the framework knowledge avai
 Custom policies can be loaded alongside the built-in profiles and combined with other policy files.
 
 See [Custom Policy Files](docs/POLICY.md) for the JSON format, supported contracts, validation rules and examples.
+
+## Scope and Limitations
+
+FXSEC004 is a bounded static analysis, not a proof of security. It follows direct data flows inside each handler and the same-file helpers it calls, and it recognizes the guards and framework APIs described by its policies. Dynamic event names, indirect calls, cross-resource state, and APIs without a policy contract are not modeled.
+
+A scan without findings means that FXSEC found none of the patterns it models; it does not mean that a resource is safe. When the analyzer reaches an internal limit it reports an `[analysis-incomplete]` finding instead of treating the unanalyzed code as clean. Review business decisions, such as whether a price is fair or a permission is reserved for administrators, manually.
 
 ## Output
 
