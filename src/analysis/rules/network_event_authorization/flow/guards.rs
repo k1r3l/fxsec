@@ -183,14 +183,24 @@ impl FlowVisitor<'_> {
         let Expression::FunctionCall(call) = atom else {
             return false;
         };
+        let Some(target) = call_target(call) else {
+            return false;
+        };
+        let (identity, permission) = if target == "IsPlayerAceAllowed" {
+            (0, 1)
+        } else if let Some(check) = self.policy.permission_check(&target) {
+            (check.arguments.identity(), check.arguments.permission())
+        } else {
+            return false;
+        };
+        let arguments = call_arguments(call);
         truth
-            && call_target(call).as_deref() == Some("IsPlayerAceAllowed")
-            && !self.is_shadowed_root("IsPlayerAceAllowed")
-            && !self.is_rebound_target("IsPlayerAceAllowed")
-            && call_arguments(call)
-                .first()
+            && !self.is_shadowed_root(&target)
+            && !self.is_rebound_target(&target)
+            && arguments
+                .get(identity)
                 .is_some_and(|argument| self.fact(argument) == ValueFact::TrustedSource)
-            && matches!(call_arguments(call).get(1), Some(Expression::String(_)))
+            && matches!(arguments.get(permission), Some(Expression::String(_)))
     }
 
     pub(super) fn condition_is_distance(&self, condition: &Expression, after_return: bool) -> bool {

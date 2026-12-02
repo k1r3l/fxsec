@@ -22,6 +22,7 @@ pub struct Policy {
     player_methods: Vec<PlayerMethodSpec>,
     core_objects: Vec<CoreObjectSpec>,
     player_job_fields: Vec<String>,
+    permission_checks: Vec<PermissionCheckSpec>,
 }
 
 impl Default for Policy {
@@ -35,6 +36,7 @@ impl Default for Policy {
             player_methods: Vec::new(),
             core_objects: Vec::new(),
             player_job_fields: Vec::new(),
+            permission_checks: Vec::new(),
         };
         for contents in [
             include_str!("../policies/ox_lib.json"),
@@ -133,6 +135,40 @@ pub struct CoreObjectSpec {
     pub root: String,
 }
 
+/// A framework call that returns true only when a player holds a named
+/// permission, with the same contract as the `IsPlayerAceAllowed` native.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PermissionCheckSpec {
+    pub target: String,
+    pub arguments: PermissionArguments,
+}
+
+/// One-based positions of the checked player and the permission name.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PermissionArguments {
+    identity: usize,
+    permission: usize,
+}
+
+impl PermissionArguments {
+    /// Zero-based index of the checked player's identity.
+    pub fn identity(&self) -> usize {
+        self.identity - 1
+    }
+    /// Zero-based index of the permission name.
+    pub fn permission(&self) -> usize {
+        self.permission - 1
+    }
+    fn is_valid(&self) -> bool {
+        let range = 1..=MAX_ARGUMENT_POSITION;
+        range.contains(&self.identity)
+            && range.contains(&self.permission)
+            && self.identity != self.permission
+    }
+}
+
 /// One-based Lua argument positions of the values a sink consumes.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -227,6 +263,8 @@ struct FrameworkDocument {
     core_objects: Vec<CoreObjectSpec>,
     #[serde(default)]
     player_job_fields: Vec<String>,
+    #[serde(default)]
+    permission_checks: Vec<PermissionCheckSpec>,
 }
 
 #[derive(Deserialize)]
@@ -306,6 +344,7 @@ impl Policy {
                     + framework.player_methods.len()
                     + framework.core_objects.len()
                     + framework.player_job_fields.len()
+                    + framework.permission_checks.len()
             })
             .sum::<usize>();
         if self.callbacks.len()
@@ -314,6 +353,7 @@ impl Policy {
             + self.player_methods.len()
             + self.core_objects.len()
             + self.player_job_fields.len()
+            + self.permission_checks.len()
             + added_contracts
             > MAX_FRAMEWORK_CONTRACTS
         {
@@ -368,6 +408,7 @@ impl Policy {
         let mut player_methods = self.player_methods.clone();
         let mut core_objects = self.core_objects.clone();
         let mut player_job_fields = self.player_job_fields.clone();
+        let mut permission_checks = self.permission_checks.clone();
         for framework in document.frameworks {
             if !valid_resource(&framework.id) {
                 bail!("invalid framework id `{}`", framework.id);
@@ -461,6 +502,21 @@ impl Policy {
                     player_job_fields.push(field);
                 }
             }
+            for check in framework.permission_checks {
+                if !valid_target(&check.target) || !check.arguments.is_valid() {
+                    bail!("invalid permission check contract `{}`", check.target);
+                }
+                if let Some(previous) = permission_checks
+                    .iter()
+                    .find(|known| known.target == check.target)
+                {
+                    if previous != &check {
+                        bail!("conflicting permission check contract `{}`", check.target);
+                    }
+                } else {
+                    permission_checks.push(check);
+                }
+            }
         }
         let mut targets = HashSet::new();
         for target in callbacks
@@ -468,6 +524,7 @@ impl Policy {
             .map(|spec| spec.target.as_str())
             .chain(player_lookups.iter().map(String::as_str))
             .chain(sinks.iter().map(|spec| spec.target.as_str()))
+            .chain(permission_checks.iter().map(|spec| spec.target.as_str()))
         {
             if !targets.insert(target) {
                 bail!("framework target `{target}` has conflicting roles");
@@ -481,6 +538,7 @@ impl Policy {
         self.player_methods = player_methods;
         self.core_objects = core_objects;
         self.player_job_fields = player_job_fields;
+        self.permission_checks = permission_checks;
         Ok(())
     }
 
@@ -495,6 +553,11 @@ impl Policy {
     }
     pub fn core_objects(&self) -> &[CoreObjectSpec] {
         &self.core_objects
+    }
+    pub fn permission_check(&self, target: &str) -> Option<&PermissionCheckSpec> {
+        self.permission_checks
+            .iter()
+            .find(|known| known.target == target)
     }
     /// Field paths below a player object that hold the player's job name.
     pub fn player_job_fields(&self) -> &[String] {
@@ -702,6 +765,31 @@ mod tests {
         let moved = r#"{"version":2,"frameworks":[{"id":"b","player_methods":[{"method":"Functions.Pay","kind":"money_add","arguments":{"amount":1}}]}]}"#;
         assert!(Policy::from_arguments(&[first.into(), same.into()]).is_ok());
         assert!(Policy::from_arguments(&[first.into(), moved.into()]).is_err());
+    }
+
+    #[test]
+    fn validates_permission_check_contracts() {
+        let policy = Policy::parse(r#"{"version":2,"frameworks":[{"id":"x","permission_checks":[{"target":"MyCore.HasPermission","arguments":{"identity":2,"permission":1}}]}]}"#).unwrap();
+        let check = policy.permission_check("MyCore.HasPermission").unwrap();
+        assert_eq!(
+            (check.arguments.identity(), check.arguments.permission()),
+            (1, 0)
+        );
+        assert!(
+            Policy::default()
+                .permission_check("QBCore.Functions.HasPermission")
+                .is_some()
+        );
+        for json in [
+            r#"{"version":2,"frameworks":[{"id":"x","permission_checks":[{"target":"MyCore.HasPermission","arguments":{"identity":1}}]}]}"#,
+            r#"{"version":2,"frameworks":[{"id":"x","permission_checks":[{"target":"MyCore.HasPermission","arguments":{"identity":1,"permission":1}}]}]}"#,
+            r#"{"version":2,"frameworks":[{"id":"x","permission_checks":[{"target":"MyCore.HasPermission","arguments":{"identity":0,"permission":1}}]}]}"#,
+            r#"{"version":2,"frameworks":[{"id":"x","permission_checks":[{"target":"HasPermission","arguments":{"identity":1,"permission":2}}]}]}"#,
+            // A permission check cannot also be a player lookup.
+            r#"{"version":2,"frameworks":[{"id":"x","player_lookups":["MyCore.Check"],"permission_checks":[{"target":"MyCore.Check","arguments":{"identity":1,"permission":2}}]}]}"#,
+        ] {
+            assert!(Policy::parse(json).is_err(), "accepted {json}");
+        }
     }
 
     #[test]

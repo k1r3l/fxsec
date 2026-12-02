@@ -998,5 +998,32 @@ do
   end)
 end
 
+-- @case id=E10.14 class=10 expect=clean rule=missing-authorization strict=yes
+-- A declared framework permission check on the source authorizes moderation.
+do
+  RegisterNetEvent('sast:E10.14:qbKick', function()
+    if not QBCore.Functions.HasPermission(source, 'admin') then return end
+    DropPlayer(source, 'kicked by self-test')
+  end)
+end
+
+-- @case id=E10.15 class=10 expect=detect rule=guard-on-client-data severity=HIGH
+-- Checking the permission of a client-selected player authorizes nothing.
+do
+  RegisterNetEvent('sast:E10.15:qbKickByTarget', function(target)
+    if not QBCore.Functions.HasPermission(target, 'admin') then return end
+    DropPlayer(source, 'kicked')
+  end)
+end
+
+-- @case id=E10.16 class=10 expect=detect rule=guard-on-client-data severity=HIGH
+-- A permission name chosen by the client authorizes nothing.
+do
+  RegisterNetEvent('sast:E10.16:qbKickByLevel', function(level)
+    if not QBCore.Functions.HasPermission(source, level) then return end
+    DropPlayer(source, 'kicked')
+  end)
+end
+
 -- Summary when loading the corpus outside FiveM.
 print(("loaded OK: %d net events registered"):format(#registered))

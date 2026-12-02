@@ -40,6 +40,7 @@ Each entry has an `id` and can contain these types of contracts:
 - `player_methods`
 - `core_objects`
 - `player_job_fields`
+- `permission_checks`
 
 ### Framework ID
 
@@ -118,6 +119,29 @@ A job check on a server-side player, such as `if player.PlayerData.job.name ~= '
 ```
 
 The player must come from a configured lookup for the triggering client. A field written by the handler, or a write to one of its parents, is not accepted. Method-based accessors such as `xPlayer.getJob().name` are not modeled.
+
+### Permission Checks
+
+`permission_checks` declares framework functions with the same contract as the `IsPlayerAceAllowed` native: they return true only when the given player holds the named permission.
+
+```json
+{
+    "version": 2,
+    "frameworks": [
+        {
+            "id": "my_framework",
+            "permission_checks": [
+                {
+                    "target": "MyFramework.HasPermission",
+                    "arguments": { "identity": 1, "permission": 2 }
+                }
+            ]
+        }
+    ]
+}
+```
+
+A check authorizes the path it guards only when `identity` is the triggering `source` (or a direct alias) and `permission` is a string literal. Checking a client-selected player or a client-chosen permission name is reported as `guard-on-client-data`. Like ACE, a declared permission check also counts as the administrative privilege that can authorize an explicit reward. FXSEC cannot tell whether a given permission name is reserved for administrators.
 
 ### Network Callbacks
 
@@ -389,7 +413,7 @@ The current limits are:
 | Excluded directories |             128 |
 | Framework contracts  |             256 |
 
-Framework contracts include callbacks, player lookups, sinks, player methods, core objects, and player job fields. These limits apply to the combined policy, including built-in contracts.
+Framework contracts include callbacks, player lookups, sinks, player methods, core objects, player job fields, and permission checks. These limits apply to the combined policy, including built-in contracts.
 
 Other validation requirements include:
 

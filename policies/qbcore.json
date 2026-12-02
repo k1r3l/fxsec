@@ -10,6 +10,9 @@
         { "target": "QBCore.Functions.CreateCallback", "signature": "source_reply_payload" }
       ],
       "player_job_fields": ["PlayerData.job.name"],
+      "permission_checks": [
+        { "target": "QBCore.Functions.HasPermission", "arguments": { "identity": 1, "permission": 2 } }
+      ],
       "player_lookups": ["QBCore.Functions.GetPlayer", "QBCore.Functions.GetPlayerByCitizenId"],
       "player_methods": [
         { "method": "Functions.AddMoney", "kind": "money_add", "arguments": { "account": 1, "amount": 2 } },
