@@ -25,4 +25,4 @@ This file tracks known gaps and planned work. FXSEC004 is a bounded analysis; th
 3. **Clarify CI guarantees.** Document how `[analysis-incomplete]` interacts with `--fail-on` and how to consume JSON and SARIF output without reading "no findings" as "no risk".
 4. **Performance baselines.** Measure scan time on large resources and revisit the analysis work limits if real code triggers incomplete analysis too often.
 
-Contributions to any item are welcome; please open an issue first to discuss the approach.
+Contributions to any item are welcome.
