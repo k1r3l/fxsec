@@ -3,6 +3,10 @@ use std::collections::{HashMap, HashSet};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum ValueFact {
     ClientControlled,
+    /// A player object returned by a configured lookup for a
+    /// client-selected identity. It is client-controlled data whose
+    /// framework methods still act on a real player.
+    ClientPlayer,
     TrustedSource,
     ServerDerived,
     ServerConfigured,
@@ -17,7 +21,10 @@ impl ValueFact {
     pub(super) fn join(self, other: Self) -> Self {
         use ValueFact::*;
         match (self, other) {
-            (ClientControlled, _) | (_, ClientControlled) => ClientControlled,
+            (ClientPlayer, ClientPlayer) => ClientPlayer,
+            (ClientControlled | ClientPlayer, _) | (_, ClientControlled | ClientPlayer) => {
+                ClientControlled
+            }
             (Unknown, _) | (_, Unknown) => Unknown,
             (Bounded, _) | (_, Bounded) => Bounded,
             (ServerConfigured, ServerConfigured) => ServerConfigured,
@@ -33,7 +40,12 @@ impl ValueFact {
     }
 
     pub(super) fn is_client_controlled(self) -> bool {
-        self == Self::ClientControlled
+        matches!(self, Self::ClientControlled | Self::ClientPlayer)
+    }
+
+    /// Client-controlled, including values the server only range-checked.
+    pub(super) fn is_client_influenced(self) -> bool {
+        self.is_client_controlled() || self == Self::Bounded
     }
 
     pub(super) fn is_bounded_client_value(self) -> bool {

@@ -157,8 +157,13 @@ impl FlowVisitor<'_> {
         ))
     }
 
+    /// Whether a name holds a player object returned by a configured lookup,
+    /// for the triggering client or for a client-selected identity.
     pub(super) fn is_player_receiver(&self, name: &str) -> bool {
-        self.facts.get(name) == Some(&ValueFact::ServerPlayer)
+        matches!(
+            self.facts.get(name),
+            Some(ValueFact::ServerPlayer | ValueFact::ClientPlayer)
+        )
     }
 
     /// Whether the affected player is the client that triggered the event.

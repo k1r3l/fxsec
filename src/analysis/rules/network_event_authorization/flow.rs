@@ -193,8 +193,12 @@ impl<'a> FlowVisitor<'a> {
                                 ValueFact::ServerDerived
                             }
                         }
-                        ValueFact::ClientControlled | ValueFact::Bounded => {
-                            ValueFact::ClientControlled
+                        fact if fact.is_client_influenced() => {
+                            if self.policy.is_player_lookup(known_target) {
+                                ValueFact::ClientPlayer
+                            } else {
+                                ValueFact::ClientControlled
+                            }
                         }
                         _ => ValueFact::Unknown,
                     })
@@ -206,7 +210,7 @@ impl<'a> FlowVisitor<'a> {
                     ValueFact::ServerDerived | ValueFact::ServerCoordinates => {
                         ValueFact::ServerCoordinates
                     }
-                    ValueFact::ClientControlled | ValueFact::Bounded => ValueFact::ClientControlled,
+                    fact if fact.is_client_influenced() => ValueFact::ClientControlled,
                     _ => ValueFact::Unknown,
                 })
                 .unwrap_or(ValueFact::Unknown),

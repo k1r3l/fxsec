@@ -26,10 +26,7 @@ impl FlowVisitor<'_> {
     }
 
     pub(super) fn condition_uses_client_data(&self, expression: &Expression) -> bool {
-        if matches!(
-            self.fact(expression),
-            ValueFact::ClientControlled | ValueFact::Bounded
-        ) {
+        if self.fact(expression).is_client_influenced() {
             return true;
         }
         match expression {
@@ -334,7 +331,7 @@ impl FlowVisitor<'_> {
         if self
             .facts
             .get(&path)
-            .is_some_and(|fact| matches!(fact, ValueFact::ClientControlled | ValueFact::Bounded))
+            .is_some_and(|fact| fact.is_client_influenced())
         {
             return None;
         }
@@ -354,9 +351,10 @@ impl FlowVisitor<'_> {
             }
         }
         (indexed
-            && !self.facts.get(&path).is_some_and(|fact| {
-                matches!(fact, ValueFact::ClientControlled | ValueFact::Bounded)
-            })
+            && !self
+                .facts
+                .get(&path)
+                .is_some_and(|fact| fact.is_client_influenced())
             && !self
                 .local_scopes
                 .iter()

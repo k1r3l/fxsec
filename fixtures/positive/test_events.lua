@@ -213,6 +213,35 @@ do
   end)
 end
 
+-- @case id=E2.06 class=2 expect=detect rule=client-identity severity=HIGH
+-- A player method on a player looked up from a client-selected identity.
+do
+  RegisterNetEvent('sast:E2.06:giveToLookup', function(target)
+    local player = exports.qbx_core:GetPlayer(tonumber(target))
+    if not player then return end
+    player.Functions.AddMoney('cash', 100, 'gift')
+  end)
+end
+
+-- @case id=E2.07 class=2 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- Both the looked-up recipient and the amount come from the client.
+do
+  RegisterNetEvent('sast:E2.07:giveAmountToLookup', function(target, amount)
+    local player = exports.qbx_core:GetPlayer(target)
+    player.Functions.AddMoney('bank', amount)
+  end)
+end
+
+-- @case id=E2.08 class=2 expect=clean rule=client-identity strict=yes
+-- Reading a client-selected player without a sensitive operation.
+do
+  RegisterNetEvent('sast:E2.08:inspectLookup', function(target)
+    local player = exports.qbx_core:GetPlayer(target)
+    if not player then return end
+    TriggerClientEvent('sast:E2.08:name', source, player.PlayerData.charinfo.firstname)
+  end)
+end
+
 -- Class 3: missing authorization
 
 -- @case id=E3.01 class=3 expect=detect rule=missing-authorization severity=MEDIUM
