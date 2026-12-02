@@ -242,6 +242,49 @@ mod tests {
     }
 
     #[test]
+    fn sql_query_contracts_come_from_policy() {
+        let source = "RegisterNetEvent('find', function(name) exports.ghmattimysql:execute(\"SELECT * FROM users WHERE name = '\" .. name .. \"'\") end)";
+        let findings_with = |policy: Policy| {
+            ConfiguredNetworkEventRule(policy).analyze(&resource_with_source(
+                "server/events.lua",
+                source,
+                ExecutionSide::Server,
+            ))
+        };
+        assert!(findings_with(Policy::default()).is_empty());
+        let custom = findings_with(
+            Policy::parse(r#"{"version":2,"frameworks":[{"id":"ghmattimysql","sql_queries":[{"target":"exports.ghmattimysql.execute","arguments":{"query":1}}]}]}"#)
+                .unwrap(),
+        );
+        assert!(
+            custom
+                .iter()
+                .any(|finding| finding.message.contains("[sqli]")),
+            "{custom:?}"
+        );
+        // A query in another argument position is not read from the first one.
+        let shifted = findings_with(
+            Policy::parse(r#"{"version":2,"frameworks":[{"id":"ghmattimysql","sql_queries":[{"target":"exports.ghmattimysql.execute","arguments":{"query":2}}]}]}"#)
+                .unwrap(),
+        );
+        assert!(shifted.is_empty(), "{shifted:?}");
+        // Unrelated tables under the MySQL name are not query APIs.
+        let unrelated = InsecureNetworkEventRule.analyze(&resource_with_source(
+            "server/events.lua",
+            "RegisterNetEvent('log', function(name) MySQL.ready(name); MySQL.Custom.log(name) end)",
+            ExecutionSide::Server,
+        ));
+        assert!(unrelated.is_empty(), "{unrelated:?}");
+        for json in [
+            r#"{"version":2,"frameworks":[{"id":"x","sql_queries":[{"target":"exports.db.query","arguments":{"query":0}}]}]}"#,
+            r#"{"version":2,"frameworks":[{"id":"x","sql_queries":[{"target":"exports.db.query","arguments":{}}]}]}"#,
+            r#"{"version":2,"frameworks":[{"id":"x","sql_queries":[{"target":"MySQL.query","arguments":{"query":2}}]}]}"#,
+        ] {
+            assert!(Policy::parse(json).is_err(), "accepted {json}");
+        }
+    }
+
+    #[test]
     fn server_config_roots_come_from_policy() {
         let shop = "RegisterNetEvent('buy', function(item) local player = QBCore.Functions.GetPlayer(source); if not player then return end; local price = Shared.Items[item]; if not price then return end; if player.Functions.RemoveMoney('cash', price) then player.Functions.AddItem(item, 1) end end)";
         let reward = "RegisterNetEvent('pay', function() local player = QBCore.Functions.GetPlayer(source); player.Functions.AddMoney('cash', Shared.Reward) end)";

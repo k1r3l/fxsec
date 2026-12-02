@@ -1043,6 +1043,9 @@ impl FlowVisitor<'_> {
 
     fn inspect_function_call(&mut self, call: &FunctionCall) {
         let Some(target) = call_target(call) else {
+            // Bracket-indexed targets such as `exports['oxmysql']:query` are
+            // never helpers, but can still be configured sinks.
+            self.inspect_sink(call);
             return;
         };
         if self.is_shadowed_root(&target) {

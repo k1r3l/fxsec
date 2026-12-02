@@ -9,7 +9,7 @@ use crate::policy::{SinkArguments, SinkKind};
 use super::super::RULE_ID;
 use super::{
     FlowVisitor, ValueFact,
-    syntax::{call_arguments, call_target, static_number},
+    syntax::{call_arguments, call_target, policy_call_target, static_number},
 };
 
 const PRIVILEGED_REVIEW: &str = "A verified ACE or permission check guards this path; review manually that the permission is reserved for trusted staff and that this client input is intended.";
@@ -155,7 +155,7 @@ impl FlowVisitor<'_> {
     /// A method is recognized on a local receiver only when that receiver
     /// holds a player returned by a configured lookup.
     pub(super) fn resolve_sink<'c>(&self, call: &'c FunctionCall) -> Option<SinkCall<'c>> {
-        let target = call_target(call)?;
+        let target = sink_target(call)?;
         if self.is_definitely_rebound_target(&target) {
             return None;
         }
@@ -216,7 +216,7 @@ impl FlowVisitor<'_> {
     }
 
     pub(super) fn inspect_sink(&mut self, call: &FunctionCall) {
-        let Some(target) = call_target(call) else {
+        let Some(target) = sink_target(call) else {
             return;
         };
         if let Some(sink) = self.resolve_sink(call) {
@@ -257,11 +257,11 @@ impl FlowVisitor<'_> {
             return;
         }
 
-        if target.starts_with("MySQL.") {
+        if let Some(query) = self.policy.sql_query(&target) {
             self.report_client_argument(
                 call,
                 &arguments,
-                0,
+                query.arguments.query(),
                 Severity::Critical,
                 "sqli",
                 "Client-controlled value is interpolated into an SQL query.",
@@ -495,6 +495,12 @@ impl FlowVisitor<'_> {
             && self.recipient_is_source(&sink.recipient)
             && sink.amount.is_some_and(is_single_item)
     }
+}
+
+/// The static target of a sink call. Static bracket keys are resolved, so
+/// `exports['oxmysql']:query(...)` matches `exports.oxmysql.query`.
+fn sink_target(call: &FunctionCall) -> Option<String> {
+    policy_call_target(call).or_else(|| call_target(call))
 }
 
 pub(super) fn is_single_item(expression: &Expression) -> bool {

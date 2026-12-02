@@ -1,0 +1,50 @@
+{
+  "version": 2,
+  "frameworks": [
+    {
+      "id": "oxmysql",
+      "sql_queries": [
+        { "target": "MySQL.query", "arguments": { "query": 1 } },
+        { "target": "MySQL.query.await", "arguments": { "query": 1 } },
+        { "target": "MySQL.single", "arguments": { "query": 1 } },
+        { "target": "MySQL.single.await", "arguments": { "query": 1 } },
+        { "target": "MySQL.scalar", "arguments": { "query": 1 } },
+        { "target": "MySQL.scalar.await", "arguments": { "query": 1 } },
+        { "target": "MySQL.update", "arguments": { "query": 1 } },
+        { "target": "MySQL.update.await", "arguments": { "query": 1 } },
+        { "target": "MySQL.insert", "arguments": { "query": 1 } },
+        { "target": "MySQL.insert.await", "arguments": { "query": 1 } },
+        { "target": "MySQL.prepare", "arguments": { "query": 1 } },
+        { "target": "MySQL.prepare.await", "arguments": { "query": 1 } },
+        { "target": "MySQL.rawExecute", "arguments": { "query": 1 } },
+        { "target": "MySQL.rawExecute.await", "arguments": { "query": 1 } },
+        { "target": "MySQL.Async.fetchAll", "arguments": { "query": 1 } },
+        { "target": "MySQL.Async.fetchScalar", "arguments": { "query": 1 } },
+        { "target": "MySQL.Async.fetchSingle", "arguments": { "query": 1 } },
+        { "target": "MySQL.Async.execute", "arguments": { "query": 1 } },
+        { "target": "MySQL.Async.insert", "arguments": { "query": 1 } },
+        { "target": "MySQL.Async.prepare", "arguments": { "query": 1 } },
+        { "target": "MySQL.Sync.fetchAll", "arguments": { "query": 1 } },
+        { "target": "MySQL.Sync.fetchScalar", "arguments": { "query": 1 } },
+        { "target": "MySQL.Sync.fetchSingle", "arguments": { "query": 1 } },
+        { "target": "MySQL.Sync.execute", "arguments": { "query": 1 } },
+        { "target": "MySQL.Sync.insert", "arguments": { "query": 1 } },
+        { "target": "MySQL.Sync.prepare", "arguments": { "query": 1 } },
+        { "target": "exports.oxmysql.query", "arguments": { "query": 1 } },
+        { "target": "exports.oxmysql.query_async", "arguments": { "query": 1 } },
+        { "target": "exports.oxmysql.single", "arguments": { "query": 1 } },
+        { "target": "exports.oxmysql.single_async", "arguments": { "query": 1 } },
+        { "target": "exports.oxmysql.scalar", "arguments": { "query": 1 } },
+        { "target": "exports.oxmysql.scalar_async", "arguments": { "query": 1 } },
+        { "target": "exports.oxmysql.update", "arguments": { "query": 1 } },
+        { "target": "exports.oxmysql.update_async", "arguments": { "query": 1 } },
+        { "target": "exports.oxmysql.insert", "arguments": { "query": 1 } },
+        { "target": "exports.oxmysql.insert_async", "arguments": { "query": 1 } },
+        { "target": "exports.oxmysql.prepare", "arguments": { "query": 1 } },
+        { "target": "exports.oxmysql.prepare_async", "arguments": { "query": 1 } },
+        { "target": "exports.oxmysql.rawExecute", "arguments": { "query": 1 } },
+        { "target": "exports.oxmysql.rawExecute_async", "arguments": { "query": 1 } }
+      ]
+    }
+  ]
+}

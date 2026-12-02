@@ -42,6 +42,7 @@ Each entry has an `id` and can contain these types of contracts:
 - `core_objects`
 - `player_job_fields`
 - `permission_checks`
+- `sql_queries`
 
 ### Framework ID
 
@@ -145,6 +146,28 @@ The player must come from a configured lookup for the triggering client. A field
 A check authorizes the path it guards only when `identity` is the triggering `source` (or a direct alias) and `permission` is a string literal. Checking a client-selected player or a client-chosen permission name is reported as `guard-on-client-data`. Like ACE, a declared permission check also counts as the administrative privilege that can authorize an explicit reward.
 
 On a path guarded by a verified ACE or permission check, a client-selected amount, item, or recipient of a money or inventory operation is usually an intended administrative tool, such as an admin menu that gives money to a chosen player. FXSEC cannot tell whether the permission name is reserved for trusted staff, so these findings are not dropped: they are reported at Low severity with a request for manual review. SQL, command, HTTP, and file findings keep their severity behind a privilege check. A condition that a client value can satisfy on its own, such as `IsPlayerAceAllowed(source, 'admin') or isAdmin`, is not a verified privilege.
+
+### SQL Queries
+
+`sql_queries` declares database calls that execute one of their arguments as SQL text. FXSEC reports `sqli` when client-controlled data reaches that argument, for example through concatenation or `string.format`. Parameter tables in other arguments are not evaluated, so parameterized queries stay clean.
+
+```json
+{
+    "version": 2,
+    "frameworks": [
+        {
+            "id": "ghmattimysql",
+            "sql_queries": [
+                { "target": "exports.ghmattimysql.execute", "arguments": { "query": 1 } }
+            ]
+        }
+    ]
+}
+```
+
+Targets are matched exactly; there is no prefix matching. Export calls with a static bracket key, such as `exports['oxmysql']:query(...)`, match the dotted target `exports.oxmysql.query`.
+
+The bundled `oxmysql` profile covers the `MySQL` library (`query`, `single`, `scalar`, `update`, `insert`, `prepare`, and `rawExecute`, plain and `.await`), the mysql-async compatible `MySQL.Async.*` and `MySQL.Sync.*` functions (`fetchAll`, `fetchScalar`, `fetchSingle`, `execute`, `insert`, `prepare`), and the `exports.oxmysql` exports with their `_async` variants. Transactions are not modeled, because their single argument mixes query text with parameter values.
 
 ### Network Callbacks
 
@@ -407,6 +430,7 @@ FXSEC loads its built-in profiles automatically:
 - `qbox`
 - `ox_inventory`
 - `esx`
+- `oxmysql`
 
 The bundled files in [`policies/`](../policies) are complete examples of every contract type.
 
@@ -438,7 +462,7 @@ The current limits are:
 | Server configuration roots |       128 |
 | Framework contracts  |             256 |
 
-Framework contracts include callbacks, player lookups, sinks, player methods, core objects, player job fields, and permission checks. These limits apply to the combined policy, including built-in contracts.
+Framework contracts include callbacks, player lookups, sinks, player methods, core objects, player job fields, permission checks, and SQL queries. These limits apply to the combined policy, including built-in contracts.
 
 Other validation requirements include:
 

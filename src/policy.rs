@@ -25,6 +25,7 @@ pub struct Policy {
     player_job_fields: Vec<String>,
     permission_checks: Vec<PermissionCheckSpec>,
     server_config: Vec<ServerConfigSpec>,
+    sql_queries: Vec<SqlQuerySpec>,
 }
 
 impl Default for Policy {
@@ -40,6 +41,7 @@ impl Default for Policy {
             player_job_fields: Vec::new(),
             permission_checks: Vec::new(),
             server_config: Vec::new(),
+            sql_queries: Vec::new(),
         };
         for contents in [
             include_str!("../policies/conventions.json"),
@@ -48,6 +50,7 @@ impl Default for Policy {
             include_str!("../policies/qbox.json"),
             include_str!("../policies/ox_inventory.json"),
             include_str!("../policies/esx.json"),
+            include_str!("../policies/oxmysql.json"),
         ] {
             let builtin = Policy::parse_document(contents).expect("bundled policy must parse");
             policy.merge(builtin).expect("bundled policy must validate");
@@ -185,6 +188,29 @@ impl PermissionArguments {
     }
 }
 
+/// A database call that executes its `query` argument as SQL text, such as
+/// `MySQL.query.await(query, parameters)`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SqlQuerySpec {
+    pub target: String,
+    pub arguments: SqlArguments,
+}
+
+/// One-based position of the SQL text argument.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SqlArguments {
+    query: usize,
+}
+
+impl SqlArguments {
+    /// Zero-based index of the SQL text.
+    pub fn query(&self) -> usize {
+        self.query - 1
+    }
+}
+
 /// One-based Lua argument positions of the values a sink consumes.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -281,6 +307,8 @@ struct FrameworkDocument {
     player_job_fields: Vec<String>,
     #[serde(default)]
     permission_checks: Vec<PermissionCheckSpec>,
+    #[serde(default)]
+    sql_queries: Vec<SqlQuerySpec>,
 }
 
 #[derive(Deserialize)]
@@ -363,6 +391,7 @@ impl Policy {
                     + framework.core_objects.len()
                     + framework.player_job_fields.len()
                     + framework.permission_checks.len()
+                    + framework.sql_queries.len()
             })
             .sum::<usize>();
         if self.callbacks.len()
@@ -372,6 +401,7 @@ impl Policy {
             + self.core_objects.len()
             + self.player_job_fields.len()
             + self.permission_checks.len()
+            + self.sql_queries.len()
             + added_contracts
             > MAX_FRAMEWORK_CONTRACTS
         {
@@ -449,6 +479,7 @@ impl Policy {
         let mut core_objects = self.core_objects.clone();
         let mut player_job_fields = self.player_job_fields.clone();
         let mut permission_checks = self.permission_checks.clone();
+        let mut sql_queries = self.sql_queries.clone();
         for framework in document.frameworks {
             if !valid_resource(&framework.id) {
                 bail!("invalid framework id `{}`", framework.id);
@@ -557,6 +588,23 @@ impl Policy {
                     permission_checks.push(check);
                 }
             }
+            for query in framework.sql_queries {
+                if !valid_target(&query.target)
+                    || !(1..=MAX_ARGUMENT_POSITION).contains(&query.arguments.query)
+                {
+                    bail!("invalid SQL query contract `{}`", query.target);
+                }
+                if let Some(previous) = sql_queries
+                    .iter()
+                    .find(|known| known.target == query.target)
+                {
+                    if previous != &query {
+                        bail!("conflicting SQL query contract `{}`", query.target);
+                    }
+                } else {
+                    sql_queries.push(query);
+                }
+            }
         }
         let mut targets = HashSet::new();
         for target in callbacks
@@ -565,6 +613,7 @@ impl Policy {
             .chain(player_lookups.iter().map(String::as_str))
             .chain(sinks.iter().map(|spec| spec.target.as_str()))
             .chain(permission_checks.iter().map(|spec| spec.target.as_str()))
+            .chain(sql_queries.iter().map(|spec| spec.target.as_str()))
         {
             if !targets.insert(target) {
                 bail!("framework target `{target}` has conflicting roles");
@@ -580,6 +629,7 @@ impl Policy {
         self.player_job_fields = player_job_fields;
         self.permission_checks = permission_checks;
         self.server_config = server_config;
+        self.sql_queries = sql_queries;
         Ok(())
     }
 
@@ -604,6 +654,9 @@ impl Policy {
                     .as_deref()
                     .is_none_or(|scoped| scoped == resource)
         })
+    }
+    pub fn sql_query(&self, target: &str) -> Option<&SqlQuerySpec> {
+        self.sql_queries.iter().find(|known| known.target == target)
     }
     pub fn permission_check(&self, target: &str) -> Option<&PermissionCheckSpec> {
         self.permission_checks

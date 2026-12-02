@@ -1090,5 +1090,45 @@ do
   end)
 end
 
+-- @case id=E10.23 class=10 expect=detect rule=sqli severity=CRITICAL
+-- oxmysql export call with SQL built from client input.
+do
+  RegisterNetEvent('sast:E10.23:oxExport', function(plate)
+    exports.oxmysql:query_async('SELECT * FROM player_vehicles WHERE plate = "' .. plate .. '"')
+  end)
+end
+
+-- @case id=E10.24 class=10 expect=detect rule=sqli severity=CRITICAL
+-- Static bracket keys resolve to the same export.
+do
+  RegisterNetEvent('sast:E10.24:oxBracketExport', function(plate)
+    exports['oxmysql']:query('SELECT * FROM player_vehicles WHERE plate = "' .. plate .. '"', {}, function() end)
+  end)
+end
+
+-- @case id=E10.25 class=10 expect=clean rule=sqli strict=yes
+-- Parameterized oxmysql export query.
+do
+  RegisterNetEvent('sast:E10.25:oxExportSafe', function(plate)
+    exports.oxmysql:query('SELECT * FROM player_vehicles WHERE plate = ?', { plate })
+  end)
+end
+
+-- @case id=E10.26 class=10 expect=detect rule=sqli severity=CRITICAL
+-- mysql-async style API provided by the oxmysql library.
+do
+  RegisterNetEvent('sast:E10.26:asyncFetch', function(name)
+    MySQL.Async.fetchAll("SELECT * FROM users WHERE name = '" .. name .. "'", {}, function() end)
+  end)
+end
+
+-- @case id=E10.27 class=10 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- Bracket-indexed inventory export with a client-selected item.
+do
+  RegisterNetEvent('sast:E10.27:bracketInventory', function(item)
+    exports['ox_inventory']:AddItem(source, item, 1)
+  end)
+end
+
 -- Summary when loading the corpus outside FiveM.
 print(("loaded OK: %d net events registered"):format(#registered))
