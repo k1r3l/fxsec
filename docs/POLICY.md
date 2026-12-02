@@ -24,6 +24,7 @@ A policy can contain the following sections:
 | ------------ | -------------------------------------------------------- |
 | `scan`       | Configure directories excluded from scanning.            |
 | `cooldowns`  | Describe resource-specific cooldown check and arm calls. |
+| `server_config` | Name the global tables that hold server configuration. |
 | `frameworks` | Declare framework API contracts.                         |
 
 All sections are optional.
@@ -347,6 +348,26 @@ The check and arm targets must be different.
 
 Resource names and API targets must follow the supported identifier format.
 
+## Server Configuration
+
+Resources keep their settings in a global table whose name is a script convention, not a FiveM rule: `Config` is common, but `Shared`, `cfg`, or `SV` are also used. `server_config` names those tables:
+
+```json
+{
+    "version": 2,
+    "server_config": [
+        { "root": "Shared" },
+        { "root": "SV", "resource": "my_shop" }
+    ]
+}
+```
+
+A root without `resource` applies to every scanned resource; with `resource`, only to the resource directory of that exact name. The bundled `conventions` profile declares `Config` globally.
+
+Values read from a configuration root are trusted server data: a reward such as `Config.Reward` is evaluated as a server-configured amount, and a lookup `<root>.<table>[item]` with static field names and a client-selected `item` can act as the shop catalog of a verified purchase. A handler local or parameter with the root's name, or a table on the path rebound by the handler, is not configuration. Undeclared tables are treated as unknown values.
+
+FXSEC trusts that the table is loaded from server or shared scripts and that clients cannot write the server's copy; it does not verify how the configuration is populated.
+
 ## Scan Configuration
 
 The `scan` section allows directories to be excluded from scanning.
@@ -378,6 +399,7 @@ Custom policies extend the built-in policy configuration.
 
 FXSEC loads its built-in profiles automatically:
 
+- `conventions` (the `Config` server configuration root)
 - `ox_lib`
 - `qbcore`
 - `qbox`
@@ -411,6 +433,7 @@ The current limits are:
 | -------------------- | --------------: |
 | Cooldown entries     |             128 |
 | Excluded directories |             128 |
+| Server configuration roots |       128 |
 | Framework contracts  |             256 |
 
 Framework contracts include callbacks, player lookups, sinks, player methods, core objects, player job fields, and permission checks. These limits apply to the combined policy, including built-in contracts.

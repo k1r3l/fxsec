@@ -11,6 +11,7 @@ const POLICY_VERSION: u32 = 2;
 const MAX_COOLDOWNS: usize = 128;
 const MAX_EXCLUSIONS: usize = 128;
 const MAX_FRAMEWORK_CONTRACTS: usize = 256;
+const MAX_SERVER_CONFIG_ROOTS: usize = 128;
 
 #[derive(Clone, Debug)]
 pub struct Policy {
@@ -23,6 +24,7 @@ pub struct Policy {
     core_objects: Vec<CoreObjectSpec>,
     player_job_fields: Vec<String>,
     permission_checks: Vec<PermissionCheckSpec>,
+    server_config: Vec<ServerConfigSpec>,
 }
 
 impl Default for Policy {
@@ -37,8 +39,10 @@ impl Default for Policy {
             core_objects: Vec::new(),
             player_job_fields: Vec::new(),
             permission_checks: Vec::new(),
+            server_config: Vec::new(),
         };
         for contents in [
+            include_str!("../policies/conventions.json"),
             include_str!("../policies/ox_lib.json"),
             include_str!("../policies/qbcore.json"),
             include_str!("../policies/qbox.json"),
@@ -77,6 +81,18 @@ impl ScanPolicy {
     pub fn excluded_directories(&self) -> &[PathBuf] {
         &self.excluded_directories
     }
+}
+
+/// A global table that holds server-side configuration, such as `Config`.
+/// Its values are trusted server data unless the handler rebinds them, and a
+/// table below it indexed by a client item can act as a shop catalog. Without
+/// `resource`, the root applies to every scanned resource.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ServerConfigSpec {
+    pub root: String,
+    #[serde(default)]
+    pub resource: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -276,6 +292,8 @@ struct PolicyDocument {
     #[serde(default)]
     cooldowns: Vec<CooldownSpec>,
     #[serde(default)]
+    server_config: Vec<ServerConfigSpec>,
+    #[serde(default)]
     frameworks: Vec<FrameworkDocument>,
 }
 
@@ -358,6 +376,28 @@ impl Policy {
             > MAX_FRAMEWORK_CONTRACTS
         {
             bail!("policy has more than {MAX_FRAMEWORK_CONTRACTS} framework contracts");
+        }
+        if self.server_config.len() + document.server_config.len() > MAX_SERVER_CONFIG_ROOTS {
+            bail!("policy has more than {MAX_SERVER_CONFIG_ROOTS} server configuration roots");
+        }
+        let mut server_config = self.server_config.clone();
+        for spec in document.server_config {
+            if !valid_method(&spec.root) || spec.root.contains('.') {
+                bail!("invalid server configuration root `{}`", spec.root);
+            }
+            if spec
+                .resource
+                .as_deref()
+                .is_some_and(|resource| !valid_resource(resource))
+            {
+                bail!(
+                    "invalid resource name for server configuration root `{}`",
+                    spec.root
+                );
+            }
+            if !server_config.contains(&spec) {
+                server_config.push(spec);
+            }
         }
         let mut checks = self
             .cooldowns
@@ -539,6 +579,7 @@ impl Policy {
         self.core_objects = core_objects;
         self.player_job_fields = player_job_fields;
         self.permission_checks = permission_checks;
+        self.server_config = server_config;
         Ok(())
     }
 
@@ -553,6 +594,16 @@ impl Policy {
     }
     pub fn core_objects(&self) -> &[CoreObjectSpec] {
         &self.core_objects
+    }
+    /// Whether `name` is a server configuration root for `resource`.
+    pub fn is_server_config_root(&self, name: &str, resource: &str) -> bool {
+        self.server_config.iter().any(|spec| {
+            spec.root == name
+                && spec
+                    .resource
+                    .as_deref()
+                    .is_none_or(|scoped| scoped == resource)
+        })
     }
     pub fn permission_check(&self, target: &str) -> Option<&PermissionCheckSpec> {
         self.permission_checks

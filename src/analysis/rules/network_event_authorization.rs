@@ -205,6 +205,68 @@ mod tests {
     }
 
     #[test]
+    fn server_config_roots_come_from_policy() {
+        let shop = "RegisterNetEvent('buy', function(item) local player = QBCore.Functions.GetPlayer(source); if not player then return end; local price = Shared.Items[item]; if not price then return end; if player.Functions.RemoveMoney('cash', price) then player.Functions.AddItem(item, 1) end end)";
+        let reward = "RegisterNetEvent('pay', function() local player = QBCore.Functions.GetPlayer(source); player.Functions.AddMoney('cash', Shared.Reward) end)";
+        let findings = |policy: &Policy, source: &str| {
+            ConfiguredNetworkEventRule(policy.clone()).analyze(&resource_with_source(
+                "server/events.lua",
+                source,
+                ExecutionSide::Server,
+            ))
+        };
+        let has = |findings: &[crate::analysis::Finding], category: &str| {
+            findings
+                .iter()
+                .any(|finding| finding.message.contains(category))
+        };
+
+        // Without a declaration, `Shared` is neither a catalog nor a server reward.
+        let default = Policy::default();
+        assert!(has(&findings(&default, shop), "client-value-to-sink"));
+        assert!(!has(&findings(&default, reward), "unguarded-reward"));
+
+        for json in [
+            r#"{"version":2,"server_config":[{"root":"Shared"}]}"#,
+            r#"{"version":2,"server_config":[{"root":"Shared","resource":"fixture"}]}"#,
+        ] {
+            let policy = Policy::parse(json).unwrap();
+            let shop_findings = findings(&policy, shop);
+            assert!(shop_findings.is_empty(), "{json}: {shop_findings:?}");
+            assert!(
+                has(&findings(&policy, reward), "unguarded-reward"),
+                "{json}"
+            );
+        }
+
+        let other_resource = Policy::parse(
+            r#"{"version":2,"server_config":[{"root":"Shared","resource":"other"}]}"#,
+        )
+        .unwrap();
+        assert!(has(
+            &findings(&other_resource, shop),
+            "client-value-to-sink"
+        ));
+
+        // A handler local with the root's name is not server configuration.
+        let policy = Policy::parse(r#"{"version":2,"server_config":[{"root":"Shared"}]}"#).unwrap();
+        let shadowed = findings(
+            &policy,
+            "RegisterNetEvent('buy', function(item, Shared) local player = QBCore.Functions.GetPlayer(source); local price = Shared.Items[item]; if not price then return end; if player.Functions.RemoveMoney('cash', price) then player.Functions.AddItem(item, 1) end end)",
+        );
+        assert!(has(&shadowed, "client-value-to-sink"), "{shadowed:?}");
+
+        for json in [
+            r#"{"version":2,"server_config":[{"root":"Shared.Items"}]}"#,
+            r#"{"version":2,"server_config":[{"root":""}]}"#,
+            r#"{"version":2,"server_config":[{"root":"Shared","resource":"bad name"}]}"#,
+            r#"{"version":2,"server_config":[{"root":"Shared","extra":true}]}"#,
+        ] {
+            assert!(Policy::parse(json).is_err(), "accepted {json}");
+        }
+    }
+
+    #[test]
     fn rejects_invalid_core_object_contracts() {
         for json in [
             r#"{"version":2,"frameworks":[{"id":"x","core_objects":[{"factory":"GetCoreObject","root":"X"}]}]}"#,

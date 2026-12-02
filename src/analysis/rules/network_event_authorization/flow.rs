@@ -124,22 +124,28 @@ impl<'a> FlowVisitor<'a> {
 
     fn variable_fact(&self, variable: &Var) -> ValueFact {
         match variable {
-            Var::Name(name) => self
-                .facts
-                .get(&name.token().to_string())
-                .copied()
-                .or_else(|| {
-                    (name.token().to_string() == "Config").then_some(ValueFact::ServerDerived)
-                })
-                .unwrap_or(ValueFact::Unknown),
+            Var::Name(name) => {
+                let name = name.token().to_string();
+                self.facts
+                    .get(&name)
+                    .copied()
+                    .or_else(|| {
+                        self.is_server_config_root(&name)
+                            .then_some(ValueFact::ServerDerived)
+                    })
+                    .unwrap_or(ValueFact::Unknown)
+            }
             Var::Expression(expression) => {
                 let path = static_field_path(expression).unwrap_or_else(|| expression.to_string());
                 if let Some(fact) = self.facts.get(&path) {
                     return *fact;
                 }
                 let root = variable_root_name(expression);
-                if root.as_deref() == Some("Config") && !self.is_shadowed_root("Config") {
-                    if let Some(fact) = self.facts.get("Config") {
+                if let Some(config) = root
+                    .as_deref()
+                    .filter(|root| self.is_server_config_root(root))
+                {
+                    if let Some(fact) = self.facts.get(config) {
                         return *fact;
                     }
                     if let Some(field) = expression.suffixes().find_map(|suffix| match suffix {
@@ -147,7 +153,7 @@ impl<'a> FlowVisitor<'a> {
                             Some(name.token().to_string())
                         }
                         _ => None,
-                    }) && let Some(fact) = self.facts.get(&format!("Config.{field}"))
+                    }) && let Some(fact) = self.facts.get(&format!("{config}.{field}"))
                     {
                         return *fact;
                     }
@@ -342,6 +348,12 @@ impl<'a> FlowVisitor<'a> {
             }
             self.facts.insert(path, *fact);
         }
+    }
+
+    /// A configured server configuration root that no handler local or
+    /// parameter shadows.
+    fn is_server_config_root(&self, name: &str) -> bool {
+        self.policy.is_server_config_root(name, self.resource_name) && !self.is_shadowed_root(name)
     }
 
     fn is_shadowed_root(&self, target: &str) -> bool {
@@ -591,8 +603,8 @@ impl FlowVisitor<'_> {
         let Prefix::Name(root) = variable.prefix() else {
             return None;
         };
-        if root.token().to_string() != "Config"
-            || self.is_shadowed_root("Config")
+        let root = root.token().to_string();
+        if !self.is_server_config_root(&root)
             || !matches!(
                 self.fact(expression),
                 ValueFact::ServerDerived | ValueFact::ServerConfigured
@@ -600,8 +612,8 @@ impl FlowVisitor<'_> {
         {
             return None;
         }
-        // `Config.<table>[item]`, with one or more static fields naming a
-        // server configuration table that the handler has not rebound.
+        // `<config root>.<table>[item]`, with one or more static fields naming
+        // a server configuration table that the handler has not rebound.
         let suffixes = variable.suffixes().collect::<Vec<_>>();
         let (
             Some(Suffix::Index(full_moon::ast::Index::Brackets {
@@ -615,7 +627,7 @@ impl FlowVisitor<'_> {
         else {
             return None;
         };
-        let mut table = String::from("Config");
+        let mut table = root;
         for field in fields {
             let Suffix::Index(full_moon::ast::Index::Dot { name, .. }) = field else {
                 return None;
