@@ -142,7 +142,9 @@ The player must come from a configured lookup for the triggering client. A field
 }
 ```
 
-A check authorizes the path it guards only when `identity` is the triggering `source` (or a direct alias) and `permission` is a string literal. Checking a client-selected player or a client-chosen permission name is reported as `guard-on-client-data`. Like ACE, a declared permission check also counts as the administrative privilege that can authorize an explicit reward. FXSEC cannot tell whether a given permission name is reserved for administrators.
+A check authorizes the path it guards only when `identity` is the triggering `source` (or a direct alias) and `permission` is a string literal. Checking a client-selected player or a client-chosen permission name is reported as `guard-on-client-data`. Like ACE, a declared permission check also counts as the administrative privilege that can authorize an explicit reward.
+
+On a path guarded by a verified ACE or permission check, a client-selected amount, item, or recipient of a money or inventory operation is usually an intended administrative tool, such as an admin menu that gives money to a chosen player. FXSEC cannot tell whether the permission name is reserved for trusted staff, so these findings are not dropped: they are reported at Low severity with a request for manual review. SQL, command, HTTP, and file findings keep their severity behind a privilege check. A condition that a client value can satisfy on its own, such as `IsPlayerAceAllowed(source, 'admin') or isAdmin`, is not a verified privilege.
 
 ### Network Callbacks
 

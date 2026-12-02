@@ -1053,5 +1053,42 @@ do
   end)
 end
 
+-- @case id=E10.19 class=10 expect=ambiguous rule=client-value-to-sink max=LOW
+-- An ACE-protected admin grant is reported for manual review, not as critical.
+do
+  RegisterNetEvent('sast:E10.19:adminGive', function(target, amount)
+    if not IsPlayerAceAllowed(source, 'sast.admin') then return end
+    exports.qbx_core:AddMoney(target, 'bank', amount, 'admin')
+  end)
+end
+
+-- @case id=E10.20 class=10 expect=ambiguous rule=client-identity max=LOW
+-- A declared framework permission check is a verified privilege too.
+do
+  RegisterNetEvent('sast:E10.20:adminGiveTo', function(target)
+    if not QBCore.Functions.HasPermission(source, 'admin') then return end
+    local player = QBCore.Functions.GetPlayer(target)
+    player.Functions.AddMoney('bank', 5000)
+  end)
+end
+
+-- @case id=E10.21 class=10 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- A client flag can bypass the ACE check, so no privilege is verified.
+do
+  RegisterNetEvent('sast:E10.21:adminOrFlag', function(target, amount, isAdmin)
+    if not (IsPlayerAceAllowed(source, 'sast.admin') or isAdmin) then return end
+    exports.qbx_core:AddMoney(target, 'bank', amount, 'admin')
+  end)
+end
+
+-- @case id=E10.22 class=10 expect=detect rule=sqli severity=CRITICAL
+-- A privilege check does not make SQL injection acceptable.
+do
+  RegisterNetEvent('sast:E10.22:adminSearch', function(name)
+    if not IsPlayerAceAllowed(source, 'sast.admin') then return end
+    MySQL.query.await("SELECT * FROM players WHERE name = '" .. name .. "'")
+  end)
+end
+
 -- Summary when loading the corpus outside FiveM.
 print(("loaded OK: %d net events registered"):format(#registered))

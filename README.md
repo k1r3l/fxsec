@@ -105,6 +105,8 @@ FXSEC004 is a bounded static analysis, not a proof of security. It follows direc
 
 A scan without findings means that FXSEC found none of the patterns it models; it does not mean that a resource is safe. When the analyzer reaches an internal limit it reports an `[analysis-incomplete]` finding instead of treating the unanalyzed code as clean. Review business decisions, such as whether a price is fair or a permission is reserved for administrators, manually.
 
+Money and inventory operations that use client-selected values behind a verified ACE or framework permission check are reported at Low severity and marked for manual review, since they are usually intended administrative tools. Injection findings, such as SQL or command execution, keep their severity behind a privilege check.
+
 ## Output
 
 - **Text** for terminal use.

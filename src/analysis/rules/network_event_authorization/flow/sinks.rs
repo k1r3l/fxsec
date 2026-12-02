@@ -12,6 +12,8 @@ use super::{
     syntax::{call_arguments, call_target, static_number},
 };
 
+const PRIVILEGED_REVIEW: &str = "A verified ACE or permission check guards this path; review manually that the permission is reserved for trusted staff and that this client input is intended.";
+
 /// The player affected by a recognized money or inventory operation.
 pub(super) enum Recipient<'a> {
     /// A declared argument holds the player's identity.
@@ -112,14 +114,40 @@ impl FlowVisitor<'_> {
         }
     }
 
-    fn report_bounded_client_value(
+    /// Reports a client-controlled value or identity reaching a money or
+    /// inventory operation. Behind a verified ACE or permission check the
+    /// operation is usually an intended administrative tool, but FXSEC cannot
+    /// tell whether the permission is reserved for trusted staff, so the
+    /// finding is kept at Low severity and asks for manual review.
+    fn report_asset(
+        &mut self,
+        call: &FunctionCall,
+        severity: Severity,
+        category: &'static str,
+        detail: &str,
+    ) {
+        if self.guards.ace_privilege {
+            self.report(
+                call,
+                Severity::Low,
+                category,
+                &format!("{detail} {PRIVILEGED_REVIEW}"),
+            );
+        } else {
+            self.report(call, severity, category, detail);
+        }
+    }
+
+    fn report_client_asset_value(
         &mut self,
         call: &FunctionCall,
         value: Option<&Expression>,
+        severity: Severity,
+        category: &'static str,
         detail: &str,
     ) {
-        if value.is_some_and(|value| self.fact(value).is_bounded_client_value()) {
-            self.report(call, Severity::Medium, "client-value-to-sink", detail);
+        if value.is_some_and(|value| self.fact(value).is_client_controlled()) {
+            self.report_asset(call, severity, category, detail);
         }
     }
 
@@ -286,21 +314,27 @@ impl FlowVisitor<'_> {
         } else {
             Severity::Critical
         };
-        self.report_client_value(
+        self.report_client_asset_value(
             call,
             sink.amount,
             value_severity,
             "client-value-to-sink",
             "Client-controlled value reaches a money operation.",
         );
-        self.report_bounded_client_value(
-            call,
-            sink.amount,
-            "A range-limited client value reaches a money operation.",
-        );
+        if sink
+            .amount
+            .is_some_and(|amount| self.fact(amount).is_bounded_client_value())
+        {
+            self.report_asset(
+                call,
+                Severity::Medium,
+                "client-value-to-sink",
+                "A range-limited client value reaches a money operation.",
+            );
+        }
         let client_recipient = self.recipient_is_client_controlled(&sink.recipient);
         if client_recipient {
-            self.report(
+            self.report_asset(
                 call,
                 Severity::High,
                 "client-identity",
@@ -323,7 +357,7 @@ impl FlowVisitor<'_> {
         let paid_catalog_item =
             sink.kind == SinkKind::InventoryAdd && self.paid_catalog_grant(sink);
         if sink.kind == SinkKind::InventoryAdd && !paid_catalog_item {
-            self.report_client_value(
+            self.report_client_asset_value(
                 call,
                 sink.item,
                 Severity::Critical,
@@ -331,7 +365,7 @@ impl FlowVisitor<'_> {
                 "Client-controlled item reaches an inventory operation.",
             );
         }
-        self.report_client_value(
+        self.report_client_asset_value(
             call,
             sink.amount,
             Severity::Critical,
@@ -340,7 +374,7 @@ impl FlowVisitor<'_> {
         );
         let client_recipient = self.recipient_is_client_controlled(&sink.recipient);
         if client_recipient {
-            self.report(
+            self.report_asset(
                 call,
                 Severity::High,
                 "client-identity",

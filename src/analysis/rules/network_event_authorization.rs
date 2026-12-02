@@ -205,6 +205,43 @@ mod tests {
     }
 
     #[test]
+    fn verified_privilege_downgrades_asset_findings_for_manual_review() {
+        let findings = InsecureNetworkEventRule.analyze(&resource_with_source(
+            "server/events.lua",
+            "RegisterNetEvent('give', function(target, amount) if not IsPlayerAceAllowed(source, 'admin') then return end; exports.qbx_core:AddMoney(target, 'bank', amount) end)",
+            ExecutionSide::Server,
+        ));
+        for category in ["[client-value-to-sink]", "[client-identity]"] {
+            assert!(
+                findings
+                    .iter()
+                    .any(|finding| finding.severity == Severity::Low
+                        && finding.message.contains(category)
+                        && finding.message.contains("review manually")),
+                "{category}: {findings:?}"
+            );
+        }
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.severity == Severity::Low)
+        );
+
+        // Only the guarded branch is privileged.
+        let unguarded = InsecureNetworkEventRule.analyze(&resource_with_source(
+            "server/events.lua",
+            "RegisterNetEvent('give', function(target, amount) if IsPlayerAceAllowed(source, 'admin') then print('admin') end; exports.qbx_core:AddMoney(target, 'bank', amount) end)",
+            ExecutionSide::Server,
+        ));
+        assert!(
+            unguarded
+                .iter()
+                .any(|finding| finding.severity == Severity::Critical),
+            "{unguarded:?}"
+        );
+    }
+
+    #[test]
     fn server_config_roots_come_from_policy() {
         let shop = "RegisterNetEvent('buy', function(item) local player = QBCore.Functions.GetPlayer(source); if not player then return end; local price = Shared.Items[item]; if not price then return end; if player.Functions.RemoveMoney('cash', price) then player.Functions.AddItem(item, 1) end end)";
         let reward = "RegisterNetEvent('pay', function() local player = QBCore.Functions.GetPlayer(source); player.Functions.AddMoney('cash', Shared.Reward) end)";

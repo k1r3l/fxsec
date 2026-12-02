@@ -65,7 +65,7 @@ fn annotated_event_corpus_matches_its_contract() {
         .filter(|(offset, _)| *offset == 0 || CORPUS.as_bytes()[offset - 1] == b'\n')
         .map(|(offset, _)| offset)
         .collect::<Vec<_>>();
-    assert_eq!(markers.len(), 93, "all annotated cases must be exercised");
+    assert_eq!(markers.len(), 97, "all annotated cases must be exercised");
 
     for (index, start) in markers.iter().copied().enumerate() {
         let end = markers.get(index + 1).copied().unwrap_or(CORPUS.len());
