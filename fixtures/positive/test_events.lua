@@ -1025,5 +1025,33 @@ do
   end)
 end
 
+-- @case id=E10.17 class=10 expect=clean rule=client-value-to-sink strict=yes
+-- The catalog may be any server configuration table, including nested ones.
+do
+  RegisterNetEvent('sast:E10.17:buyFromNestedCatalog', function(item)
+    local player = QBCore.Functions.GetPlayer(source)
+    if not player then return end
+    local price = Config.Shop.Items[item]
+    if not price then return end
+    if player.Functions.RemoveMoney('cash', price, 'shop') then
+      player.Functions.AddItem(item, 1)
+    end
+  end)
+end
+
+-- @case id=E10.18 class=10 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- A catalog table replaced with client data no longer validates the item.
+do
+  RegisterNetEvent('sast:E10.18:clientCatalog', function(item, catalog)
+    local player = QBCore.Functions.GetPlayer(source)
+    Config.Items = catalog
+    local price = Config.Items[item]
+    if not price then return end
+    if player.Functions.RemoveMoney('cash', price) then
+      player.Functions.AddItem(item, 1)
+    end
+  end)
+end
+
 -- Summary when loading the corpus outside FiveM.
 print(("loaded OK: %d net events registered"):format(#registered))

@@ -597,24 +597,40 @@ impl FlowVisitor<'_> {
                 self.fact(expression),
                 ValueFact::ServerDerived | ValueFact::ServerConfigured
             )
-            || self
-                .facts
-                .get("Config.prices")
-                .is_some_and(|fact| *fact != ValueFact::ServerDerived)
         {
             return None;
         }
+        // `Config.<table>[item]`, with one or more static fields naming a
+        // server configuration table that the handler has not rebound.
         let suffixes = variable.suffixes().collect::<Vec<_>>();
-        let [
-            Suffix::Index(full_moon::ast::Index::Dot { name: table, .. }),
-            Suffix::Index(full_moon::ast::Index::Brackets {
+        let (
+            Some(Suffix::Index(full_moon::ast::Index::Brackets {
                 expression: item, ..
-            }),
-        ] = suffixes.as_slice()
+            })),
+            fields,
+        ) = (
+            suffixes.last(),
+            &suffixes[..suffixes.len().saturating_sub(1)],
+        )
         else {
             return None;
         };
-        if table.token().to_string() != "prices" {
+        let mut table = String::from("Config");
+        for field in fields {
+            let Suffix::Index(full_moon::ast::Index::Dot { name, .. }) = field else {
+                return None;
+            };
+            table.push('.');
+            table.push_str(&name.token().to_string());
+            if self
+                .facts
+                .get(&table)
+                .is_some_and(|fact| *fact != ValueFact::ServerDerived)
+            {
+                return None;
+            }
+        }
+        if fields.is_empty() {
             return None;
         }
         let Expression::Var(Var::Name(item)) = item else {
