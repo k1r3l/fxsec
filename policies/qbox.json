@@ -3,6 +3,7 @@
   "frameworks": [
     {
       "id": "qbox",
+      "player_job_fields": ["PlayerData.job.name"],
       "player_lookups": ["exports.qbx_core.GetPlayer", "exports.qbx_core.GetPlayerByCitizenId"],
       "sinks": [
         {

@@ -145,7 +145,7 @@ impl FlowVisitor<'_> {
             ));
         }
         let (receiver, method) = self.policy.player_method(&target)?;
-        if self.is_local_path(receiver) && !self.is_player_receiver(receiver) {
+        if !self.is_player_receiver(receiver) {
             return None;
         }
         Some(SinkCall::new(

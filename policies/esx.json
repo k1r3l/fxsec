@@ -1,0 +1,25 @@
+{
+  "version": 2,
+  "frameworks": [
+    {
+      "id": "esx",
+      "core_objects": [
+        { "factory": "exports.es_extended.getSharedObject", "root": "ESX" }
+      ],
+      "callbacks": [
+        { "target": "ESX.RegisterServerCallback", "signature": "source_reply_payload" }
+      ],
+      "player_lookups": ["ESX.GetPlayerFromId", "ESX.GetPlayerFromIdentifier"],
+      "player_job_fields": ["job.name"],
+      "player_methods": [
+        { "method": "addMoney", "kind": "money_add", "arguments": { "amount": 1 } },
+        { "method": "removeMoney", "kind": "money_remove", "arguments": { "amount": 1 } },
+        { "method": "addAccountMoney", "kind": "money_add", "arguments": { "account": 1, "amount": 2 } },
+        { "method": "removeAccountMoney", "kind": "money_remove", "arguments": { "account": 1, "amount": 2 } },
+        { "method": "addInventoryItem", "kind": "inventory_add", "arguments": { "item": 1, "amount": 2 } },
+        { "method": "removeInventoryItem", "kind": "inventory_remove", "arguments": { "item": 1, "amount": 2 } },
+        { "method": "addWeapon", "kind": "inventory_add", "arguments": { "item": 1 } }
+      ]
+    }
+  ]
+}

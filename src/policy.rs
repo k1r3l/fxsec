@@ -21,6 +21,7 @@ pub struct Policy {
     sinks: Vec<SinkSpec>,
     player_methods: Vec<PlayerMethodSpec>,
     core_objects: Vec<CoreObjectSpec>,
+    player_job_fields: Vec<String>,
 }
 
 impl Default for Policy {
@@ -33,12 +34,14 @@ impl Default for Policy {
             sinks: Vec::new(),
             player_methods: Vec::new(),
             core_objects: Vec::new(),
+            player_job_fields: Vec::new(),
         };
         for contents in [
             include_str!("../policies/ox_lib.json"),
             include_str!("../policies/qbcore.json"),
             include_str!("../policies/qbox.json"),
             include_str!("../policies/ox_inventory.json"),
+            include_str!("../policies/esx.json"),
         ] {
             let builtin = Policy::parse_document(contents).expect("bundled policy must parse");
             policy.merge(builtin).expect("bundled policy must validate");
@@ -222,6 +225,8 @@ struct FrameworkDocument {
     player_methods: Vec<PlayerMethodSpec>,
     #[serde(default)]
     core_objects: Vec<CoreObjectSpec>,
+    #[serde(default)]
+    player_job_fields: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -300,6 +305,7 @@ impl Policy {
                     + framework.sinks.len()
                     + framework.player_methods.len()
                     + framework.core_objects.len()
+                    + framework.player_job_fields.len()
             })
             .sum::<usize>();
         if self.callbacks.len()
@@ -307,6 +313,7 @@ impl Policy {
             + self.sinks.len()
             + self.player_methods.len()
             + self.core_objects.len()
+            + self.player_job_fields.len()
             + added_contracts
             > MAX_FRAMEWORK_CONTRACTS
         {
@@ -360,6 +367,7 @@ impl Policy {
         let mut sinks = self.sinks.clone();
         let mut player_methods = self.player_methods.clone();
         let mut core_objects = self.core_objects.clone();
+        let mut player_job_fields = self.player_job_fields.clone();
         for framework in document.frameworks {
             if !valid_resource(&framework.id) {
                 bail!("invalid framework id `{}`", framework.id);
@@ -445,6 +453,14 @@ impl Policy {
                     core_objects.push(core);
                 }
             }
+            for field in framework.player_job_fields {
+                if !valid_method(&field) {
+                    bail!("invalid player job field `{field}`");
+                }
+                if !player_job_fields.contains(&field) {
+                    player_job_fields.push(field);
+                }
+            }
         }
         let mut targets = HashSet::new();
         for target in callbacks
@@ -464,6 +480,7 @@ impl Policy {
         self.sinks = sinks;
         self.player_methods = player_methods;
         self.core_objects = core_objects;
+        self.player_job_fields = player_job_fields;
         Ok(())
     }
 
@@ -478,6 +495,10 @@ impl Policy {
     }
     pub fn core_objects(&self) -> &[CoreObjectSpec] {
         &self.core_objects
+    }
+    /// Field paths below a player object that hold the player's job name.
+    pub fn player_job_fields(&self) -> &[String] {
+        &self.player_job_fields
     }
     pub fn is_player_lookup(&self, target: &str) -> bool {
         self.player_lookups.iter().any(|known| known == target)

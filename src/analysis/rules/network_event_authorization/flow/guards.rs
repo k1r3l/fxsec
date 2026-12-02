@@ -13,6 +13,21 @@ use super::{
     },
 };
 
+/// Whether the handler wrote the job field or one of its parents, so the
+/// value no longer comes from the framework.
+fn job_field_was_written(
+    facts: &std::collections::HashMap<String, ValueFact>,
+    player: &str,
+    field: &str,
+) -> bool {
+    let mut path = player.to_owned();
+    field.split('.').any(|part| {
+        path.push('.');
+        path.push_str(part);
+        facts.contains_key(&path)
+    })
+}
+
 impl FlowVisitor<'_> {
     pub(super) fn record_condition_guard(&mut self, condition: &Expression, truth: bool) {
         self.guards.client_controlled |= self.condition_uses_client_data(condition);
@@ -140,10 +155,10 @@ impl FlowVisitor<'_> {
                 };
                 self.facts.iter().any(|(name, fact)| {
                     *fact == ValueFact::ServerPlayer
-                        && path == format!("{name}.PlayerData.job.name")
-                        && ["PlayerData", "PlayerData.job", "PlayerData.job.name"]
-                            .iter()
-                            .all(|field| !self.facts.contains_key(&format!("{name}.{field}")))
+                        && self.policy.player_job_fields().iter().any(|field| {
+                            path == format!("{name}.{field}")
+                                && !job_field_was_written(&self.facts, name, field)
+                        })
                 }) && matches!(&**rhs, Expression::String(_))
                     && matches!(
                         (binop, truth),

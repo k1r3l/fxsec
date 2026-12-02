@@ -9,6 +9,7 @@
       "callbacks": [
         { "target": "QBCore.Functions.CreateCallback", "signature": "source_reply_payload" }
       ],
+      "player_job_fields": ["PlayerData.job.name"],
       "player_lookups": ["QBCore.Functions.GetPlayer", "QBCore.Functions.GetPlayerByCitizenId"],
       "player_methods": [
         { "method": "Functions.AddMoney", "kind": "money_add", "arguments": { "account": 1, "amount": 2 } },

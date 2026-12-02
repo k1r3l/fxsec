@@ -39,6 +39,7 @@ Each entry has an `id` and can contain these types of contracts:
 - `sinks`
 - `player_methods`
 - `core_objects`
+- `player_job_fields`
 
 ### Framework ID
 
@@ -98,6 +99,25 @@ A local or global assigned from the factory call refers to the `root` table, wha
 The binding is not recognized when `exports` is shadowed, when the call result is indexed further (`GetCoreObject().Shared`), or after the variable or the callback field is reassigned. Event-based acquisition, such as `TriggerEvent('QBCore:GetObject', function(obj) QBCore = obj end)`, is not modeled.
 
 Core objects affect registration discovery. Inside a handler, player lookups and sinks are matched by their spelled target, so `Core.Functions.GetPlayer` matches only a lookup declared with that spelling.
+
+### Player Job Fields
+
+A job check on a server-side player, such as `if player.PlayerData.job.name ~= 'police' then return end`, is accepted as authorization. `player_job_fields` declares where a framework's player object stores the job name, relative to the player:
+
+```json
+{
+    "version": 2,
+    "frameworks": [
+        {
+            "id": "my_framework",
+            "player_lookups": ["MyFramework.GetPlayer"],
+            "player_job_fields": ["job.name"]
+        }
+    ]
+}
+```
+
+The player must come from a configured lookup for the triggering client. A field written by the handler, or a write to one of its parents, is not accepted. Method-based accessors such as `xPlayer.getJob().name` are not modeled.
 
 ### Network Callbacks
 
@@ -211,7 +231,7 @@ Many frameworks return a player object whose methods change money or inventory, 
 
 The receiver is the affected player, so player methods cannot declare a `recipient`. Positions do not count the receiver, also for `player:Method(...)` calls.
 
-On a local variable, a method is recognized only when the variable holds the result of a configured player lookup. A local bound to any other value is not treated as a player, which keeps unrelated APIs with the same method name out of the sink catalog. When the same method path is declared by several frameworks, the declarations must be identical.
+A method is recognized only when its receiver holds the result of a configured player lookup in the analyzed handler, for example `local xPlayer = ESX.GetPlayerFromId(source)`. Any other receiver, including a global whose value the handler does not establish, is not treated as a player; this keeps unrelated APIs with the same method name, such as `Bank.addMoney(amount)`, out of the sink catalog. When the same method path is declared by several frameworks, the declarations must be identical.
 
 #### Sale Removal Verification
 
@@ -338,6 +358,9 @@ FXSEC loads its built-in profiles automatically:
 - `qbcore`
 - `qbox`
 - `ox_inventory`
+- `esx`
+
+The bundled files in [`policies/`](../policies) are complete examples of every contract type.
 
 Additional policy documents are merged with these defaults.
 
@@ -366,7 +389,7 @@ The current limits are:
 | Excluded directories |             128 |
 | Framework contracts  |             256 |
 
-Framework contracts include callbacks, player lookups, sinks, player methods, and core objects. These limits apply to the combined policy, including built-in contracts.
+Framework contracts include callbacks, player lookups, sinks, player methods, core objects, and player job fields. These limits apply to the combined policy, including built-in contracts.
 
 Other validation requirements include:
 

@@ -939,5 +939,64 @@ do
   end)
 end
 
+-- @case id=E10.08 class=10 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- ESX player money method with a client amount.
+do
+  ESX = exports['es_extended']:getSharedObject()
+  RegisterNetEvent('sast:E10.08:esxPay', function(amount)
+    local xPlayer = ESX.GetPlayerFromId(source)
+    xPlayer.addMoney(amount, 'job')
+  end)
+end
+
+-- @case id=E10.09 class=10 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- ESX server callback registered through the shared object local.
+do
+  local ESX = exports.es_extended:getSharedObject()
+  ESX.RegisterServerCallback('sast:E10.09:give', function(source, cb, item, count)
+    local xPlayer = ESX.GetPlayerFromId(source)
+    xPlayer.addInventoryItem(item, count)
+    cb(true)
+  end)
+end
+
+-- @case id=E10.10 class=10 expect=clean rule=missing-authorization strict=yes
+-- ESX job field on a server-side player authorizes a weapon grant.
+do
+  RegisterNetEvent('sast:E10.10:esxArmory', function()
+    local xPlayer = ESX.GetPlayerFromId(source)
+    if not xPlayer or xPlayer.job.name ~= 'police' then return end
+    xPlayer.addWeapon('weapon_pistol', 50)
+  end)
+end
+
+-- @case id=E10.11 class=10 expect=detect rule=missing-authorization severity=MEDIUM
+-- ESX weapon grant without a server-side authorization guard.
+do
+  RegisterNetEvent('sast:E10.11:esxFreeWeapon', function()
+    local xPlayer = ESX.GetPlayerFromId(source)
+    xPlayer.addWeapon('weapon_pistol', 50)
+  end)
+end
+
+-- @case id=E10.12 class=10 expect=clean rule=client-value-to-sink strict=yes
+-- A method name shared with ESX on a value that is not a looked-up player.
+do
+  RegisterNetEvent('sast:E10.12:unrelatedMethod', function(amount)
+    local ledger = Ledger.Open(source)
+    ledger.addMoney(amount)
+    Bank.addMoney(amount)
+  end)
+end
+
+-- @case id=E10.13 class=10 expect=detect rule=client-identity severity=HIGH
+-- ESX account payment to a client-selected player.
+do
+  RegisterNetEvent('sast:E10.13:esxGiveTo', function(target)
+    local xTarget = ESX.GetPlayerFromId(target)
+    xTarget.addAccountMoney('bank', 500)
+  end)
+end
+
 -- Summary when loading the corpus outside FiveM.
 print(("loaded OK: %d net events registered"):format(#registered))
