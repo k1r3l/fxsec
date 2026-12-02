@@ -112,6 +112,8 @@ A scan without findings means that FXSEC found none of the patterns it models; i
 
 Money and inventory operations that use client-selected values behind a verified ACE or framework permission check are reported at Low severity and marked for manual review, since they are usually intended administrative tools. Injection findings, such as SQL or command execution, keep their severity behind a privilege check.
 
+Known gaps and planned work are listed in the [roadmap](ROADMAP.md).
+
 ## Output
 
 - **Text** for terminal use.
