@@ -5,6 +5,7 @@
 It scans Lua code used in FiveM resources and reports security issues in the source code and parses Lua into an AST and uses that representation to inspect code structure, resolve local bindings and follow selected data flows. Scanned code is never executed.
 
 [![CI](https://github.com/k1r3l/fxsec/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/k1r3l/fxsec/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 ## What it checks
 
@@ -121,7 +122,3 @@ Known gaps and planned work are listed in the [roadmap](ROADMAP.md).
 - **SARIF** for static analysis reporting workflows.
 
 The text output includes source locations so findings can be traced back to the relevant code. JSON and SARIF can be used to process results outside FXSEC.
-
-## License
-
-FXSEC is released under MIT. See [LICENSE](LICENSE) for details.
