@@ -13,8 +13,7 @@ FXSEC currently includes four rules:
 
 | Rule         | Description                                                                                                                      |
 | ------------ | -------------------------------------------------------------------------------------------------------------------------------- |
-| **FXSEC001** | Detects potentially unsafe dynamic code execution, including selected uses of `load`, `loadstring` and related loading patterns. |
-| **FXSEC002** | Finds server-side Lua files that may be exposed to clients through `fxmanifest.lua` declarations.                                |
+| **FXSEC001** | Detects dynamic code and command execution (`load`, `loadstring`, `dofile`, `os.execute`, `io.popen`), including when it is concealed: through aliases and conditional reassignments, `_G`/`_ENV` lookups, `rawget`, keys built from `string.char`, concatenation, `table.concat` or `:reverse()`, and `pcall`/`xpcall` wrappers. Severity reflects where the code comes from: HTTP responses, payloads embedded in resource files, local files or literals. || **FXSEC002** | Finds server-side Lua files that may be exposed to clients through `fxmanifest.lua` declarations.                                |
 | **FXSEC003** | Detects credentials, including Discord webhooks and Fivemanage API keys, in files distributed to clients.                        |
 | **FXSEC004** | Analyzes network events and callbacks for unsafe use of client-controlled data and missing authorization checks.                 |
 
@@ -112,6 +111,8 @@ FXSEC004 is a bounded static analysis, not a proof of security. It follows direc
 A scan without findings means that FXSEC found none of the patterns it models; it does not mean that a resource is safe. When the analyzer reaches an internal limit it reports an `[analysis-incomplete]` finding instead of treating the unanalyzed code as clean. Review business decisions, such as whether a price is fair or a permission is reserved for administrators, manually.
 
 Money and inventory operations that use client-selected values behind a verified ACE or framework permission check are reported at Low severity and marked for manual review, since they are usually intended administrative tools. Injection findings, such as SQL or command execution, keep their severity behind a privilege check.
+
+FXSEC001 folds constant keys within fixed bounds, and it does not track values through table fields, function returns or user-defined decoders. HTTP-sourced code is tracked only through inline `PerformHttpRequest` callbacks.
 
 Known gaps and planned work are listed in the [roadmap](ROADMAP.md).
 
