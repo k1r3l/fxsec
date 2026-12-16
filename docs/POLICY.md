@@ -112,7 +112,7 @@ FXSEC then runs an inline callback passed to `TriggerEvent` with that event name
 
 The bundled profiles declare `esx:getSharedObject` (ESX) and `QBCore:GetObject` (QBCore). Current versions of both frameworks expose the object through exports; the events are kept for resources written against older versions.
 
-Core objects affect registration discovery. Inside a handler, player lookups and sinks are matched by their spelled target, so `Core.Functions.GetPlayer` matches only a lookup declared with that spelling.
+Inside a handler, a name that held the framework table when the handler was registered stays an alias of it: after `local Core = exports['qb-core']:GetCoreObject()`, `Core.Functions.GetPlayer`, `Core.Functions.HasPermission` and other calls match the contracts declared under `QBCore`. A file-level alias of a part of the table, such as `local Functions = QBCore.Functions`, works the same way. The alias does not apply when the handler declares a local or a parameter with that name, or assigns to it; a reassignment at file level after the handler was registered is not tracked.
 
 ### Player Job Fields
 

@@ -277,7 +277,7 @@ impl FlowVisitor<'_> {
         let Expression::FunctionCall(call) = atom else {
             return false;
         };
-        let Some(target) = call_target(call) else {
+        let Some(target) = call_target(call).map(|target| self.canonical_target(target)) else {
             return false;
         };
         let (identity, permission) = if target == "IsPlayerAceAllowed" {

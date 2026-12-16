@@ -4907,6 +4907,85 @@ mod tests {
         assert_eq!(findings[0].severity, Severity::Critical);
     }
 
+    #[test]
+    fn renamed_core_objects_resolve_framework_contracts_inside_handlers() {
+        let findings = findings_for(
+            r#"
+                local Core = exports['qb-core']:GetCoreObject()
+                local Functions = QBCore.Functions
+                Core.Functions.CreateCallback('alias:give', function(source, cb, amount)
+                    local Player = Core.Functions.GetPlayer(source)
+                    Player.Functions.AddMoney('cash', amount)
+                end)
+                RegisterNetEvent('alias:field', function(amount)
+                    local Player = Functions.GetPlayer(source)
+                    Player.Functions.AddMoney('cash', amount)
+                end)
+                RegisterNetEvent('alias:armory', function()
+                    local Player = Core.Functions.GetPlayer(source)
+                    if Player.PlayerData.job.name ~= 'police' then return end
+                    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+                end)
+                RegisterNetEvent('alias:kick', function(target)
+                    if not Core.Functions.HasPermission(source, 'admin') then return end
+                    DropPlayer(target, 'kicked')
+                end)
+            "#,
+        );
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        assert!(findings.iter().all(|finding| {
+            finding.severity == Severity::Critical
+                && finding.message.contains("[client-value-to-sink]")
+        }));
+    }
+
+    #[test]
+    fn shadowed_or_replaced_core_aliases_are_not_framework_contracts() {
+        let findings = findings_for(
+            r#"
+                local Core = exports['qb-core']:GetCoreObject()
+                RegisterNetEvent('alias:shadowed', function(amount)
+                    local Core = Fake.Load()
+                    local Player = Core.Functions.GetPlayer(source)
+                    Player.Functions.AddMoney('cash', amount)
+                end)
+                RegisterNetEvent('alias:reassigned', function(amount)
+                    Core = Fake.Load()
+                    local Player = Core.Functions.GetPlayer(source)
+                    Player.Functions.AddMoney('cash', amount)
+                end)
+                RegisterNetEvent('alias:parameter', function(Core, amount)
+                    local Player = Core.Functions.GetPlayer(source)
+                    Player.Functions.AddMoney('cash', amount)
+                end)
+            "#,
+        );
+        assert!(findings.is_empty(), "{findings:?}");
+
+        let findings = findings_for(
+            r#"
+                local Core = exports['qb-core']:GetCoreObject()
+                Core = Fake.Load()
+                RegisterNetEvent('alias:replaced-before-registration', function()
+                    local Player = Core.Functions.GetPlayer(source)
+                    if Player.PlayerData.job.name ~= 'police' then return end
+                    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+                end)
+                local Other = {}
+                RegisterNetEvent('alias:unrelated-table', function()
+                    if not Other.Functions.HasPermission(source, 'admin') then return end
+                    DropPlayer(source, 'kicked')
+                end)
+            "#,
+        );
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.message.contains("[missing-authorization]"))
+        );
+    }
+
     fn resource_with_source(path: &str, source: &str, side: ExecutionSide) -> Resource {
         let root = PathBuf::from("fixture");
         let manifest_source = match side {

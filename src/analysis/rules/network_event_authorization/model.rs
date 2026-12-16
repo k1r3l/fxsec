@@ -45,6 +45,9 @@ pub(crate) struct Handler {
     pub parameters: Vec<HandlerParameter>,
     pub body: FunctionBody,
     pub helpers: HashMap<String, FunctionBody>,
+    /// File-level names bound to a framework table under another name when
+    /// the handler was registered, mapped to the table's canonical path.
+    pub core_aliases: HashMap<String, String>,
     pub path: PathBuf,
     pub line: usize,
     pub column: usize,
@@ -78,6 +81,7 @@ impl EventModel {
 struct HandlerContext {
     path: PathBuf,
     helpers: HashMap<String, FunctionBody>,
+    core_aliases: HashMap<String, String>,
     line: usize,
     column: usize,
 }
@@ -86,12 +90,14 @@ impl HandlerContext {
     fn new(
         path: PathBuf,
         helpers: HashMap<String, FunctionBody>,
+        core_aliases: HashMap<String, String>,
         line: usize,
         column: usize,
     ) -> Self {
         Self {
             path,
             helpers,
+            core_aliases,
             line,
             column,
         }
@@ -134,6 +140,7 @@ fn build_handler_with_signature(
         parameters,
         body,
         helpers: context.helpers,
+        core_aliases: context.core_aliases,
         path: context.path,
         line: context.line,
         column: context.column,

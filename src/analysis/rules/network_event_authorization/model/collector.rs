@@ -45,6 +45,7 @@ pub(super) enum Registration {
         event_name: String,
         handler: Option<FunctionBody>,
         helpers: HashMap<String, FunctionBody>,
+        core_aliases: HashMap<String, String>,
         path: Vec<(usize, usize)>,
         line: usize,
         column: usize,
@@ -54,6 +55,7 @@ pub(super) enum Registration {
         signature: HandlerSignature,
         handler: Option<FunctionBody>,
         helpers: HashMap<String, FunctionBody>,
+        core_aliases: HashMap<String, String>,
         line: usize,
         column: usize,
     },
@@ -61,6 +63,7 @@ pub(super) enum Registration {
         event_name: String,
         handler: Option<FunctionBody>,
         helpers: HashMap<String, FunctionBody>,
+        core_aliases: HashMap<String, String>,
         path: Vec<(usize, usize)>,
         line: usize,
         column: usize,
@@ -805,6 +808,27 @@ impl EventCollector {
         functions
     }
 
+    /// Names visible at this point that hold a framework table under
+    /// another name, such as `Core` after
+    /// `local Core = exports['qb-core']:GetCoreObject()`, mapped to the
+    /// table's canonical path.
+    fn visible_core_aliases(&self) -> HashMap<String, String> {
+        let mut aliases = HashMap::new();
+        for scope in std::iter::once(&self.globals).chain(&self.scopes) {
+            for (name, binding) in scope {
+                match binding {
+                    Binding::TableAlias(table) if table != name => {
+                        aliases.insert(name.clone(), table.clone());
+                    }
+                    _ => {
+                        aliases.remove(name);
+                    }
+                }
+            }
+        }
+        aliases
+    }
+
     fn event_name(&self, call: &FunctionCall) -> Option<String> {
         call_string_argument(call, 0).or_else(|| {
             let expression = call_arguments(call).into_iter().next()?;
@@ -847,6 +871,7 @@ impl EventCollector {
                 event_name,
                 handler: self.handler_argument(call, 1),
                 helpers,
+                core_aliases: self.visible_core_aliases(),
                 path: self.branch_path.clone(),
                 line,
                 column,
@@ -868,6 +893,7 @@ impl EventCollector {
                 signature,
                 handler: self.handler_argument(call, 1),
                 helpers,
+                core_aliases: self.visible_core_aliases(),
                 line,
                 column,
             });

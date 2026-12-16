@@ -1299,5 +1299,37 @@ do
   end)
 end
 
+-- @case id=E10.44 class=10 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- A renamed QBCore object resolves the player lookup inside the handler.
+do
+  local Core = exports['qb-core']:GetCoreObject()
+  Core.Functions.CreateCallback('sast:E10.44:aliasPay', function(source, cb, amount)
+    local Player = Core.Functions.GetPlayer(source)
+    Player.Functions.AddMoney('cash', amount)
+    cb(true)
+  end)
+end
+
+-- @case id=E10.45 class=10 expect=clean rule=missing-authorization strict=yes
+-- A permission check through a renamed QBCore object authorizes moderation.
+do
+  local Core = exports['qb-core']:GetCoreObject()
+  RegisterNetEvent('sast:E10.45:aliasKick', function(target)
+    if not Core.Functions.HasPermission(source, 'admin') then return end
+    DropPlayer(target, 'kicked')
+  end)
+end
+
+-- @case id=E10.46 class=10 expect=detect rule=missing-authorization severity=HIGH
+-- A handler-local table with the alias name is not the framework.
+do
+  local Core = exports['qb-core']:GetCoreObject()
+  RegisterNetEvent('sast:E10.46:shadowedAlias', function(target)
+    local Core = { Functions = { HasPermission = function() return true end } }
+    if not Core.Functions.HasPermission(source, 'admin') then return end
+    DropPlayer(target, 'kicked')
+  end)
+end
+
 -- Summary when loading the corpus outside FiveM.
 print(("loaded OK: %d net events registered"):format(#registered))

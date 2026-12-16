@@ -49,6 +49,7 @@ struct FlowVisitor<'a> {
     rebound_table_paths: HashSet<String>,
     definitely_rebound_paths: HashSet<String>,
     helpers: &'a HashMap<String, FunctionBody>,
+    core_aliases: &'a HashMap<String, String>,
     active_helpers: HashSet<String>,
     guards: Guards,
     terminated: bool,
@@ -89,6 +90,7 @@ impl<'a> FlowVisitor<'a> {
             rebound_table_paths: HashSet::new(),
             definitely_rebound_paths: HashSet::new(),
             helpers: &handler.helpers,
+            core_aliases: &handler.core_aliases,
             active_helpers: HashSet::new(),
             guards: Guards::default(),
             terminated: false,
@@ -167,8 +169,32 @@ impl<'a> FlowVisitor<'a> {
         }
     }
 
+    /// Rewrites a call target spelled through a file-level framework alias
+    /// to the framework's canonical path, so `Core.Functions.GetPlayer`
+    /// matches the `QBCore.Functions.GetPlayer` contract after
+    /// `local Core = exports['qb-core']:GetCoreObject()`. The alias is not
+    /// applied when the handler shadows or reassigns its name.
+    fn canonical_target(&self, target: String) -> String {
+        let Some((root, rest)) = target.split_once('.') else {
+            return target;
+        };
+        match self.core_aliases.get(root) {
+            Some(table)
+                if !self.parameter_names.contains(root)
+                    && !self
+                        .local_scopes
+                        .iter()
+                        .any(|scope| scope.contains_key(root))
+                    && !self.is_rebound_target(root) =>
+            {
+                format!("{table}.{rest}")
+            }
+            _ => target,
+        }
+    }
+
     fn call_result_fact(&self, call: &FunctionCall) -> ValueFact {
-        let target = call_target(call);
+        let target = call_target(call).map(|target| self.canonical_target(target));
         if target
             .as_deref()
             .is_some_and(|target| self.is_shadowed_root(target) || self.is_rebound_target(target))
@@ -585,8 +611,8 @@ impl FlowVisitor<'_> {
     fn record_purchase_binding(&mut self, name: &str, expression: &Expression) {
         if let Expression::FunctionCall(call) = expression
             && call_target(call)
-                .as_deref()
-                .is_some_and(|target| self.policy.is_player_lookup(target))
+                .map(|target| self.canonical_target(target))
+                .is_some_and(|target| self.policy.is_player_lookup(&target))
             && self.call_result_fact(call) == ValueFact::ServerPlayer
             && call_arguments(call)
                 .first()
@@ -1108,6 +1134,7 @@ impl FlowVisitor<'_> {
             rebound_table_paths: self.rebound_table_paths.clone(),
             definitely_rebound_paths: helper_rebounds,
             helpers: self.helpers,
+            core_aliases: self.core_aliases,
             active_helpers: self.active_helpers.clone(),
             guards: self.guards.clone(),
             terminated: false,

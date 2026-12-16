@@ -155,7 +155,7 @@ impl FlowVisitor<'_> {
     /// A method is recognized on a local receiver only when that receiver
     /// holds a player returned by a configured lookup.
     pub(super) fn resolve_sink<'c>(&self, call: &'c FunctionCall) -> Option<SinkCall<'c>> {
-        let target = sink_target(call)?;
+        let target = self.canonical_target(sink_target(call)?);
         if self.is_definitely_rebound_target(&target) {
             return None;
         }
@@ -216,7 +216,7 @@ impl FlowVisitor<'_> {
     }
 
     pub(super) fn inspect_sink(&mut self, call: &FunctionCall) {
-        let Some(target) = sink_target(call) else {
+        let Some(target) = sink_target(call).map(|target| self.canonical_target(target)) else {
             return;
         };
         if let Some(sink) = self.resolve_sink(call) {

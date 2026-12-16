@@ -6,7 +6,6 @@ This file tracks known gaps and planned work. FXSEC004 is a bounded analysis; th
 
 ### Framework coverage
 
-- **Renamed core object aliases inside handlers.** `local Core = exports['qb-core']:GetCoreObject()` keeps `Core.Functions.CreateCallback` recognized as a registration, but inside the handler `Core.Functions.GetPlayer` does not match the `QBCore.Functions.GetPlayer` lookup, because flow analysis does not see file-level bindings.
 - **ox_inventory rewards.** A server-fixed grant such as `exports.ox_inventory:AddItem(source, 'money', 500)` without guards does not produce an `unguarded-reward` finding; reward checks are modeled for money sinks only.
 - **SQL transactions.** `MySQL.transaction` is not a SQL sink, because its argument mixes query text with parameter values. Modeling it requires reading the query fields of the transaction table separately.
 

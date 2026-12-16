@@ -268,6 +268,7 @@ impl Visitor for EventCollector {
                     event_name,
                     handler: self.handler_argument(call, 1),
                     helpers,
+                    core_aliases: self.visible_core_aliases(),
                     path: self.branch_path.clone(),
                     line,
                     column,

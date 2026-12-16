@@ -53,6 +53,7 @@ impl EventModel {
                         event_name,
                         handler,
                         helpers,
+                        core_aliases,
                         line,
                         column,
                         ..
@@ -62,7 +63,13 @@ impl EventModel {
                                 event_name,
                                 HandlerKind::NetworkEvent,
                                 handler,
-                                HandlerContext::new(source.path.clone(), helpers, line, column),
+                                HandlerContext::new(
+                                    source.path.clone(),
+                                    helpers,
+                                    core_aliases,
+                                    line,
+                                    column,
+                                ),
                             ));
                         }
                     }
@@ -71,6 +78,7 @@ impl EventModel {
                         signature,
                         handler,
                         helpers,
+                        core_aliases,
                         line,
                         column,
                         ..
@@ -81,7 +89,13 @@ impl EventModel {
                                 HandlerKind::Callback,
                                 signature,
                                 handler,
-                                HandlerContext::new(source.path.clone(), helpers, line, column),
+                                HandlerContext::new(
+                                    source.path.clone(),
+                                    helpers,
+                                    core_aliases,
+                                    line,
+                                    column,
+                                ),
                             ));
                         }
                     }
@@ -89,6 +103,7 @@ impl EventModel {
                         event_name,
                         handler,
                         helpers,
+                        core_aliases,
                         path,
                         line,
                         column,
@@ -120,7 +135,13 @@ impl EventModel {
                             event_name,
                             HandlerKind::NetworkEvent,
                             handler,
-                            HandlerContext::new(source.path.clone(), helpers, line, column),
+                            HandlerContext::new(
+                                source.path.clone(),
+                                helpers,
+                                core_aliases,
+                                line,
+                                column,
+                            ),
                         ));
                     }
                 }
