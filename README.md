@@ -76,6 +76,7 @@ FXSEC includes built-in profiles for commonly used FiveM frameworks and librarie
 - **ESX** (Legacy)
 - **ox_lib**
 - **ox_inventory**
+- **qb-inventory**
 - **oxmysql** (including its `exports.oxmysql` API and the mysql-async compatible `MySQL.Async`/`MySQL.Sync` functions)
 
 These profiles provide API contracts used by the analyzer to recognize framework core objects (such as `exports['qb-core']:GetCoreObject()` or the legacy `TriggerEvent('esx:getSharedObject', ...)`), player lookups, network callbacks, permission checks, job and group fields and sensitive operations such as money and inventory changes, including the argument position of each value.

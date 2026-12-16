@@ -21,7 +21,7 @@
         { "method": "setMoney", "kind": "money_set", "arguments": { "amount": 1 } },
         { "method": "setAccountMoney", "kind": "money_set", "arguments": { "account": 1, "amount": 2 } },
         { "method": "addInventoryItem", "kind": "inventory_add", "arguments": { "item": 1, "amount": 2 } },
-        { "method": "removeInventoryItem", "kind": "inventory_remove", "arguments": { "item": 1, "amount": 2 } },
+        { "method": "removeInventoryItem", "kind": "inventory_remove", "arguments": { "item": 1, "amount": 2 }, "verifies_sale_removal": true },
         { "method": "addWeapon", "kind": "inventory_add", "arguments": { "item": 1 } }
       ]
     }

@@ -226,9 +226,14 @@ pub(super) fn policy_call_target(call: &FunctionCall) -> Option<String> {
             }
             Suffix::Index(full_moon::ast::Index::Brackets { expression, .. }) => {
                 let part = constant_string(expression)?;
-                if !part
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                // Resource names after `exports` may contain `-`.
+                let allows_dash = target == "exports";
+                if part.is_empty()
+                    || !part.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric()
+                            || byte == b'_'
+                            || (allows_dash && byte == b'-')
+                    })
                 {
                     return None;
                 }

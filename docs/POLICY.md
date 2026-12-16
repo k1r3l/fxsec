@@ -259,6 +259,8 @@ Each sink requires a target, a supported kind, and the positions of the argument
 
 This declares `MyFramework.AddMoney(playerId, account, amount, ...)`. FXSEC never infers argument positions from the number of arguments in a call: a trailing `reason` or metadata argument does not move the amount.
 
+Export targets are written with dots: `exports['qb-inventory']:AddItem(...)` matches `exports.qb-inventory.AddItem`. Only the resource segment after `exports` may contain `-`.
+
 Supported sink kinds:
 
 | Kind               | Description                        |
@@ -337,7 +339,7 @@ Inventory removal sinks can optionally declare `verifies_sale_removal`:
 
 This property is only valid for `inventory_remove` sinks and player methods.
 
-It declares that the call returns a true value only when it removed the items, so a checked call proves the removal. FXSEC uses it for catalog-priced sales and for fixed-rate exchanges such as crafting. It does not automatically make a call safe or establish that the surrounding event is properly authorized. Removals without this property, such as one whose return value does not report success, are not accepted as payment.
+It declares that the call returns a true value only when it removed the items, so a checked call proves the removal. The bundled profiles declare it for ox_inventory and qb-inventory `RemoveItem`, ESX `removeInventoryItem`, and the QBCore/Qbox `Player.Functions.RemoveItem` method. A version of a removal that returns nothing never satisfies the check, so it cannot hide a grant. FXSEC uses it for catalog-priced sales and for fixed-rate exchanges such as crafting. It does not automatically make a call safe or establish that the surrounding event is properly authorized. Removals without this property, such as one whose return value does not report success, are not accepted as payment.
 
 ## Complete Framework Example
 
@@ -468,6 +470,7 @@ FXSEC loads its built-in profiles automatically:
 - `qbcore`
 - `qbox`
 - `ox_inventory`
+- `qb_inventory` (the `exports['qb-inventory']` item exports)
 - `esx`
 - `oxmysql`
 

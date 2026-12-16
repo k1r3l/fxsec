@@ -51,6 +51,7 @@ impl Default for Policy {
             include_str!("../policies/qbcore.json"),
             include_str!("../policies/qbox.json"),
             include_str!("../policies/ox_inventory.json"),
+            include_str!("../policies/qb_inventory.json"),
             include_str!("../policies/esx.json"),
             include_str!("../policies/oxmysql.json"),
         ] {
@@ -807,8 +808,19 @@ fn valid_resource(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
 }
 
+/// A dotted call target. The resource segment of an export target may
+/// contain `-`, as in `exports.qb-inventory.RemoveItem`.
 fn valid_target(value: &str) -> bool {
-    value.split('.').all(|part| {
+    let resource = value
+        .strip_prefix("exports.")
+        .and_then(|rest| rest.split('.').next());
+    value.split('.').enumerate().all(|(index, part)| {
+        if index == 1 && resource.is_some() {
+            return !part.is_empty()
+                && part
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'));
+        }
         let mut bytes = part.bytes();
         bytes
             .next()
@@ -937,6 +949,24 @@ mod tests {
         let moved = r#"{"version":2,"frameworks":[{"id":"b","player_methods":[{"method":"Functions.Pay","kind":"money_add","arguments":{"amount":1}}]}]}"#;
         assert!(Policy::from_arguments(&[first.into(), same.into()]).is_ok());
         assert!(Policy::from_arguments(&[first.into(), moved.into()]).is_err());
+    }
+
+    #[test]
+    fn export_targets_accept_dashed_resource_names_only() {
+        let policy = Policy::parse(r#"{"version":2,"frameworks":[{"id":"x","sinks":[{"target":"exports.my-res.Give","kind":"inventory_add","arguments":{"recipient":1,"item":2}}]}]}"#).unwrap();
+        assert!(policy.sink("exports.my-res.Give").is_some());
+        assert!(
+            Policy::default()
+                .sink("exports.qb-inventory.RemoveItem")
+                .is_some()
+        );
+        for invalid in [
+            r#"{"version":2,"frameworks":[{"id":"x","sinks":[{"target":"MyCore.my-res.Give","kind":"inventory_add","arguments":{"item":1}}]}]}"#,
+            r#"{"version":2,"frameworks":[{"id":"x","sinks":[{"target":"exports.my-res.Gi-ve","kind":"inventory_add","arguments":{"item":1}}]}]}"#,
+            r#"{"version":2,"frameworks":[{"id":"x","sinks":[{"target":"exports..Give","kind":"inventory_add","arguments":{"item":1}}]}]}"#,
+        ] {
+            assert!(Policy::parse(invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]

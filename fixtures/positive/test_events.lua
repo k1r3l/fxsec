@@ -1397,5 +1397,32 @@ do
   end)
 end
 
+-- @case id=E10.54 class=10 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- qb-inventory export with a client-selected item.
+do
+  RegisterNetEvent('sast:E10.54:qbInventoryGive', function(item)
+    exports['qb-inventory']:AddItem(source, item, 1, false, false, 'give')
+  end)
+end
+
+-- @case id=E10.55 class=10 expect=clean rule=unguarded-reward strict=yes
+-- A checked qb-inventory removal pays for the crafted item.
+do
+  RegisterNetEvent('sast:E10.55:qbCraft', function()
+    if not exports['qb-inventory']:RemoveItem(source, 'iron', 2, false, 'craft') then return end
+    exports['qb-inventory']:AddItem(source, 'lockpick', 1, false, false, 'craft')
+  end)
+end
+
+-- @case id=E10.56 class=10 expect=clean rule=unguarded-reward strict=yes
+-- ESX removeInventoryItem returns true only after removing the items.
+do
+  RegisterNetEvent('sast:E10.56:esxCraft', function()
+    local xPlayer = ESX.GetPlayerFromId(source)
+    if not xPlayer.removeInventoryItem('iron', 2) then return end
+    xPlayer.addInventoryItem('lockpick', 1)
+  end)
+end
+
 -- Summary when loading the corpus outside FiveM.
 print(("loaded OK: %d net events registered"):format(#registered))

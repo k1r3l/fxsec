@@ -5125,11 +5125,6 @@ mod tests {
                     if not exports.ox_inventory:RemoveItem(1, 'iron', 2) then return end
                     exports.ox_inventory:AddItem(source, 'lockpick', 1)
                 end)
-                RegisterNetEvent('craft:unverified-removal', function()
-                    local Player = QBCore.Functions.GetPlayer(source)
-                    if not Player.Functions.RemoveItem('iron', 2) then return end
-                    exports.ox_inventory:AddItem(source, 'lockpick', 1)
-                end)
                 RegisterNetEvent('craft:second-grant', function()
                     if not exports.ox_inventory:RemoveItem(source, 'iron', 2) then return end
                     exports.ox_inventory:AddItem(source, 'lockpick', 1)
@@ -5142,18 +5137,92 @@ mod tests {
                 end)
             "#,
         );
-        assert_eq!(findings.len(), 8, "{findings:?}");
+        assert_eq!(findings.len(), 7, "{findings:?}");
         assert_eq!(
             findings
                 .iter()
                 .filter(|finding| finding.message.contains("[unguarded-reward]"))
                 .count(),
-            7
+            6
         );
         // A client-chosen ingredient makes the guard itself client data.
         assert!(findings.iter().any(|finding| {
             finding.severity == Severity::High && finding.message.contains("[guard-on-client-data]")
         }));
+    }
+
+    #[test]
+    fn exchanges_require_a_removal_that_verifies_success() {
+        let policy = Policy::parse(r#"{"version":2,"frameworks":[{"id":"bag","sinks":[{"target":"Bag.Take","kind":"inventory_remove","arguments":{"recipient":1,"item":2,"amount":3}},{"target":"Bag.TakeChecked","kind":"inventory_remove","arguments":{"recipient":1,"item":2,"amount":3},"verifies_sale_removal":true}]}]}"#).unwrap();
+        let findings_for = |source: &str| {
+            ConfiguredNetworkEventRule(policy.clone()).analyze(&resource_with_source(
+                "server/events.lua",
+                source,
+                ExecutionSide::Server,
+            ))
+        };
+        let unverified = findings_for(
+            "RegisterNetEvent('craft', function() if not Bag.Take(source, 'iron', 2) then return end exports.ox_inventory:AddItem(source, 'lockpick', 1) end)",
+        );
+        assert_eq!(unverified.len(), 1, "{unverified:?}");
+        assert!(unverified[0].message.contains("[unguarded-reward]"));
+        let verified = findings_for(
+            "RegisterNetEvent('craft', function() if not Bag.TakeChecked(source, 'iron', 2) then return end exports.ox_inventory:AddItem(source, 'lockpick', 1) end)",
+        );
+        assert!(verified.is_empty(), "{verified:?}");
+    }
+
+    #[test]
+    fn bundled_inventory_removals_pay_for_exchanges() {
+        let findings = findings_for(
+            r#"
+                RegisterNetEvent('craft:qb-inventory', function()
+                    if not exports['qb-inventory']:RemoveItem(source, 'iron', 2, false, 'craft') then return end
+                    exports['qb-inventory']:AddItem(source, 'lockpick', 1, false, false, 'craft')
+                end)
+                RegisterNetEvent('craft:qb-player', function()
+                    local Player = QBCore.Functions.GetPlayer(source)
+                    if not Player.Functions.RemoveItem('iron', 2) then return end
+                    Player.Functions.AddItem('lockpick', 1)
+                end)
+                RegisterNetEvent('craft:esx', function()
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    if not xPlayer.removeInventoryItem('iron', 2) then return end
+                    xPlayer.addInventoryItem('lockpick', 1)
+                end)
+            "#,
+        );
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
+    fn qb_inventory_exports_are_inventory_sinks() {
+        let findings = findings_for(
+            r#"
+                RegisterNetEvent('qb:give', function(item, amount)
+                    exports['qb-inventory']:AddItem(source, item, amount)
+                end)
+                RegisterNetEvent('qb:free', function()
+                    exports['qb-inventory']:AddItem(source, 'lockpick', 1)
+                end)
+                RegisterNetEvent('qb:other-resource', function(item, amount)
+                    exports['qb-inventory-extra']:AddItem(source, item, amount)
+                end)
+            "#,
+        );
+        assert_eq!(findings.len(), 3, "{findings:?}");
+        assert_eq!(
+            findings
+                .iter()
+                .filter(|finding| finding.message.contains("[client-value-to-sink]"))
+                .count(),
+            2
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.message.contains("[unguarded-reward]"))
+        );
     }
 
     fn resource_with_source(path: &str, source: &str, side: ExecutionSide) -> Resource {

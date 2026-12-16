@@ -21,7 +21,7 @@
         { "method": "Functions.AddMoney", "kind": "money_add", "arguments": { "account": 1, "amount": 2 } },
         { "method": "Functions.RemoveMoney", "kind": "money_remove", "arguments": { "account": 1, "amount": 2 } },
         { "method": "Functions.AddItem", "kind": "inventory_add", "arguments": { "item": 1, "amount": 2 } },
-        { "method": "Functions.RemoveItem", "kind": "inventory_remove", "arguments": { "item": 1, "amount": 2 } }
+        { "method": "Functions.RemoveItem", "kind": "inventory_remove", "arguments": { "item": 1, "amount": 2 }, "verifies_sale_removal": true }
       ]
     }
   ]

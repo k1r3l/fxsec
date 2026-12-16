@@ -1,0 +1,21 @@
+{
+  "version": 2,
+  "frameworks": [
+    {
+      "id": "qb_inventory",
+      "sinks": [
+        {
+          "target": "exports.qb-inventory.AddItem",
+          "kind": "inventory_add",
+          "arguments": { "recipient": 1, "item": 2, "amount": 3 }
+        },
+        {
+          "target": "exports.qb-inventory.RemoveItem",
+          "kind": "inventory_remove",
+          "arguments": { "recipient": 1, "item": 2, "amount": 3 },
+          "verifies_sale_removal": true
+        }
+      ]
+    }
+  ]
+}
