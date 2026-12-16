@@ -221,7 +221,9 @@ impl FlowVisitor<'_> {
         };
         if let Some(sink) = self.resolve_sink(call) {
             match sink.kind {
-                SinkKind::MoneyAdd | SinkKind::MoneyRemove => self.inspect_money_sink(call, &sink),
+                SinkKind::MoneyAdd | SinkKind::MoneyRemove | SinkKind::MoneySet => {
+                    self.inspect_money_sink(call, &sink)
+                }
                 SinkKind::InventoryAdd | SinkKind::InventoryRemove => {
                     self.inspect_inventory_sink(call, &sink)
                 }
@@ -308,6 +310,10 @@ impl FlowVisitor<'_> {
         }
     }
 
+    /// Reports client data reaching a money operation. A balance set to a
+    /// client value is as severe as an addition; a set to a server value is
+    /// not treated as a reward, because the resulting change depends on the
+    /// previous balance, which FXSEC does not model.
     fn inspect_money_sink(&mut self, call: &FunctionCall, sink: &SinkCall) {
         let value_severity = if sink.kind == SinkKind::MoneyRemove {
             Severity::High

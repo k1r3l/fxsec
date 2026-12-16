@@ -10,12 +10,15 @@
         { "target": "ESX.RegisterServerCallback", "signature": "source_reply_payload" }
       ],
       "player_lookups": ["ESX.GetPlayerFromId", "ESX.GetPlayerFromIdentifier"],
-      "player_job_fields": ["job.name"],
+      "player_job_fields": ["job.name", "getJob().name"],
+      "player_group_fields": ["group", "getGroup()"],
       "player_methods": [
         { "method": "addMoney", "kind": "money_add", "arguments": { "amount": 1 } },
         { "method": "removeMoney", "kind": "money_remove", "arguments": { "amount": 1 } },
         { "method": "addAccountMoney", "kind": "money_add", "arguments": { "account": 1, "amount": 2 } },
         { "method": "removeAccountMoney", "kind": "money_remove", "arguments": { "account": 1, "amount": 2 } },
+        { "method": "setMoney", "kind": "money_set", "arguments": { "amount": 1 } },
+        { "method": "setAccountMoney", "kind": "money_set", "arguments": { "account": 1, "amount": 2 } },
         { "method": "addInventoryItem", "kind": "inventory_add", "arguments": { "item": 1, "amount": 2 } },
         { "method": "removeInventoryItem", "kind": "inventory_remove", "arguments": { "item": 1, "amount": 2 } },
         { "method": "addWeapon", "kind": "inventory_add", "arguments": { "item": 1 } }

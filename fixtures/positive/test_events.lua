@@ -1130,5 +1130,92 @@ do
   end)
 end
 
+-- @case id=E10.28 class=10 expect=clean rule=missing-authorization strict=yes
+-- ESX job getter on the source player authorizes a weapon grant.
+do
+  RegisterNetEvent('sast:E10.28:esxGetterArmory', function()
+    local xPlayer = ESX.GetPlayerFromId(source)
+    if not xPlayer or xPlayer.getJob().name ~= 'police' then return end
+    xPlayer.addWeapon('weapon_pistol', 50)
+  end)
+end
+
+-- @case id=E10.29 class=10 expect=detect rule=missing-authorization severity=MEDIUM
+-- A job getter after the handler replaced the job table authorizes nothing.
+do
+  RegisterNetEvent('sast:E10.29:esxForgedJob', function()
+    local xPlayer = ESX.GetPlayerFromId(source)
+    xPlayer.job = { name = 'police' }
+    if xPlayer.getJob().name ~= 'police' then return end
+    xPlayer.addWeapon('weapon_pistol', 50)
+  end)
+end
+
+-- @case id=E10.30 class=10 expect=clean rule=missing-authorization strict=yes
+-- ESX group getter on the source player authorizes moderation.
+do
+  RegisterNetEvent('sast:E10.30:esxGroupKick', function(target)
+    local xPlayer = ESX.GetPlayerFromId(source)
+    if xPlayer.getGroup() ~= 'admin' then return end
+    DropPlayer(target, 'kicked')
+  end)
+end
+
+-- @case id=E10.31 class=10 expect=ambiguous rule=client-value-to-sink max=LOW
+-- An ESX group check is a verified privilege, so an admin grant needs manual review.
+do
+  RegisterNetEvent('sast:E10.31:esxGroupGive', function(amount)
+    local xPlayer = ESX.GetPlayerFromId(source)
+    if xPlayer.getGroup() ~= 'admin' then return end
+    xPlayer.addAccountMoney('bank', amount)
+  end)
+end
+
+-- @case id=E10.32 class=10 expect=detect rule=missing-authorization severity=HIGH
+-- The group of a client-selected player authorizes nothing.
+do
+  RegisterNetEvent('sast:E10.32:esxTargetGroupKick', function(target)
+    local xTarget = ESX.GetPlayerFromId(target)
+    if xTarget.getGroup() ~= 'admin' then return end
+    DropPlayer(target, 'kicked')
+  end)
+end
+
+-- @case id=E10.33 class=10 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- ESX cash balance set to a client amount.
+do
+  RegisterNetEvent('sast:E10.33:esxSetCash', function(amount)
+    local xPlayer = ESX.GetPlayerFromId(source)
+    xPlayer.setMoney(amount)
+  end)
+end
+
+-- @case id=E10.34 class=10 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- ESX account balance set to a client amount, with a reason argument.
+do
+  RegisterNetEvent('sast:E10.34:esxSetBank', function(amount)
+    local xPlayer = ESX.GetPlayerFromId(source)
+    xPlayer.setAccountMoney('bank', amount, 'sync')
+  end)
+end
+
+-- @case id=E10.35 class=10 expect=detect rule=client-identity severity=HIGH
+-- ESX account balance of a client-selected player.
+do
+  RegisterNetEvent('sast:E10.35:esxWipeTarget', function(target)
+    local xTarget = ESX.GetPlayerFromId(target)
+    xTarget.setAccountMoney('bank', 0)
+  end)
+end
+
+-- @case id=E10.36 class=10 expect=clean rule=client-value-to-sink strict=yes
+-- A setter name shared with ESX on a value that is not a looked-up player.
+do
+  RegisterNetEvent('sast:E10.36:unrelatedSetter', function(amount)
+    local wallet = Wallets.Open(source)
+    wallet.setMoney(amount)
+  end)
+end
+
 -- Summary when loading the corpus outside FiveM.
 print(("loaded OK: %d net events registered"):format(#registered))

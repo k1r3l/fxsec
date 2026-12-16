@@ -23,6 +23,7 @@ pub struct Policy {
     player_methods: Vec<PlayerMethodSpec>,
     core_objects: Vec<CoreObjectSpec>,
     player_job_fields: Vec<String>,
+    player_group_fields: Vec<String>,
     permission_checks: Vec<PermissionCheckSpec>,
     server_config: Vec<ServerConfigSpec>,
     sql_queries: Vec<SqlQuerySpec>,
@@ -39,6 +40,7 @@ impl Default for Policy {
             player_methods: Vec::new(),
             core_objects: Vec::new(),
             player_job_fields: Vec::new(),
+            player_group_fields: Vec::new(),
             permission_checks: Vec::new(),
             server_config: Vec::new(),
             sql_queries: Vec::new(),
@@ -259,7 +261,7 @@ impl SinkArguments {
             return Err("player methods act on their receiver and cannot declare a recipient");
         }
         match kind {
-            SinkKind::MoneyAdd | SinkKind::MoneyRemove => {
+            SinkKind::MoneyAdd | SinkKind::MoneyRemove | SinkKind::MoneySet => {
                 if self.amount.is_none() {
                     return Err("money sinks must declare an amount argument");
                 }
@@ -285,6 +287,8 @@ impl SinkArguments {
 pub enum SinkKind {
     MoneyAdd,
     MoneyRemove,
+    /// Replaces an account balance with the amount, as ESX `setMoney` does.
+    MoneySet,
     InventoryAdd,
     InventoryRemove,
 }
@@ -305,6 +309,8 @@ struct FrameworkDocument {
     core_objects: Vec<CoreObjectSpec>,
     #[serde(default)]
     player_job_fields: Vec<String>,
+    #[serde(default)]
+    player_group_fields: Vec<String>,
     #[serde(default)]
     permission_checks: Vec<PermissionCheckSpec>,
     #[serde(default)]
@@ -390,6 +396,7 @@ impl Policy {
                     + framework.player_methods.len()
                     + framework.core_objects.len()
                     + framework.player_job_fields.len()
+                    + framework.player_group_fields.len()
                     + framework.permission_checks.len()
                     + framework.sql_queries.len()
             })
@@ -400,6 +407,7 @@ impl Policy {
             + self.player_methods.len()
             + self.core_objects.len()
             + self.player_job_fields.len()
+            + self.player_group_fields.len()
             + self.permission_checks.len()
             + self.sql_queries.len()
             + added_contracts
@@ -478,6 +486,7 @@ impl Policy {
         let mut player_methods = self.player_methods.clone();
         let mut core_objects = self.core_objects.clone();
         let mut player_job_fields = self.player_job_fields.clone();
+        let mut player_group_fields = self.player_group_fields.clone();
         let mut permission_checks = self.permission_checks.clone();
         let mut sql_queries = self.sql_queries.clone();
         for framework in document.frameworks {
@@ -566,11 +575,19 @@ impl Policy {
                 }
             }
             for field in framework.player_job_fields {
-                if !valid_method(&field) {
+                if !valid_player_field(&field) {
                     bail!("invalid player job field `{field}`");
                 }
                 if !player_job_fields.contains(&field) {
                     player_job_fields.push(field);
+                }
+            }
+            for field in framework.player_group_fields {
+                if !valid_player_field(&field) {
+                    bail!("invalid player group field `{field}`");
+                }
+                if !player_group_fields.contains(&field) {
+                    player_group_fields.push(field);
                 }
             }
             for check in framework.permission_checks {
@@ -606,6 +623,12 @@ impl Policy {
                 }
             }
         }
+        if let Some(field) = player_group_fields
+            .iter()
+            .find(|field| player_job_fields.contains(field))
+        {
+            bail!("player field `{field}` cannot be both a job field and a group field");
+        }
         let mut targets = HashSet::new();
         for target in callbacks
             .iter()
@@ -627,6 +650,7 @@ impl Policy {
         self.player_methods = player_methods;
         self.core_objects = core_objects;
         self.player_job_fields = player_job_fields;
+        self.player_group_fields = player_group_fields;
         self.permission_checks = permission_checks;
         self.server_config = server_config;
         self.sql_queries = sql_queries;
@@ -664,8 +688,15 @@ impl Policy {
             .find(|known| known.target == target)
     }
     /// Field paths below a player object that hold the player's job name.
+    /// A segment ending in `()` is a getter called without arguments.
     pub fn player_job_fields(&self) -> &[String] {
         &self.player_job_fields
+    }
+    /// Field paths below a player object that hold the player's permission
+    /// group, such as ESX `getGroup()`. A segment ending in `()` is a getter
+    /// called without arguments.
+    pub fn player_group_fields(&self) -> &[String] {
+        &self.player_group_fields
     }
     pub fn is_player_lookup(&self, target: &str) -> bool {
         self.player_lookups.iter().any(|known| known == target)
@@ -711,6 +742,15 @@ fn valid_method(value: &str) -> bool {
             .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
             && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
     })
+}
+
+/// A dotted path below a player object whose segments are names, each
+/// optionally followed by `()` for a getter called without arguments, as in
+/// `getJob().name`.
+fn valid_player_field(value: &str) -> bool {
+    value
+        .split('.')
+        .all(|part| valid_method(part.strip_suffix("()").unwrap_or(part)))
 }
 
 fn valid_exclusion(value: &str) -> Result<PathBuf> {
@@ -869,6 +909,44 @@ mod tests {
         let moved = r#"{"version":2,"frameworks":[{"id":"b","player_methods":[{"method":"Functions.Pay","kind":"money_add","arguments":{"amount":1}}]}]}"#;
         assert!(Policy::from_arguments(&[first.into(), same.into()]).is_ok());
         assert!(Policy::from_arguments(&[first.into(), moved.into()]).is_err());
+    }
+
+    #[test]
+    fn validates_player_job_and_group_fields() {
+        let policy = Policy::parse(r#"{"version":2,"frameworks":[{"id":"x","player_job_fields":["data.job.name","getJob().name"],"player_group_fields":["getGroup()","perm.level"]}]}"#).unwrap();
+        assert!(
+            policy
+                .player_job_fields()
+                .contains(&"getJob().name".to_owned())
+        );
+        assert!(
+            policy
+                .player_group_fields()
+                .contains(&"getGroup()".to_owned())
+        );
+        assert!(
+            Policy::default()
+                .player_group_fields()
+                .contains(&"getGroup()".to_owned())
+        );
+        for invalid in [
+            r#"{"version":2,"frameworks":[{"id":"x","player_job_fields":["getJob(1).name"]}]}"#,
+            r#"{"version":2,"frameworks":[{"id":"x","player_job_fields":["getJob.().name"]}]}"#,
+            r#"{"version":2,"frameworks":[{"id":"x","player_group_fields":["()"]}]}"#,
+            r#"{"version":2,"frameworks":[{"id":"x","player_group_fields":["get:Group()"]}]}"#,
+            r#"{"version":2,"frameworks":[{"id":"x","player_job_fields":["rank"],"player_group_fields":["rank"]}]}"#,
+            r#"{"version":2,"frameworks":[{"id":"x","player_group_fields":["job.name"]}]}"#,
+        ] {
+            assert!(Policy::parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn accepts_money_set_contracts() {
+        let policy = Policy::parse(r#"{"version":2,"frameworks":[{"id":"x","player_methods":[{"method":"wallet.set","kind":"money_set","arguments":{"account":1,"amount":2}}]}]}"#).unwrap();
+        let (_, method) = policy.player_method("player.wallet.set").unwrap();
+        assert_eq!(method.kind, super::SinkKind::MoneySet);
+        assert!(Policy::parse(r#"{"version":2,"frameworks":[{"id":"x","player_methods":[{"method":"wallet.set","kind":"money_set","arguments":{"item":1}}]}]}"#).is_err());
     }
 
     #[test]

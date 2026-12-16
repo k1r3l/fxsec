@@ -6,7 +6,7 @@ This file tracks known gaps and planned work. FXSEC004 is a bounded analysis; th
 
 ### Framework coverage
 
-- **ESX method-based accessors.** Job checks through `xPlayer.getJob().name` and group checks through `xPlayer.getGroup()` are not recognized as authorization; only the `job.name` field is. `setMoney` and `setAccountMoney` are not modeled as money sinks.
+- **ESX job through a local.** `local job = xPlayer.getJob()` followed by `job.name == 'police'` is not recognized as authorization; the direct forms `xPlayer.job.name` and `xPlayer.getJob().name` are.
 - **Event-based core object acquisition.** `TriggerEvent('esx:getSharedObject', function(obj) ESX = obj end)` and the equivalent QBCore pattern do not bind the framework root, so callbacks registered through it are not discovered.
 - **Renamed core object aliases inside handlers.** `local Core = exports['qb-core']:GetCoreObject()` keeps `Core.Functions.CreateCallback` recognized as a registration, but inside the handler `Core.Functions.GetPlayer` does not match the `QBCore.Functions.GetPlayer` lookup, because flow analysis does not see file-level bindings.
 - **ox_inventory rewards.** A server-fixed grant such as `exports.ox_inventory:AddItem(source, 'money', 500)` without guards does not produce an `unguarded-reward` finding; reward checks are modeled for money sinks only.

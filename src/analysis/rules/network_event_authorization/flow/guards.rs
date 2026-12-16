@@ -8,18 +8,24 @@ use super::{
     syntax::{
         boolean_literal, bound_rejection, call_arguments, call_target, collect_or_terms,
         comparison_proves_not_greater, condition_proves, direct_checked_call, is_type_rejection,
-        policy_call_target, static_field_path, static_number, variable_root_name,
+        policy_call_target, static_accessor_path, static_number, variable_root_name,
         without_parentheses,
     },
 };
 
-/// Whether the handler wrote the job field or one of its parents, so the
-/// value no longer comes from the framework.
-fn job_field_was_written(
+/// Whether the handler wrote the player field or one of its parents, so the
+/// value no longer comes from the framework. A getter such as `getJob()` may
+/// return any field of the player object, so for a path through a getter
+/// every write below the player counts.
+fn player_field_was_written(
     facts: &std::collections::HashMap<String, ValueFact>,
     player: &str,
     field: &str,
 ) -> bool {
+    if field.contains("()") {
+        let prefix = format!("{player}.");
+        return facts.keys().any(|path| path.starts_with(&prefix));
+    }
     let mut path = player.to_owned();
     field.split('.').any(|part| {
         path.push('.');
@@ -144,29 +150,40 @@ impl FlowVisitor<'_> {
         condition: &Expression,
         after_return: bool,
     ) -> bool {
-        condition_proves(condition, !after_return, &|atom, truth| match atom {
-            Expression::FunctionCall(_) => self.trusted_ace_atom(atom, truth),
-            Expression::BinaryOperator { lhs, binop, rhs } => {
-                let Expression::Var(Var::Expression(variable)) = &**lhs else {
-                    return false;
-                };
-                let Some(path) = static_field_path(variable) else {
-                    return false;
-                };
-                self.facts.iter().any(|(name, fact)| {
-                    *fact == ValueFact::ServerPlayer
-                        && self.policy.player_job_fields().iter().any(|field| {
-                            path == format!("{name}.{field}")
-                                && !job_field_was_written(&self.facts, name, field)
-                        })
-                }) && matches!(&**rhs, Expression::String(_))
-                    && matches!(
-                        (binop, truth),
-                        (BinOp::TwoEqual(_), true) | (BinOp::TildeEqual(_), false)
-                    )
-            }
-            _ => false,
+        condition_proves(condition, !after_return, &|atom, truth| {
+            self.trusted_ace_atom(atom, truth)
+                || self.player_field_equals_literal(atom, truth, self.policy.player_job_fields())
+                || self.player_field_equals_literal(atom, truth, self.policy.player_group_fields())
         })
+    }
+
+    /// Whether an atom proves that a configured field of the triggering
+    /// client's player object equals a fixed string, as in
+    /// `xPlayer.job.name == 'police'` or `xPlayer.getGroup() ~= 'admin'`
+    /// after a return.
+    fn player_field_equals_literal(
+        &self,
+        atom: &Expression,
+        truth: bool,
+        fields: &[String],
+    ) -> bool {
+        let Expression::BinaryOperator { lhs, binop, rhs } = atom else {
+            return false;
+        };
+        let Some(path) = static_accessor_path(lhs) else {
+            return false;
+        };
+        self.facts.iter().any(|(name, fact)| {
+            *fact == ValueFact::ServerPlayer
+                && fields.iter().any(|field| {
+                    path == format!("{name}.{field}")
+                        && !player_field_was_written(&self.facts, name, field)
+                })
+        }) && matches!(&**rhs, Expression::String(_))
+            && matches!(
+                (binop, truth),
+                (BinOp::TwoEqual(_), true) | (BinOp::TildeEqual(_), false)
+            )
     }
 
     pub(super) fn condition_is_ace_privilege(
@@ -176,6 +193,7 @@ impl FlowVisitor<'_> {
     ) -> bool {
         condition_proves(condition, !after_return, &|atom, truth| {
             self.trusted_ace_atom(atom, truth)
+                || self.player_field_equals_literal(atom, truth, self.policy.player_group_fields())
         })
     }
 

@@ -41,6 +41,7 @@ Each entry has an `id` and can contain these types of contracts:
 - `player_methods`
 - `core_objects`
 - `player_job_fields`
+- `player_group_fields`
 - `permission_checks`
 - `sql_queries`
 
@@ -120,7 +121,28 @@ A job check on a server-side player, such as `if player.PlayerData.job.name ~= '
 }
 ```
 
-The player must come from a configured lookup for the triggering client. A field written by the handler, or a write to one of its parents, is not accepted. Method-based accessors such as `xPlayer.getJob().name` are not modeled.
+A segment ending in `()` is a getter called with no arguments, so `"getJob().name"` matches ESX's `xPlayer.getJob().name`. Getters must be called with `.` and an empty argument list; `xPlayer:getJob()` or `xPlayer.getJob('police')` does not match.
+
+The player must come from a configured lookup for the triggering client, and the field must be compared with a string literal (`==` on the guarded path, or `~=` followed by a return). A field written by the handler, or a write to one of its parents, is not accepted. Because a getter can return any part of the player object, a path through a getter is not accepted after the handler writes any field of that player. The job is not tracked through a local, so `local job = xPlayer.getJob()` followed by `job.name == 'police'` is not recognized.
+
+### Player Group Fields
+
+`player_group_fields` declares where a player object stores its permission group, with the same path syntax as job fields:
+
+```json
+{
+    "version": 2,
+    "frameworks": [
+        {
+            "id": "my_framework",
+            "player_lookups": ["MyFramework.GetPlayer"],
+            "player_group_fields": ["group", "getGroup()"]
+        }
+    ]
+}
+```
+
+A comparison of a group field of the triggering client's player with a string literal, such as `if xPlayer.getGroup() ~= 'admin' then return end`, is accepted as authorization and as a verified privilege, like a permission check. FXSEC does not know which group names are reserved for staff, so the manual review described under [Permission Checks](#permission-checks) applies. A path cannot be both a job field and a group field.
 
 ### Permission Checks
 
@@ -233,6 +255,7 @@ Supported sink kinds:
 | ------------------ | ---------------------------------- |
 | `money_add`        | Adds money to a player.            |
 | `money_remove`     | Removes money from a player.       |
+| `money_set`        | Sets a player's balance to an amount. |
 | `inventory_add`    | Adds an item to an inventory.      |
 | `inventory_remove` | Removes an item from an inventory. |
 
@@ -248,6 +271,8 @@ Supported sink kinds:
 | `item`      | Item name.                                 | Not allowed | Required        |
 
 Positions must be between 1 and 16 and distinct. Arguments that are not declared are not evaluated. A client-controlled `recipient` is reported as `client-identity`; a client-controlled `amount` or `item` is reported as `client-value-to-sink`.
+
+A `money_set` sink with a client-controlled amount is reported like a `money_add`. A balance set to a server value is not reported as an `unguarded-reward`, because the change depends on the previous balance, and a `money_set` is never accepted as a payment.
 
 The roles also drive the bounded purchase model: a checked `money_remove` from the triggering player (`recipient` is `source`, `account` is a literal string when declared) is accepted as payment, and the grant must give one unit (`amount` is `1`) to that same player.
 
@@ -462,7 +487,7 @@ The current limits are:
 | Server configuration roots |       128 |
 | Framework contracts  |             256 |
 
-Framework contracts include callbacks, player lookups, sinks, player methods, core objects, player job fields, permission checks, and SQL queries. These limits apply to the combined policy, including built-in contracts.
+Framework contracts include callbacks, player lookups, sinks, player methods, core objects, player job and group fields, permission checks, and SQL queries. These limits apply to the combined policy, including built-in contracts.
 
 Other validation requirements include:
 

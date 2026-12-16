@@ -84,7 +84,9 @@ mod tests {
     use std::path::PathBuf;
 
     use crate::{
-        analysis::{ExecutionSide, Resource, ResourceManifest, Rule, Severity, SourceFile},
+        analysis::{
+            ExecutionSide, Finding, Resource, ResourceManifest, Rule, Severity, SourceFile,
+        },
         frontend::lua::parse_source,
     };
 
@@ -4446,6 +4448,223 @@ mod tests {
                 .iter()
                 .all(|finding| finding.message.contains("[unguarded-reward]"))
         );
+    }
+
+    fn findings_for(source: &str) -> Vec<Finding> {
+        let resource = resource_with_source("server/events.lua", source, ExecutionSide::Server);
+        InsecureNetworkEventRule.analyze(&resource)
+    }
+
+    #[test]
+    fn esx_job_getter_on_the_source_player_is_authorization() {
+        let findings = findings_for(
+            r#"
+                RegisterNetEvent('getter-job', function()
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    if not xPlayer or xPlayer.getJob().name ~= 'police' then return end
+                    xPlayer.addWeapon('weapon_pistol', 50)
+                end)
+                RegisterNetEvent('getter-job-branch', function()
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    if xPlayer.getJob().name == 'police' then
+                        xPlayer.addWeapon('weapon_pistol', 50)
+                    end
+                end)
+            "#,
+        );
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
+    fn unrelated_job_getters_are_not_authorization() {
+        let findings = findings_for(
+            r#"
+                RegisterNetEvent('getter-with-arguments', function()
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    if xPlayer.getJob('police').name ~= 'police' then return end
+                    xPlayer.addWeapon('weapon_pistol', 50)
+                end)
+                RegisterNetEvent('getter-method-call', function()
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    if xPlayer:getJob().name ~= 'police' then return end
+                    xPlayer.addWeapon('weapon_pistol', 50)
+                end)
+                RegisterNetEvent('getter-on-other-table', function()
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    local jobs = Jobs.Load()
+                    if jobs.getJob().name ~= 'police' then return end
+                    xPlayer.addWeapon('weapon_pistol', 50)
+                end)
+                RegisterNetEvent('getter-on-client-target', function(target)
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    local xTarget = ESX.GetPlayerFromId(target)
+                    if xTarget.getJob().name ~= 'police' then return end
+                    xPlayer.addWeapon('weapon_pistol', 50)
+                end)
+                RegisterNetEvent('getter-against-client-value', function(job)
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    if xPlayer.getJob().name ~= job then return end
+                    xPlayer.addWeapon('weapon_pistol', 50)
+                end)
+            "#,
+        );
+        assert_eq!(findings.len(), 5, "{findings:?}");
+        assert!(findings.iter().all(|finding| {
+            finding.message.contains("[missing-authorization]")
+                || finding.message.contains("[guard-on-client-data]")
+        }));
+    }
+
+    #[test]
+    fn a_rewritten_player_object_invalidates_getter_authorization() {
+        let findings = findings_for(
+            r#"
+                RegisterNetEvent('forged-job-table', function()
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    xPlayer.job = { name = 'police' }
+                    if xPlayer.getJob().name ~= 'police' then return end
+                    xPlayer.addWeapon('weapon_pistol', 50)
+                end)
+                RegisterNetEvent('forged-getter', function()
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    xPlayer.getJob = function() return { name = 'police' } end
+                    if xPlayer.getJob().name ~= 'police' then return end
+                    xPlayer.addWeapon('weapon_pistol', 50)
+                end)
+                RegisterNetEvent('forged-group', function()
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    xPlayer.group = 'admin'
+                    if xPlayer.getGroup() ~= 'admin' then return end
+                    DropPlayer(source, 'kicked')
+                end)
+            "#,
+        );
+        assert_eq!(findings.len(), 3, "{findings:?}");
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.message.contains("[missing-authorization]"))
+        );
+    }
+
+    #[test]
+    fn esx_group_checks_are_verified_permissions() {
+        let findings = findings_for(
+            r#"
+                RegisterNetEvent('group-getter-kick', function(target)
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    if xPlayer.getGroup() ~= 'admin' then return end
+                    DropPlayer(target, 'kicked')
+                end)
+                RegisterNetEvent('group-field-kick', function(target)
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    if xPlayer.group == 'admin' then
+                        DropPlayer(target, 'kicked')
+                    end
+                end)
+                RegisterNetEvent('group-admin-give', function(amount)
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    if xPlayer.getGroup() ~= 'admin' then return end
+                    xPlayer.addMoney(amount)
+                end)
+            "#,
+        );
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].severity, Severity::Low);
+        assert!(findings[0].message.contains("[client-value-to-sink]"));
+        assert!(findings[0].message.contains("review manually"));
+    }
+
+    #[test]
+    fn group_checks_on_other_players_or_values_authorize_nothing() {
+        let findings = findings_for(
+            r#"
+                RegisterNetEvent('group-of-target', function(target)
+                    local xTarget = ESX.GetPlayerFromId(target)
+                    if xTarget.getGroup() ~= 'admin' then return end
+                    DropPlayer(target, 'kicked')
+                end)
+                RegisterNetEvent('group-unrelated', function(target)
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    if Settings.getGroup() ~= 'admin' then return end
+                    DropPlayer(target, 'kicked')
+                end)
+                RegisterNetEvent('group-not-user', function(amount)
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    if xPlayer.getGroup() == 'user' then return end
+                    xPlayer.addMoney(amount)
+                end)
+            "#,
+        );
+        assert_eq!(findings.len(), 3, "{findings:?}");
+        assert_eq!(
+            findings
+                .iter()
+                .filter(|finding| finding.severity == Severity::Critical)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn esx_balance_setters_are_money_sinks() {
+        let findings = findings_for(
+            r#"
+                RegisterNetEvent('set-cash', function(amount)
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    xPlayer.setMoney(amount)
+                end)
+                RegisterNetEvent('set-bank', function(amount)
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    xPlayer.setAccountMoney('bank', amount, 'reset')
+                end)
+                RegisterNetEvent('set-target', function(target)
+                    local xTarget = ESX.GetPlayerFromId(target)
+                    xTarget.setAccountMoney('bank', 0)
+                end)
+            "#,
+        );
+        assert_eq!(findings.len(), 3, "{findings:?}");
+        assert_eq!(findings[0].severity, Severity::Critical);
+        assert!(findings[0].message.contains("[client-value-to-sink]"));
+        assert_eq!(findings[1].severity, Severity::Critical);
+        assert!(findings[1].message.contains("[client-value-to-sink]"));
+        assert_eq!(findings[2].severity, Severity::High);
+        assert!(findings[2].message.contains("[client-identity]"));
+    }
+
+    #[test]
+    fn balance_setters_with_server_values_or_other_receivers_are_clean() {
+        let findings = findings_for(
+            r#"
+                RegisterNetEvent('reset-own-cash', function()
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    xPlayer.setMoney(0)
+                    xPlayer.setAccountMoney('bank', Config.StartingBank)
+                end)
+                RegisterNetEvent('unrelated-setter', function(amount)
+                    local wallet = Wallets.Open(source)
+                    wallet.setMoney(amount)
+                end)
+            "#,
+        );
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
+    fn a_balance_setter_is_not_a_verified_payment() {
+        let findings = findings_for(
+            r#"
+                RegisterNetEvent('set-as-payment', function()
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    if xPlayer.setAccountMoney('money', 100) then
+                        xPlayer.addWeapon('weapon_pistol', 1)
+                    end
+                end)
+            "#,
+        );
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(findings[0].message.contains("[missing-authorization]"));
     }
 
     fn resource_with_source(path: &str, source: &str, side: ExecutionSide) -> Resource {
