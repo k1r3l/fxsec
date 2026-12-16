@@ -13,6 +13,7 @@ use crate::analysis::Finding;
 use super::model::{EventModel, Handler, ParameterTrust};
 use crate::policy::{CooldownSpec, Policy};
 
+mod counts;
 mod guards;
 mod sinks;
 mod state;
@@ -253,6 +254,7 @@ impl<'a> FlowVisitor<'a> {
     fn bind(&mut self, name: String, fact: ValueFact) {
         self.invalidate_purchase_name(&name);
         self.invalidate_player_views(&name);
+        self.invalidate_count_local(&name);
         self.invalidate_cooldown_path(&name);
         if !self
             .local_scopes
@@ -550,6 +552,7 @@ impl FlowVisitor<'_> {
             }
             self.invalidate_purchase_name(&name);
             self.invalidate_player_views(&name);
+            self.invalidate_count_local(&name);
             self.invalidate_cooldown_path(&name);
             if let Some(previous) = previous {
                 self.facts.insert(name, previous);
@@ -601,6 +604,7 @@ impl FlowVisitor<'_> {
             if let Some(expression) = assignment.expressions().iter().nth(index) {
                 self.record_purchase_binding(&name, expression);
                 self.record_player_view(&name, expression);
+                self.record_count_local(&name, expression);
             }
             if let Some(fields) = fields.get(index) {
                 self.bind_table_fields(&name, fields);
@@ -755,6 +759,7 @@ impl FlowVisitor<'_> {
                     if let Some(expression) = assignment.expressions().iter().nth(index) {
                         self.record_purchase_binding(&name, expression);
                         self.record_player_view(&name, expression);
+                        self.record_count_local(&name, expression);
                     }
                     if let Some(fields) = fields.get(index) {
                         self.bind_table_fields(&name, fields);

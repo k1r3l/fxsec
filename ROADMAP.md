@@ -6,7 +6,7 @@ This file tracks known gaps and planned work. FXSEC004 is a bounded analysis; th
 
 ### Framework coverage
 
-- **Count checks before unchecked removals.** A fixed-rate exchange is accepted as payment only when the removal itself is checked. A count check followed by an unchecked removal (`Search(source, 'count', 'iron') >= 2` then `RemoveItem`) is not modeled.
+- **Boolean item checks.** A fixed-rate exchange guarded by a boolean helper, such as `exports['qb-inventory']:HasItem(source, 'iron', 2)` or `QBCore.Functions.HasItem`, is not accepted as payment; only count reads declared in `inventory_counts` and checked removals are. A count check of several items in one call (`Search(source, 'count', { 'iron', 'wood' })`) is not modeled either.
 - **SQL transactions.** `MySQL.transaction` is not a SQL sink, because its argument mixes query text with parameter values. Modeling it requires reading the query fields of the transaction table separately.
 
 ### Analysis model

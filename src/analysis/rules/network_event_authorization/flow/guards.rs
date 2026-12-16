@@ -113,6 +113,7 @@ impl FlowVisitor<'_> {
         {
             self.guards.sold_price = Some(price);
         }
+        self.record_count_checks(condition, desired_truth);
     }
 
     /// A checked money removal from the paying client. Returns the validated

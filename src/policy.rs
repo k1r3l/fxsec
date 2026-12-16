@@ -27,6 +27,7 @@ pub struct Policy {
     permission_checks: Vec<PermissionCheckSpec>,
     server_config: Vec<ServerConfigSpec>,
     sql_queries: Vec<SqlQuerySpec>,
+    inventory_counts: Vec<InventoryCountSpec>,
 }
 
 impl Default for Policy {
@@ -44,6 +45,7 @@ impl Default for Policy {
             permission_checks: Vec::new(),
             server_config: Vec::new(),
             sql_queries: Vec::new(),
+            inventory_counts: Vec::new(),
         };
         for contents in [
             include_str!("../policies/conventions.json"),
@@ -230,6 +232,71 @@ impl SqlArguments {
     }
 }
 
+/// A call that returns how many units of an item a player holds, such as
+/// `exports.ox_inventory:GetItemCount(source, 'iron')`. Exactly one of
+/// `target` (a function) and `method` (a method on a player object returned
+/// by a configured lookup, whose receiver is the player) is set. `field`
+/// names the field of the result that holds the count, as in ESX
+/// `xPlayer.getInventoryItem('iron').count`; `selector` requires a string
+/// literal argument, as in `Search(source, 'count', 'iron')`.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct InventoryCountSpec {
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub method: Option<String>,
+    pub arguments: CountArguments,
+    #[serde(default)]
+    pub field: Option<String>,
+    #[serde(default)]
+    pub selector: Option<CountSelector>,
+}
+
+impl InventoryCountSpec {
+    fn key(&self) -> &str {
+        self.target
+            .as_deref()
+            .or(self.method.as_deref())
+            .unwrap_or_default()
+    }
+}
+
+/// One-based positions of the counted player's identity and the item name.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CountArguments {
+    #[serde(default)]
+    recipient: Option<usize>,
+    item: usize,
+}
+
+impl CountArguments {
+    /// Zero-based index of the counted player's identity.
+    pub fn recipient(&self) -> Option<usize> {
+        self.recipient.map(|position| position - 1)
+    }
+    /// Zero-based index of the item name.
+    pub fn item(&self) -> usize {
+        self.item - 1
+    }
+}
+
+/// A one-based argument position that must hold a fixed string.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CountSelector {
+    position: usize,
+    pub value: String,
+}
+
+impl CountSelector {
+    /// Zero-based index of the selector argument.
+    pub fn index(&self) -> usize {
+        self.position - 1
+    }
+}
+
 /// One-based Lua argument positions of the values a sink consumes.
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -332,6 +399,8 @@ struct FrameworkDocument {
     permission_checks: Vec<PermissionCheckSpec>,
     #[serde(default)]
     sql_queries: Vec<SqlQuerySpec>,
+    #[serde(default)]
+    inventory_counts: Vec<InventoryCountSpec>,
 }
 
 #[derive(Deserialize)]
@@ -416,6 +485,7 @@ impl Policy {
                     + framework.player_group_fields.len()
                     + framework.permission_checks.len()
                     + framework.sql_queries.len()
+                    + framework.inventory_counts.len()
             })
             .sum::<usize>();
         if self.callbacks.len()
@@ -427,6 +497,7 @@ impl Policy {
             + self.player_group_fields.len()
             + self.permission_checks.len()
             + self.sql_queries.len()
+            + self.inventory_counts.len()
             + added_contracts
             > MAX_FRAMEWORK_CONTRACTS
         {
@@ -506,6 +577,7 @@ impl Policy {
         let mut player_group_fields = self.player_group_fields.clone();
         let mut permission_checks = self.permission_checks.clone();
         let mut sql_queries = self.sql_queries.clone();
+        let mut inventory_counts = self.inventory_counts.clone();
         for framework in document.frameworks {
             if !valid_resource(&framework.id) {
                 bail!("invalid framework id `{}`", framework.id);
@@ -641,6 +713,44 @@ impl Policy {
                     sql_queries.push(query);
                 }
             }
+            for count in framework.inventory_counts {
+                let location_is_valid = match (&count.target, &count.method) {
+                    (Some(target), None) => valid_target(target),
+                    (None, Some(method)) => {
+                        valid_method(method) && count.arguments.recipient.is_none()
+                    }
+                    _ => false,
+                };
+                let range = 1..=MAX_ARGUMENT_POSITION;
+                let mut positions = vec![count.arguments.item];
+                positions.extend(count.arguments.recipient);
+                positions.extend(count.selector.as_ref().map(|selector| selector.position));
+                if !location_is_valid
+                    || !positions.iter().all(|position| range.contains(position))
+                    || positions.iter().collect::<HashSet<_>>().len() != positions.len()
+                    || (count.target.is_some() && count.arguments.recipient.is_none())
+                    || count
+                        .field
+                        .as_deref()
+                        .is_some_and(|field| !valid_method(field))
+                    || count
+                        .selector
+                        .as_ref()
+                        .is_some_and(|selector| selector.value.is_empty())
+                {
+                    bail!("invalid inventory count contract `{}`", count.key());
+                }
+                if let Some(previous) = inventory_counts
+                    .iter()
+                    .find(|known| known.target == count.target && known.method == count.method)
+                {
+                    if previous != &count {
+                        bail!("conflicting inventory count contract `{}`", count.key());
+                    }
+                } else {
+                    inventory_counts.push(count);
+                }
+            }
         }
         if let Some(field) = player_group_fields
             .iter()
@@ -656,6 +766,11 @@ impl Policy {
             .chain(sinks.iter().map(|spec| spec.target.as_str()))
             .chain(permission_checks.iter().map(|spec| spec.target.as_str()))
             .chain(sql_queries.iter().map(|spec| spec.target.as_str()))
+            .chain(
+                inventory_counts
+                    .iter()
+                    .filter_map(|spec| spec.target.as_deref()),
+            )
         {
             if !targets.insert(target) {
                 bail!("framework target `{target}` has conflicting roles");
@@ -673,6 +788,7 @@ impl Policy {
         self.permission_checks = permission_checks;
         self.server_config = server_config;
         self.sql_queries = sql_queries;
+        self.inventory_counts = inventory_counts;
         Ok(())
     }
 
@@ -697,6 +813,27 @@ impl Policy {
                     .as_deref()
                     .is_none_or(|scoped| scoped == resource)
         })
+    }
+    /// The count contract of a function target.
+    pub fn inventory_count(&self, target: &str) -> Option<&InventoryCountSpec> {
+        self.inventory_counts
+            .iter()
+            .find(|known| known.target.as_deref() == Some(target))
+    }
+    /// Resolves a `receiver.method` count call on a player object, like
+    /// `player_method`.
+    pub fn inventory_count_method<'t>(
+        &self,
+        target: &'t str,
+    ) -> Option<(&'t str, &InventoryCountSpec)> {
+        self.inventory_counts
+            .iter()
+            .filter_map(|known| {
+                let method = known.method.as_deref()?;
+                let receiver = target.strip_suffix(method)?.strip_suffix('.')?;
+                (!receiver.is_empty()).then_some((receiver, known))
+            })
+            .max_by_key(|(_, known)| known.key().len())
     }
     pub fn sql_query(&self, target: &str) -> Option<&SqlQuerySpec> {
         self.sql_queries.iter().find(|known| known.target == target)
@@ -964,6 +1101,31 @@ mod tests {
             r#"{"version":2,"frameworks":[{"id":"x","sinks":[{"target":"MyCore.my-res.Give","kind":"inventory_add","arguments":{"item":1}}]}]}"#,
             r#"{"version":2,"frameworks":[{"id":"x","sinks":[{"target":"exports.my-res.Gi-ve","kind":"inventory_add","arguments":{"item":1}}]}]}"#,
             r#"{"version":2,"frameworks":[{"id":"x","sinks":[{"target":"exports..Give","kind":"inventory_add","arguments":{"item":1}}]}]}"#,
+        ] {
+            assert!(Policy::parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn validates_inventory_count_contracts() {
+        let policy = Policy::parse(r#"{"version":2,"frameworks":[{"id":"x","inventory_counts":[{"target":"Bag.Count","arguments":{"recipient":1,"item":2}},{"method":"bag.get","arguments":{"item":1},"field":"amount"}]}]}"#).unwrap();
+        assert!(policy.inventory_count("Bag.Count").is_some());
+        let (receiver, spec) = policy.inventory_count_method("player.bag.get").unwrap();
+        assert_eq!(receiver, "player");
+        assert_eq!(spec.field.as_deref(), Some("amount"));
+        assert!(
+            Policy::default()
+                .inventory_count("exports.ox_inventory.Search")
+                .is_some()
+        );
+        for invalid in [
+            r#"{"version":2,"frameworks":[{"id":"x","inventory_counts":[{"arguments":{"item":1}}]}]}"#,
+            r#"{"version":2,"frameworks":[{"id":"x","inventory_counts":[{"target":"Bag.Count","arguments":{"item":1}}]}]}"#,
+            r#"{"version":2,"frameworks":[{"id":"x","inventory_counts":[{"method":"get","arguments":{"recipient":1,"item":2}}]}]}"#,
+            r#"{"version":2,"frameworks":[{"id":"x","inventory_counts":[{"target":"Bag.Count","arguments":{"recipient":1,"item":1}}]}]}"#,
+            r#"{"version":2,"frameworks":[{"id":"x","inventory_counts":[{"target":"Bag.Count","arguments":{"recipient":1,"item":2},"selector":{"position":2,"value":"count"}}]}]}"#,
+            r#"{"version":2,"frameworks":[{"id":"x","inventory_counts":[{"target":"Bag.Count","method":"get","arguments":{"recipient":1,"item":2}}]}]}"#,
+            r#"{"version":2,"frameworks":[{"id":"x","inventory_counts":[{"target":"exports.ox_inventory.GetItemCount","arguments":{"recipient":2,"item":1}}]}]}"#,
         ] {
             assert!(Policy::parse(invalid).is_err(), "{invalid}");
         }

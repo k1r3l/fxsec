@@ -11,6 +11,9 @@
         { "target": "ESX.RegisterServerCallback", "signature": "source_reply_payload" }
       ],
       "player_lookups": ["ESX.GetPlayerFromId", "ESX.GetPlayerFromIdentifier"],
+      "inventory_counts": [
+        { "method": "getInventoryItem", "arguments": { "item": 1 }, "field": "count" }
+      ],
       "player_job_fields": ["job.name", "getJob().name"],
       "player_group_fields": ["group", "getGroup()"],
       "player_methods": [

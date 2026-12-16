@@ -15,6 +15,14 @@
           "arguments": { "recipient": 1, "item": 2, "amount": 3 },
           "verifies_sale_removal": true
         }
+      ],
+      "inventory_counts": [
+        { "target": "exports.ox_inventory.GetItemCount", "arguments": { "recipient": 1, "item": 2 } },
+        {
+          "target": "exports.ox_inventory.Search",
+          "arguments": { "recipient": 1, "item": 3 },
+          "selector": { "position": 2, "value": "count" }
+        }
       ]
     }
   ]

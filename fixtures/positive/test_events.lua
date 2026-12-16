@@ -15,6 +15,7 @@ function TriggerEvent(...) end
 function TriggerClientEvent(...) end
 function CreateThread(fn) fn() end
 function GetGameTimer() return 0 end
+function Wait(ms) end
 function GetPlayerPed(id) return id end
 function IsPlayerAceAllowed(id, ace) return false end
 function DropPlayer(id, reason) end
@@ -1421,6 +1422,49 @@ do
     local xPlayer = ESX.GetPlayerFromId(source)
     if not xPlayer.removeInventoryItem('iron', 2) then return end
     xPlayer.addInventoryItem('lockpick', 1)
+  end)
+end
+
+-- @case id=E10.57 class=10 expect=clean rule=unguarded-reward strict=yes
+-- A count check proves that the unchecked removal of the ingredients succeeds.
+do
+  RegisterNetEvent('sast:E10.57:countedCraft', function()
+    if exports.ox_inventory:Search(source, 'count', 'iron') >= 2 then
+      exports.ox_inventory:RemoveItem(source, 'iron', 2)
+      exports.ox_inventory:AddItem(source, 'lockpick', 1)
+    end
+  end)
+end
+
+-- @case id=E10.58 class=10 expect=clean rule=unguarded-reward strict=yes
+-- ESX item count read through getInventoryItem(...).count.
+do
+  RegisterNetEvent('sast:E10.58:esxCountedCraft', function()
+    local xPlayer = ESX.GetPlayerFromId(source)
+    if xPlayer.getInventoryItem('iron').count < 2 then return end
+    xPlayer.removeInventoryItem('iron', 2)
+    xPlayer.addInventoryItem('lockpick', 1)
+  end)
+end
+
+-- @case id=E10.59 class=10 expect=detect rule=unguarded-reward severity=MEDIUM
+-- The count check covers fewer units than the removal takes.
+do
+  RegisterNetEvent('sast:E10.59:shortCount', function()
+    if exports.ox_inventory:GetItemCount(source, 'iron') < 1 then return end
+    exports.ox_inventory:RemoveItem(source, 'iron', 2)
+    exports.ox_inventory:AddItem(source, 'lockpick', 1)
+  end)
+end
+
+-- @case id=E10.60 class=10 expect=detect rule=unguarded-reward severity=MEDIUM
+-- Waiting after the count check lets the inventory change before the removal.
+do
+  RegisterNetEvent('sast:E10.60:countThenWait', function()
+    if exports.ox_inventory:GetItemCount(source, 'iron') < 2 then return end
+    Wait(1000)
+    exports.ox_inventory:RemoveItem(source, 'iron', 2)
+    exports.ox_inventory:AddItem(source, 'lockpick', 1)
   end)
 end
 

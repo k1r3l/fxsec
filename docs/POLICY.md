@@ -44,6 +44,7 @@ Each entry has an `id` and can contain these types of contracts:
 - `player_group_fields`
 - `permission_checks`
 - `sql_queries`
+- `inventory_counts`
 
 ### Framework ID
 
@@ -178,6 +179,41 @@ A comparison of a group field of the triggering client's player with a string li
 A check authorizes the path it guards only when `identity` is the triggering `source` (or a direct alias) and `permission` is a string literal. Checking a client-selected player or a client-chosen permission name is reported as `guard-on-client-data`. Like ACE, a declared permission check also counts as the administrative privilege that can authorize an explicit reward.
 
 On a path guarded by a verified ACE or permission check, a client-selected amount, item, or recipient of a money or inventory operation is usually an intended administrative tool, such as an admin menu that gives money to a chosen player. FXSEC cannot tell whether the permission name is reserved for trusted staff, so these findings are not dropped: they are reported at Low severity with a request for manual review. SQL, command, HTTP, and file findings keep their severity behind a privilege check. A condition that a client value can satisfy on its own, such as `IsPlayerAceAllowed(source, 'admin') or isAdmin`, is not a verified privilege.
+
+### Inventory Counts
+
+`inventory_counts` declares calls that return how many units of an item a player holds. A count check proves that a later removal of the same item cannot fail, so it counts as payment even when the removal's return value is not checked:
+
+```lua
+if exports.ox_inventory:Search(source, 'count', 'iron') >= 2 then
+    exports.ox_inventory:RemoveItem(source, 'iron', 2)
+    exports.ox_inventory:AddItem(source, 'lockpick', 1)
+end
+```
+
+```json
+{
+    "version": 2,
+    "frameworks": [
+        {
+            "id": "my_framework",
+            "inventory_counts": [
+                { "target": "MyFramework.GetItemCount", "arguments": { "recipient": 1, "item": 2 } },
+                {
+                    "target": "MyFramework.Search",
+                    "arguments": { "recipient": 1, "item": 3 },
+                    "selector": { "position": 2, "value": "count" }
+                },
+                { "method": "getInventoryItem", "arguments": { "item": 1 }, "field": "count" }
+            ]
+        }
+    ]
+}
+```
+
+Each entry declares either a `target` function, which needs a `recipient` argument, or a `method` on a player object returned by a configured lookup, whose receiver is the counted player. `field` names the field of the result that holds the count, as in ESX `xPlayer.getInventoryItem('iron').count`. `selector` requires a string literal at a given argument position, as `Search` does for its `'count'` mode.
+
+A count check is accepted when it reads the triggering player's count of a server-fixed item and compares it with a number, directly or through a local such as `local count = ...GetItemCount(source, 'iron')`; for example `>= 2`, or `< 2` followed by a return. The next removal of that item from the triggering player, of at most the proven count, pays for one fixed grant. The proof ends after that removal, after a `Wait`, and when the local is reassigned. The bundled profiles declare ox_inventory `GetItemCount` and `Search` in `'count'` mode, and ESX `getInventoryItem(...).count`.
 
 ### SQL Queries
 
@@ -504,7 +540,7 @@ The current limits are:
 | Server configuration roots |       128 |
 | Framework contracts  |             256 |
 
-Framework contracts include callbacks, player lookups, sinks, player methods, core objects, player job and group fields, permission checks, and SQL queries. These limits apply to the combined policy, including built-in contracts.
+Framework contracts include callbacks, player lookups, sinks, player methods, core objects, player job and group fields, permission checks, SQL queries, and inventory counts. These limits apply to the combined policy, including built-in contracts.
 
 Other validation requirements include:
 

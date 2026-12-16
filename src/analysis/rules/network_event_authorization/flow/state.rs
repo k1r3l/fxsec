@@ -71,6 +71,11 @@ pub(super) struct Guards {
     /// to a configured job or group field, such as `job` after
     /// `local job = xPlayer.getJob()`.
     pub(super) player_views: HashMap<String, PlayerView>,
+    /// Lower bounds on how many units of a server-fixed item the
+    /// triggering client holds, proven by a count check, keyed by item.
+    pub(super) counted_items: HashMap<String, f64>,
+    /// Names bound to a count read, mapped to the counted item's key.
+    pub(super) count_locals: HashMap<String, String>,
 }
 
 /// A value read from a player object: the player's name and the accessor
@@ -112,6 +117,22 @@ impl Guards {
                 .iter()
                 .filter(|(name, view)| other.player_views.get(*name) == Some(*view))
                 .map(|(name, view)| (name.clone(), view.clone()))
+                .collect(),
+            counted_items: self
+                .counted_items
+                .iter()
+                .filter_map(|(item, bound)| {
+                    other
+                        .counted_items
+                        .get(item)
+                        .map(|other| (item.clone(), bound.min(*other)))
+                })
+                .collect(),
+            count_locals: self
+                .count_locals
+                .iter()
+                .filter(|(name, item)| other.count_locals.get(*name) == Some(*item))
+                .map(|(name, item)| (name.clone(), item.clone()))
                 .collect(),
         }
     }

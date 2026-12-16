@@ -233,6 +233,12 @@ impl FlowVisitor<'_> {
         if self.is_shadowed_root(&target) || self.is_definitely_rebound_target(&target) {
             return;
         }
+        if matches!(target.as_str(), "Wait" | "Citizen.Wait") {
+            // Other code may change the inventory while the handler waits.
+            self.guards.counted_items.clear();
+            self.guards.count_locals.clear();
+            return;
+        }
         let arguments = call_arguments(call);
 
         if target == "DropPlayer" && !self.guards.authorization {
@@ -360,6 +366,9 @@ impl FlowVisitor<'_> {
     }
 
     fn inspect_inventory_sink(&mut self, call: &FunctionCall, sink: &SinkCall) {
+        if sink.kind == SinkKind::InventoryRemove {
+            self.observe_counted_removal(sink);
+        }
         let paid_catalog_item =
             sink.kind == SinkKind::InventoryAdd && self.paid_catalog_grant(sink);
         if sink.kind == SinkKind::InventoryAdd && !paid_catalog_item {

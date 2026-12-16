@@ -92,6 +92,7 @@ Custom policies can define:
 - Network callback signatures.
 - Permission checks equivalent to `IsPlayerAceAllowed`.
 - Database calls that execute SQL text.
+- Inventory count reads, such as ox_inventory `Search(source, 'count', item)`.
 - Server configuration tables, such as `Config`.
 - Money and inventory operations, as functions or as player object methods, with their argument roles.
 - Resource-specific cooldown checks.

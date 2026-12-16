@@ -5225,6 +5225,126 @@ mod tests {
         );
     }
 
+    #[test]
+    fn count_checks_make_unchecked_removals_pay_for_grants() {
+        let findings = findings_for(
+            r#"
+                RegisterNetEvent('count:ox-search', function()
+                    if exports.ox_inventory:Search(source, 'count', 'iron') >= 2 then
+                        exports.ox_inventory:RemoveItem(source, 'iron', 2)
+                        exports.ox_inventory:AddItem(source, 'lockpick', 1)
+                    end
+                end)
+                RegisterNetEvent('count:ox-local', function()
+                    local count = exports.ox_inventory:GetItemCount(source, 'iron')
+                    if count < 2 then return end
+                    exports.ox_inventory:RemoveItem(source, 'iron', 2)
+                    exports.ox_inventory:AddItem(source, 'lockpick', 1)
+                end)
+                RegisterNetEvent('count:reversed', function()
+                    if 2 > exports.ox_inventory:GetItemCount(source, 'iron') then return end
+                    exports.ox_inventory:RemoveItem(source, 'iron', 2)
+                    exports.ox_inventory:AddItem(source, 'lockpick', 1)
+                end)
+                RegisterNetEvent('count:two-ingredients', function()
+                    local iron = exports.ox_inventory:GetItemCount(source, 'iron')
+                    local wood = exports.ox_inventory:GetItemCount(source, 'wood')
+                    if iron < 2 or wood < 1 then return end
+                    exports.ox_inventory:RemoveItem(source, 'iron', 2)
+                    exports.ox_inventory:RemoveItem(source, 'wood', 1)
+                    exports.ox_inventory:AddItem(source, 'toolbox', 1)
+                end)
+                RegisterNetEvent('count:esx', function()
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    if xPlayer.getInventoryItem('iron').count < 2 then return end
+                    xPlayer.removeInventoryItem('iron', 2)
+                    xPlayer.addInventoryItem('lockpick', 1)
+                end)
+            "#,
+        );
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
+    fn count_checks_that_do_not_cover_the_removal_pay_for_nothing() {
+        let findings = findings_for(
+            r#"
+                RegisterNetEvent('count:other-item', function()
+                    if exports.ox_inventory:GetItemCount(source, 'wood') < 2 then return end
+                    exports.ox_inventory:RemoveItem(source, 'iron', 2)
+                    exports.ox_inventory:AddItem(source, 'lockpick', 1)
+                end)
+                RegisterNetEvent('count:too-few', function()
+                    if exports.ox_inventory:GetItemCount(source, 'iron') < 1 then return end
+                    exports.ox_inventory:RemoveItem(source, 'iron', 2)
+                    exports.ox_inventory:AddItem(source, 'lockpick', 1)
+                end)
+                RegisterNetEvent('count:inverted', function()
+                    if exports.ox_inventory:GetItemCount(source, 'iron') >= 2 then return end
+                    exports.ox_inventory:RemoveItem(source, 'iron', 2)
+                    exports.ox_inventory:AddItem(source, 'lockpick', 1)
+                end)
+                RegisterNetEvent('count:other-player', function()
+                    if exports.ox_inventory:GetItemCount(1, 'iron') < 2 then return end
+                    exports.ox_inventory:RemoveItem(source, 'iron', 2)
+                    exports.ox_inventory:AddItem(source, 'lockpick', 1)
+                end)
+                RegisterNetEvent('count:wrong-selector', function()
+                    if exports.ox_inventory:Search(source, 'slots', 'iron') < 2 then return end
+                    exports.ox_inventory:RemoveItem(source, 'iron', 2)
+                    exports.ox_inventory:AddItem(source, 'lockpick', 1)
+                end)
+                RegisterNetEvent('count:no-removal', function()
+                    if exports.ox_inventory:GetItemCount(source, 'iron') < 2 then return end
+                    exports.ox_inventory:AddItem(source, 'lockpick', 1)
+                end)
+                RegisterNetEvent('count:rebound-local', function()
+                    local count = exports.ox_inventory:GetItemCount(source, 'iron')
+                    count = 10
+                    if count < 2 then return end
+                    exports.ox_inventory:RemoveItem(source, 'iron', 2)
+                    exports.ox_inventory:AddItem(source, 'lockpick', 1)
+                end)
+                RegisterNetEvent('count:after-wait', function()
+                    local count = exports.ox_inventory:GetItemCount(source, 'iron')
+                    Wait(1000)
+                    if count < 2 then return end
+                    exports.ox_inventory:RemoveItem(source, 'iron', 2)
+                    exports.ox_inventory:AddItem(source, 'lockpick', 1)
+                end)
+                RegisterNetEvent('count:one-branch', function()
+                    if GetGameTimer() > 0 then
+                        if exports.ox_inventory:GetItemCount(source, 'iron') < 2 then return end
+                    end
+                    exports.ox_inventory:RemoveItem(source, 'iron', 2)
+                    exports.ox_inventory:AddItem(source, 'lockpick', 1)
+                end)
+                RegisterNetEvent('count:esx-target', function(target)
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    local xTarget = ESX.GetPlayerFromId(target)
+                    if xTarget.getInventoryItem('iron').count < 2 then return end
+                    xPlayer.removeInventoryItem('iron', 2)
+                    xPlayer.addInventoryItem('lockpick', 1)
+                end)
+            "#,
+        );
+        assert_eq!(
+            findings
+                .iter()
+                .filter(|finding| finding.message.contains("[unguarded-reward]"))
+                .count(),
+            9,
+            "{findings:?}"
+        );
+        // Counting a client-selected player's items makes the guard client data.
+        assert_eq!(findings.len(), 10, "{findings:?}");
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.message.contains("[guard-on-client-data]"))
+        );
+    }
+
     fn resource_with_source(path: &str, source: &str, side: ExecutionSide) -> Resource {
         let root = PathBuf::from("fixture");
         let manifest_source = match side {
