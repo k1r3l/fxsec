@@ -6,7 +6,7 @@ This file tracks known gaps and planned work. FXSEC004 is a bounded analysis; th
 
 ### Framework coverage
 
-- **ox_inventory rewards.** A server-fixed grant such as `exports.ox_inventory:AddItem(source, 'money', 500)` without guards does not produce an `unguarded-reward` finding; reward checks are modeled for money sinks only.
+- **Fixed-rate exchanges.** A checked removal of fixed items followed by a fixed grant, as in crafting (`RemoveItem(source, 'iron', 2)` then `AddItem(source, 'lockpick', 1)`) or a fixed-price sale to the server, is not accepted as payment, so the grant is reported as `unguarded-reward`. Only catalog-priced sales and money payments are modeled.
 - **SQL transactions.** `MySQL.transaction` is not a SQL sink, because its argument mixes query text with parameter values. Modeling it requires reading the query fields of the transaction table separately.
 
 ### Analysis model

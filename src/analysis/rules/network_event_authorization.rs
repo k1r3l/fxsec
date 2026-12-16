@@ -4986,6 +4986,83 @@ mod tests {
         );
     }
 
+    #[test]
+    fn free_server_fixed_item_grants_are_unguarded_rewards() {
+        let findings = findings_for(
+            r#"
+                RegisterNetEvent('free:money-item', function()
+                    exports.ox_inventory:AddItem(source, 'money', 500)
+                end)
+                RegisterNetEvent('free:esx', function()
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    xPlayer.addInventoryItem('bread', 5)
+                end)
+                RegisterNetEvent('free:qb', function()
+                    local Player = QBCore.Functions.GetPlayer(source)
+                    Player.Functions.AddItem('lockpick', 1)
+                end)
+                RegisterNetEvent('free:config', function()
+                    exports.ox_inventory:AddItem(source, Config.RewardItem, Config.RewardCount)
+                end)
+                RegisterNetEvent('free:distance-only', function()
+                    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end
+                    exports.ox_inventory:AddItem(source, 'apple', 1)
+                end)
+            "#,
+        );
+        assert_eq!(findings.len(), 5, "{findings:?}");
+        assert!(findings.iter().all(|finding| {
+            finding.severity == Severity::Medium && finding.message.contains("[unguarded-reward]")
+        }));
+    }
+
+    #[test]
+    fn entitled_or_client_selected_item_grants_are_not_unguarded_rewards() {
+        let findings = findings_for(
+            r#"
+                local cooldowns = {}
+                RegisterNetEvent('item:job', function()
+                    local player = exports.qbx_core:GetPlayer(source)
+                    if not player or player.PlayerData.job.name ~= 'police' then return end
+                    exports.ox_inventory:AddItem(source, 'handcuffs', 1)
+                end)
+                RegisterNetEvent('item:ace', function()
+                    if not IsPlayerAceAllowed(source, 'sast.items') then return end
+                    exports.ox_inventory:AddItem(source, 'money', 500)
+                end)
+                RegisterNetEvent('item:distance-cooldown', function()
+                    if (cooldowns[source] or 0) > GetGameTimer() then return end
+                    cooldowns[source] = GetGameTimer() + 60000
+                    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end
+                    exports.ox_inventory:AddItem(source, 'apple', 1)
+                end)
+                RegisterNetEvent('item:paid', function()
+                    if exports.qbx_core:RemoveMoney(source, 'cash', 50, 'bakery') then
+                        exports.ox_inventory:AddItem(source, 'bread', 5)
+                    end
+                end)
+            "#,
+        );
+        assert!(findings.is_empty(), "{findings:?}");
+
+        let findings = findings_for(
+            r#"
+                RegisterNetEvent('item:weapon', function()
+                    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+                end)
+                RegisterNetEvent('item:client-count', function(count)
+                    exports.ox_inventory:AddItem(source, 'bread', count)
+                end)
+            "#,
+        );
+        assert_eq!(findings.len(), 2, "{findings:?}");
+        assert!(
+            findings
+                .iter()
+                .all(|finding| !finding.message.contains("[unguarded-reward]"))
+        );
+    }
+
     fn resource_with_source(path: &str, source: &str, side: ExecutionSide) -> Resource {
         let root = PathBuf::from("fixture");
         let manifest_source = match side {

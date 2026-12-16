@@ -488,7 +488,30 @@ impl FlowVisitor<'_> {
                 "missing-authorization",
                 "A protected inventory operation lacks a server-side authorization guard.",
             );
+        } else if !is_weapon && self.is_unguarded_item_reward(sink) {
+            self.report(
+                call,
+                Severity::Medium,
+                "unguarded-reward",
+                "A server-configured item grant is reachable without a verified entitlement or applicable server-side guards.",
+            );
         }
+    }
+
+    /// A grant of a server-fixed item and amount that the triggering client
+    /// can repeat for free. As for weapons, a verified authorization (job,
+    /// ACE, or permission check) is accepted as entitlement; otherwise the
+    /// grant needs a checked payment, or a distance or authorization guard
+    /// with a cooldown, as money rewards do.
+    fn is_unguarded_item_reward(&self, sink: &SinkCall) -> bool {
+        sink.item.is_some_and(|item| {
+            matches!(item, Expression::String(_)) || self.fact(item) == ValueFact::ServerConfigured
+        }) && sink
+            .amount
+            .is_none_or(|amount| self.is_server_reward_amount(amount))
+            && !self.guards.authorization
+            && !self.guards.paid_fixed_item
+            && !self.guards.reward_is_protected()
     }
 
     /// A single unit of a fixed item granted to the client after a checked

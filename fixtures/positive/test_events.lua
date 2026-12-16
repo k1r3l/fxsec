@@ -1331,5 +1331,33 @@ do
   end)
 end
 
+-- @case id=E10.47 class=10 expect=detect rule=unguarded-reward severity=MEDIUM
+-- A fixed ox_inventory grant that any client can repeat.
+do
+  RegisterNetEvent('sast:E10.47:freeMoneyItem', function()
+    exports.ox_inventory:AddItem(source, 'money', 500)
+  end)
+end
+
+-- @case id=E10.48 class=10 expect=clean rule=unguarded-reward strict=yes
+-- A job check entitles the player to a fixed item, as for weapons.
+do
+  RegisterNetEvent('sast:E10.48:policeCuffs', function()
+    local player = exports.qbx_core:GetPlayer(source)
+    if not player or player.PlayerData.job.name ~= 'police' then return end
+    exports.ox_inventory:AddItem(source, 'handcuffs', 1)
+  end)
+end
+
+-- @case id=E10.49 class=10 expect=clean rule=unguarded-reward strict=yes
+-- A checked fixed payment pays for a fixed bundle of items.
+do
+  RegisterNetEvent('sast:E10.49:breadBundle', function()
+    if exports.qbx_core:RemoveMoney(source, 'cash', 50, 'bakery') then
+      exports.ox_inventory:AddItem(source, 'bread', 5)
+    end
+  end)
+end
+
 -- Summary when loading the corpus outside FiveM.
 print(("loaded OK: %d net events registered"):format(#registered))

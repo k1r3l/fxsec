@@ -286,6 +286,8 @@ A `money_set` sink with a client-controlled amount is reported like a `money_add
 
 The roles also drive the bounded purchase model: a checked `money_remove` from the triggering player (`recipient` is `source`, `account` is a literal string when declared) is accepted as payment, and the grant must give one unit (`amount` is `1`) to that same player.
 
+A grant whose amount and item are fixed by the server, such as `exports.ox_inventory:AddItem(source, 'money', 500)` or `Config.Reward`, is a reward that the client can trigger repeatedly. A money reward is reported as `unguarded-reward` unless an ACE or permission check, or an authorization or distance guard together with a cooldown, protects it. An item reward follows the rule for weapons instead: a verified authorization, such as a job or permission check, is enough, and so is a checked fixed payment earlier in the handler. Without one of these guards, an item reward is reported as `unguarded-reward`, and a weapon as `missing-authorization`. An exchange of items for items or money at fixed rates, such as crafting, is not modeled as a payment.
+
 ### Player Methods
 
 Many frameworks return a player object whose methods change money or inventory, such as `Player.Functions.AddMoney('cash', amount)`. `player_methods` describes those methods by their path below the player object:
