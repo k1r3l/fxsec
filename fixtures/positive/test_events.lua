@@ -1468,5 +1468,66 @@ do
   end)
 end
 
+-- @case id=E10.61 class=10 expect=clean rule=unguarded-reward strict=yes
+-- qb-inventory HasItem with one item name proves that the unchecked removal succeeds.
+do
+  RegisterNetEvent('sast:E10.61:hasItemCraft', function()
+    if not exports['qb-inventory']:HasItem(source, 'iron', 2) then return end
+    exports['qb-inventory']:RemoveItem(source, 'iron', 2)
+    exports['qb-inventory']:AddItem(source, 'lockpick', 1)
+  end)
+end
+
+-- @case id=E10.62 class=10 expect=clean rule=unguarded-reward strict=yes
+-- The QBCore player object check, bound to a local, guards the exchange.
+do
+  RegisterNetEvent('sast:E10.62:playerHasItemCraft', function()
+    local player = QBCore.Functions.GetPlayer(source)
+    local hasIron = player.Functions.HasItem('iron', 2)
+    if not hasIron then return end
+    exports['qb-inventory']:RemoveItem(source, 'iron', 2)
+    player.Functions.AddItem('lockpick', 1)
+  end)
+end
+
+-- @case id=E10.63 class=10 expect=clean rule=unguarded-reward strict=yes
+-- ox_inventory Search with a list of items returns a count per item.
+do
+  RegisterNetEvent('sast:E10.63:countTableCraft', function()
+    local counts = exports.ox_inventory:Search(source, 'count', { 'iron', 'wood' })
+    if counts.iron < 2 or counts.wood < 1 then return end
+    exports.ox_inventory:RemoveItem(source, 'iron', 2)
+    exports.ox_inventory:RemoveItem(source, 'wood', 1)
+    exports.ox_inventory:AddItem(source, 'toolbox', 1)
+  end)
+end
+
+-- @case id=E10.64 class=10 expect=detect rule=unguarded-reward severity=MEDIUM
+-- qb-inventory HasItem with a table counts matching slots, not names: two iron
+-- slots pass a check for iron and wood.
+do
+  RegisterNetEvent('sast:E10.64:hasItemTable', function()
+    if not exports['qb-inventory']:HasItem(source, { 'iron', 'wood' }, 1) then return end
+    exports['qb-inventory']:RemoveItem(source, 'wood', 1)
+    exports['qb-inventory']:AddItem(source, 'lockpick', 1)
+  end)
+end
+
+-- @case id=E10.65 class=10 expect=detect rule=unguarded-reward severity=MEDIUM
+-- A check result kept in a local is stale once the checked items are removed,
+-- so the second grant is unpaid.
+do
+  RegisterNetEvent('sast:E10.65:staleHasItem', function()
+    local hasIron = exports['qb-inventory']:HasItem(source, 'iron', 2)
+    if not hasIron then return end
+    exports['qb-inventory']:RemoveItem(source, 'iron', 2)
+    exports['qb-inventory']:AddItem(source, 'lockpick', 1)
+    if hasIron then
+      exports['qb-inventory']:RemoveItem(source, 'iron', 2)
+      exports['qb-inventory']:AddItem(source, 'lockpick', 1)
+    end
+  end)
+end
+
 -- Summary when loading the corpus outside FiveM.
 print(("loaded OK: %d net events registered"):format(#registered))

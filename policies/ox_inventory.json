@@ -21,7 +21,8 @@
         {
           "target": "exports.ox_inventory.Search",
           "arguments": { "recipient": 1, "item": 3 },
-          "selector": { "position": 2, "value": "count" }
+          "selector": { "position": 2, "value": "count" },
+          "item_lists": true
         }
       ]
     }

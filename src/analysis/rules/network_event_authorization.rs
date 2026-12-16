@@ -5345,6 +5345,159 @@ mod tests {
         );
     }
 
+    #[test]
+    fn item_checks_and_count_tables_make_unchecked_removals_pay_for_grants() {
+        let findings = findings_for(
+            r#"
+                RegisterNetEvent('check:qb-inventory', function()
+                    if not exports['qb-inventory']:HasItem(source, 'iron', 2) then return end
+                    exports['qb-inventory']:RemoveItem(source, 'iron', 2)
+                    exports['qb-inventory']:AddItem(source, 'lockpick', 1)
+                end)
+                RegisterNetEvent('check:no-amount', function()
+                    if exports['qb-inventory']:HasItem(source, 'iron') then
+                        exports['qb-inventory']:RemoveItem(source, 'iron', 1)
+                        exports['qb-inventory']:AddItem(source, 'lockpick', 1)
+                    end
+                end)
+                RegisterNetEvent('check:qbcore', function()
+                    if not QBCore.Functions.HasItem(source, 'iron', 2) then return end
+                    exports['qb-inventory']:RemoveItem(source, 'iron', 2)
+                    exports['qb-inventory']:AddItem(source, 'lockpick', 1)
+                end)
+                RegisterNetEvent('check:qb-core-export', function()
+                    if not exports['qb-core']:HasItem(source, 'iron', 2) then return end
+                    exports['qb-inventory']:RemoveItem(source, 'iron', 2)
+                    exports['qb-inventory']:AddItem(source, 'lockpick', 1)
+                end)
+                RegisterNetEvent('check:player', function()
+                    local Player = QBCore.Functions.GetPlayer(source)
+                    if not Player.Functions.HasItem('iron', 2) then return end
+                    exports['qb-inventory']:RemoveItem(source, 'iron', 2)
+                    Player.Functions.AddItem('lockpick', 1)
+                end)
+                RegisterNetEvent('check:local', function()
+                    local hasIron = exports['qb-inventory']:HasItem(source, 'iron', 2)
+                    if not hasIron then return end
+                    exports['qb-inventory']:RemoveItem(source, 'iron', 2)
+                    exports['qb-inventory']:AddItem(source, 'lockpick', 1)
+                end)
+                RegisterNetEvent('count:table-local', function()
+                    local counts = exports.ox_inventory:Search(source, 'count', { 'iron', 'wood' })
+                    if counts.iron < 2 or counts['wood'] < 1 then return end
+                    exports.ox_inventory:RemoveItem(source, 'iron', 2)
+                    exports.ox_inventory:RemoveItem(source, 'wood', 1)
+                    exports.ox_inventory:AddItem(source, 'toolbox', 1)
+                end)
+                RegisterNetEvent('count:table-field', function()
+                    if exports.ox_inventory:Search(source, 'count', { 'iron', 'wood' }).iron >= 2 then
+                        exports.ox_inventory:RemoveItem(source, 'iron', 2)
+                        exports.ox_inventory:AddItem(source, 'lockpick', 1)
+                    end
+                end)
+            "#,
+        );
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
+    fn item_checks_and_count_tables_that_do_not_cover_the_removal_pay_for_nothing() {
+        let findings = findings_for(
+            r#"
+                RegisterNetEvent('check:too-few', function()
+                    if not exports['qb-inventory']:HasItem(source, 'iron', 1) then return end
+                    exports['qb-inventory']:RemoveItem(source, 'iron', 2)
+                    exports['qb-inventory']:AddItem(source, 'lockpick', 1)
+                end)
+                RegisterNetEvent('check:item-table', function()
+                    if not exports['qb-inventory']:HasItem(source, { 'iron', 'wood' }, 2) then return end
+                    exports['qb-inventory']:RemoveItem(source, 'iron', 2)
+                    exports['qb-inventory']:AddItem(source, 'lockpick', 1)
+                end)
+                RegisterNetEvent('check:other-player', function()
+                    if not exports['qb-inventory']:HasItem(1, 'iron', 2) then return end
+                    exports['qb-inventory']:RemoveItem(source, 'iron', 2)
+                    exports['qb-inventory']:AddItem(source, 'lockpick', 1)
+                end)
+                RegisterNetEvent('check:inverted', function()
+                    if exports['qb-inventory']:HasItem(source, 'iron', 2) then return end
+                    exports['qb-inventory']:RemoveItem(source, 'iron', 2)
+                    exports['qb-inventory']:AddItem(source, 'lockpick', 1)
+                end)
+                RegisterNetEvent('check:zero-amount', function()
+                    if not QBCore.Functions.HasItem(source, 'iron', 0) then return end
+                    exports['qb-inventory']:RemoveItem(source, 'iron', 1)
+                    exports['qb-inventory']:AddItem(source, 'lockpick', 1)
+                end)
+                RegisterNetEvent('check:stale-local', function()
+                    local hasIron = exports['qb-inventory']:HasItem(source, 'iron', 2)
+                    if not hasIron then return end
+                    exports['qb-inventory']:RemoveItem(source, 'iron', 2)
+                    exports['qb-inventory']:AddItem(source, 'lockpick', 1)
+                    if hasIron then
+                        exports['qb-inventory']:RemoveItem(source, 'iron', 2)
+                        exports['qb-inventory']:AddItem(source, 'lockpick', 1)
+                    end
+                end)
+                RegisterNetEvent('count:table-unlisted', function()
+                    local counts = exports.ox_inventory:Search(source, 'count', { 'iron', 'wood' })
+                    if counts.stone < 2 then return end
+                    exports.ox_inventory:RemoveItem(source, 'stone', 2)
+                    exports.ox_inventory:AddItem(source, 'lockpick', 1)
+                end)
+                RegisterNetEvent('count:table-written', function()
+                    local counts = exports.ox_inventory:Search(source, 'count', { 'iron', 'wood' })
+                    counts.iron = 10
+                    if counts.iron < 2 then return end
+                    exports.ox_inventory:RemoveItem(source, 'iron', 2)
+                    exports.ox_inventory:AddItem(source, 'lockpick', 1)
+                end)
+                RegisterNetEvent('count:table-mixed-case', function()
+                    local counts = exports.ox_inventory:Search(source, 'count', { 'Iron', 'wood' })
+                    if counts.Iron < 2 then return end
+                    exports.ox_inventory:RemoveItem(source, 'Iron', 2)
+                    exports.ox_inventory:AddItem(source, 'lockpick', 1)
+                end)
+                RegisterNetEvent('count:unknown-removal', function(item)
+                    if not exports['qb-inventory']:HasItem(source, 'iron', 2) then return end
+                    exports['qb-inventory']:RemoveItem(source, 'iron', 2)
+                    exports['qb-inventory']:AddItem(source, 'lockpick', 1)
+                    if exports['qb-inventory']:HasItem(source, 'iron', 2) then
+                        exports.ox_inventory:RemoveItem(source, Config.Items[1], 1)
+                        exports['qb-inventory']:RemoveItem(source, 'iron', 2)
+                        exports['qb-inventory']:AddItem(source, 'lockpick', 1)
+                    end
+                end)
+            "#,
+        );
+        let rewards: Vec<_> = findings
+            .iter()
+            .filter(|finding| finding.message.contains("[unguarded-reward]"))
+            .collect();
+        assert_eq!(rewards.len(), 10, "{findings:?}");
+        assert_eq!(findings.len(), 10, "{findings:?}");
+    }
+
+    #[test]
+    fn checks_on_another_players_items_pay_for_nothing() {
+        let findings = findings_for(
+            r#"
+                RegisterNetEvent('check:target-player', function(target)
+                    local Player = QBCore.Functions.GetPlayer(source)
+                    local Target = QBCore.Functions.GetPlayer(target)
+                    if not Target.Functions.HasItem('iron', 2) then return end
+                    exports['qb-inventory']:RemoveItem(source, 'iron', 2)
+                    Player.Functions.AddItem('lockpick', 1)
+                end)
+            "#,
+        );
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert!(
+            findings[0].message.contains("[unguarded-reward]"),
+            "{findings:?}"
+        );
+    }
+
     fn resource_with_source(path: &str, source: &str, side: ExecutionSide) -> Resource {
         let root = PathBuf::from("fixture");
         let manifest_source = match side {

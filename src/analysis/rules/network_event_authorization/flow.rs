@@ -776,6 +776,7 @@ impl FlowVisitor<'_> {
                         self.facts.insert(path, fact);
                     } else if let Some(root) = variable_root_name(expression) {
                         self.record_player_view_write(&root);
+                        self.invalidate_count_local(&root);
                         let aggregate =
                             self.facts.get(&root).copied().unwrap_or(ValueFact::Unknown);
                         self.facts.insert(root, aggregate.join(fact));
@@ -829,6 +830,7 @@ impl FlowVisitor<'_> {
             .is_some_and(|(root, _)| !self.is_rebound_target(root));
         self.invalidate_cooldown_path(path);
         self.record_player_view_write(path);
+        self.invalidate_count_local(path);
         let root = path.split('.').next().unwrap_or(path);
         if self
             .local_scopes

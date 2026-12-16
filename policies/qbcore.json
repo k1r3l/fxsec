@@ -20,6 +20,11 @@
         { "method": "Functions.RemoveMoney", "kind": "money_remove", "arguments": { "account": 1, "amount": 2 } },
         { "method": "Functions.AddItem", "kind": "inventory_add", "arguments": { "item": 1, "amount": 2 } },
         { "method": "Functions.RemoveItem", "kind": "inventory_remove", "arguments": { "item": 1, "amount": 2 }, "verifies_sale_removal": true }
+      ],
+      "inventory_checks": [
+        { "target": "QBCore.Functions.HasItem", "arguments": { "recipient": 1, "item": 2, "amount": 3 } },
+        { "target": "exports.qb-core.HasItem", "arguments": { "recipient": 1, "item": 2, "amount": 3 } },
+        { "method": "Functions.HasItem", "arguments": { "item": 1, "amount": 2 } }
       ]
     }
   ]

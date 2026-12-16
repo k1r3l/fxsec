@@ -74,8 +74,19 @@ pub(super) struct Guards {
     /// Lower bounds on how many units of a server-fixed item the
     /// triggering client holds, proven by a count check, keyed by item.
     pub(super) counted_items: HashMap<String, f64>,
-    /// Names bound to a count read, mapped to the counted item's key.
-    pub(super) count_locals: HashMap<String, String>,
+    /// Names, and static paths below a name bound to a table of counts,
+    /// bound to an inventory read.
+    pub(super) count_locals: HashMap<String, CountLocal>,
+}
+
+/// What a name bound to an inventory read holds.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) enum CountLocal {
+    /// How many units of the item with this key the client holds.
+    Count(String),
+    /// A value that is true only when the client holds at least this many
+    /// units of the item with this key.
+    Holds(String, f64),
 }
 
 /// A value read from a player object: the player's name and the accessor

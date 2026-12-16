@@ -45,6 +45,7 @@ Each entry has an `id` and can contain these types of contracts:
 - `permission_checks`
 - `sql_queries`
 - `inventory_counts`
+- `inventory_checks`
 
 ### Framework ID
 
@@ -202,7 +203,8 @@ end
                 {
                     "target": "MyFramework.Search",
                     "arguments": { "recipient": 1, "item": 3 },
-                    "selector": { "position": 2, "value": "count" }
+                    "selector": { "position": 2, "value": "count" },
+                    "item_lists": true
                 },
                 { "method": "getInventoryItem", "arguments": { "item": 1 }, "field": "count" }
             ]
@@ -211,9 +213,42 @@ end
 }
 ```
 
-Each entry declares either a `target` function, which needs a `recipient` argument, or a `method` on a player object returned by a configured lookup, whose receiver is the counted player. `field` names the field of the result that holds the count, as in ESX `xPlayer.getInventoryItem('iron').count`. `selector` requires a string literal at a given argument position, as `Search` does for its `'count'` mode.
+Each entry declares either a `target` function, which needs a `recipient` argument, or a `method` on a player object returned by a configured lookup, whose receiver is the counted player. `field` names the field of the result that holds the count, as in ESX `xPlayer.getInventoryItem('iron').count`. `selector` requires a string literal at a given argument position, as `Search` does for its `'count'` mode. `item_lists` declares that the item argument may also be a table of item names, and that the result is then a table mapping each lowercase name to its count, as ox_inventory `Search(source, 'count', { 'iron', 'wood' })` returns; `item_lists` cannot be combined with `field`.
 
 A count check is accepted when it reads the triggering player's count of a server-fixed item and compares it with a number, directly or through a local such as `local count = ...GetItemCount(source, 'iron')`; for example `>= 2`, or `< 2` followed by a return. The next removal of that item from the triggering player, of at most the proven count, pays for one fixed grant. The proof ends after that removal, after a `Wait`, and when the local is reassigned. The bundled profiles declare ox_inventory `GetItemCount` and `Search` in `'count'` mode, and ESX `getInventoryItem(...).count`.
+
+With `item_lists`, a count read from the result table, such as `counts.iron` after `local counts = ...Search(source, 'count', { 'iron', 'wood' })` or `...Search(...).iron`, is a count of that item. The table must list at least two string literals, each in lower case and not a `weapon_` name, because the result is keyed by the lowercased name (uppercased for weapons); a read key that is not listed proves nothing. Writing any field of the table ends the proof for it.
+
+The proof also ends, for every name bound to that item, when the item is removed, and for every item when an item that is not server-fixed is removed.
+
+### Inventory Checks
+
+`inventory_checks` declares calls that return a true value only when a player holds at least a given amount of one item, such as qb-inventory `HasItem`. A true check is a count check of that amount, so it pays for the unchecked removal that follows, as described under Inventory Counts:
+
+```lua
+if not exports['qb-inventory']:HasItem(source, 'iron', 2) then return end
+exports['qb-inventory']:RemoveItem(source, 'iron', 2)
+exports['qb-inventory']:AddItem(source, 'lockpick', 1)
+```
+
+```json
+{
+    "version": 2,
+    "frameworks": [
+        {
+            "id": "my_framework",
+            "inventory_checks": [
+                { "target": "MyFramework.HasItem", "arguments": { "recipient": 1, "item": 2, "amount": 3 } },
+                { "method": "Functions.HasItem", "arguments": { "item": 1, "amount": 2 } }
+            ]
+        }
+    ]
+}
+```
+
+`target` and `method` work as in `inventory_counts`. `amount` is the position of the required amount. When the call omits it, the check proves one unit; when present, it must be a static number of at least 1, because some implementations accept any inventory for a zero or negative amount. The check may also be bound to a local, as in `local hasIron = ...HasItem(...)` followed by `if not hasIron then return end`.
+
+Only a single item name is modeled. A table of items is not accepted, because qb-inventory counts matching inventory slots rather than distinct names, so two slots of iron pass a check for `{ 'iron', 'wood' }`. The bundled profiles declare `exports['qb-inventory']:HasItem`, QBCore `QBCore.Functions.HasItem` and `exports['qb-core']:HasItem`, and `Player.Functions.HasItem` for QBCore and Qbox.
 
 ### SQL Queries
 
