@@ -4667,6 +4667,141 @@ mod tests {
         assert!(findings[0].message.contains("[missing-authorization]"));
     }
 
+    #[test]
+    fn locals_bound_to_player_job_or_group_parts_keep_authorization() {
+        let findings = findings_for(
+            r#"
+                RegisterNetEvent('local-job-getter', function()
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    local job = xPlayer.getJob()
+                    if job.name ~= 'police' then return end
+                    xPlayer.addWeapon('weapon_pistol', 50)
+                end)
+                RegisterNetEvent('local-job-field', function()
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    local job = xPlayer.job
+                    if job.name == 'police' then
+                        xPlayer.addWeapon('weapon_pistol', 50)
+                    end
+                end)
+                RegisterNetEvent('local-job-name', function()
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    local name = xPlayer.getJob().name
+                    if name ~= 'police' then return end
+                    xPlayer.addWeapon('weapon_pistol', 50)
+                end)
+                RegisterNetEvent('chained-locals', function()
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    local job = xPlayer.getJob()
+                    local name = job.name
+                    if name ~= 'police' then return end
+                    xPlayer.addWeapon('weapon_pistol', 50)
+                end)
+                RegisterNetEvent('qbox-player-data', function()
+                    local player = exports.qbx_core:GetPlayer(source)
+                    local data = player.PlayerData
+                    if data.job.name ~= 'police' then return end
+                    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+                end)
+                RegisterNetEvent('local-group', function(target)
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    local group = xPlayer.getGroup()
+                    if group ~= 'admin' then return end
+                    DropPlayer(target, 'kicked')
+                end)
+            "#,
+        );
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
+    fn rewritten_or_unrelated_player_locals_are_not_authorization() {
+        let findings = findings_for(
+            r#"
+                RegisterNetEvent('write-through-local', function()
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    local job = xPlayer.getJob()
+                    job.name = 'police'
+                    if job.name ~= 'police' then return end
+                    xPlayer.addWeapon('weapon_pistol', 50)
+                end)
+                RegisterNetEvent('write-through-local-then-getter', function()
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    local job = xPlayer.getJob()
+                    job.name = 'police'
+                    if xPlayer.getJob().name ~= 'police' then return end
+                    xPlayer.addWeapon('weapon_pistol', 50)
+                end)
+                RegisterNetEvent('write-through-local-then-field', function()
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    local job = xPlayer.getJob()
+                    job.name = 'police'
+                    if xPlayer.job.name ~= 'police' then return end
+                    xPlayer.addWeapon('weapon_pistol', 50)
+                end)
+                RegisterNetEvent('rebound-local', function()
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    local job = xPlayer.getJob()
+                    job = { name = 'police' }
+                    if job.name ~= 'police' then return end
+                    xPlayer.addWeapon('weapon_pistol', 50)
+                end)
+                RegisterNetEvent('one-branch-binding', function()
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    local job = { name = 'police' }
+                    if GetGameTimer() > 0 then
+                        job = xPlayer.getJob()
+                    end
+                    if job.name ~= 'police' then return end
+                    xPlayer.addWeapon('weapon_pistol', 50)
+                end)
+                RegisterNetEvent('out-of-scope', function()
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    do
+                        local job = xPlayer.getJob()
+                    end
+                    if job.name ~= 'police' then return end
+                    xPlayer.addWeapon('weapon_pistol', 50)
+                end)
+                RegisterNetEvent('unrelated-part', function()
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    local account = xPlayer.getAccount()
+                    if account.name ~= 'police' then return end
+                    xPlayer.addWeapon('weapon_pistol', 50)
+                end)
+                RegisterNetEvent('player-rebound', function()
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    local job = xPlayer.getJob()
+                    xPlayer = Fake.Player()
+                    if job.name ~= 'police' then return end
+                    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+                end)
+            "#,
+        );
+        assert_eq!(findings.len(), 8, "{findings:?}");
+        assert!(
+            findings
+                .iter()
+                .all(|finding| finding.message.contains("[missing-authorization]"))
+        );
+    }
+
+    #[test]
+    fn a_local_job_of_a_client_selected_player_authorizes_nothing() {
+        let findings = findings_for(
+            r#"
+                RegisterNetEvent('target-local-job', function(target)
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    local xTarget = ESX.GetPlayerFromId(target)
+                    local job = xTarget.getJob()
+                    if job.name ~= 'police' then return end
+                    xPlayer.addWeapon('weapon_pistol', 50)
+                end)
+            "#,
+        );
+        assert_eq!(findings.len(), 1, "{findings:?}");
+    }
+
     fn resource_with_source(path: &str, source: &str, side: ExecutionSide) -> Resource {
         let root = PathBuf::from("fixture");
         let manifest_source = match side {

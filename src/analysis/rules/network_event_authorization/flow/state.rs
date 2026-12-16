@@ -67,6 +67,18 @@ pub(super) struct Guards {
     pub(super) paid_item: Option<String>,
     pub(super) paid_fixed_item: bool,
     pub(super) sold_price: Option<String>,
+    /// Names bound to a part of a server-side player object on the path
+    /// to a configured job or group field, such as `job` after
+    /// `local job = xPlayer.getJob()`.
+    pub(super) player_views: HashMap<String, PlayerView>,
+}
+
+/// A value read from a player object: the player's name and the accessor
+/// path below it, in the syntax of `player_job_fields`, such as `getJob()`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct PlayerView {
+    pub(super) player: String,
+    pub(super) path: String,
 }
 
 impl Guards {
@@ -95,6 +107,12 @@ impl Guards {
             paid_item: same_option(&self.paid_item, &other.paid_item),
             paid_fixed_item: self.paid_fixed_item && other.paid_fixed_item,
             sold_price: same_option(&self.sold_price, &other.sold_price),
+            player_views: self
+                .player_views
+                .iter()
+                .filter(|(name, view)| other.player_views.get(*name) == Some(*view))
+                .map(|(name, view)| (name.clone(), view.clone()))
+                .collect(),
         }
     }
 }

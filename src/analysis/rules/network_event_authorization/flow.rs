@@ -226,6 +226,7 @@ impl<'a> FlowVisitor<'a> {
 
     fn bind(&mut self, name: String, fact: ValueFact) {
         self.invalidate_purchase_name(&name);
+        self.invalidate_player_views(&name);
         self.invalidate_cooldown_path(&name);
         if !self
             .local_scopes
@@ -522,6 +523,7 @@ impl FlowVisitor<'_> {
                 self.definitely_rebound_paths.extend(saved.iter().cloned());
             }
             self.invalidate_purchase_name(&name);
+            self.invalidate_player_views(&name);
             self.invalidate_cooldown_path(&name);
             if let Some(previous) = previous {
                 self.facts.insert(name, previous);
@@ -572,6 +574,7 @@ impl FlowVisitor<'_> {
             );
             if let Some(expression) = assignment.expressions().iter().nth(index) {
                 self.record_purchase_binding(&name, expression);
+                self.record_player_view(&name, expression);
             }
             if let Some(fields) = fields.get(index) {
                 self.bind_table_fields(&name, fields);
@@ -725,6 +728,7 @@ impl FlowVisitor<'_> {
                     self.bind(name.clone(), fact);
                     if let Some(expression) = assignment.expressions().iter().nth(index) {
                         self.record_purchase_binding(&name, expression);
+                        self.record_player_view(&name, expression);
                     }
                     if let Some(fields) = fields.get(index) {
                         self.bind_table_fields(&name, fields);
@@ -740,6 +744,7 @@ impl FlowVisitor<'_> {
                         self.record_field_rebound(&path, definitely_replaces_native);
                         self.facts.insert(path, fact);
                     } else if let Some(root) = variable_root_name(expression) {
+                        self.record_player_view_write(&root);
                         let aggregate =
                             self.facts.get(&root).copied().unwrap_or(ValueFact::Unknown);
                         self.facts.insert(root, aggregate.join(fact));
@@ -792,6 +797,7 @@ impl FlowVisitor<'_> {
             .as_ref()
             .is_some_and(|(root, _)| !self.is_rebound_target(root));
         self.invalidate_cooldown_path(path);
+        self.record_player_view_write(path);
         let root = path.split('.').next().unwrap_or(path);
         if self
             .local_scopes

@@ -1217,5 +1217,51 @@ do
   end)
 end
 
+-- @case id=E10.37 class=10 expect=clean rule=missing-authorization strict=yes
+-- An ESX job held in a local still comes from the source player.
+do
+  RegisterNetEvent('sast:E10.37:esxLocalJob', function()
+    local xPlayer = ESX.GetPlayerFromId(source)
+    local job = xPlayer.getJob()
+    if job.name ~= 'police' then return end
+    xPlayer.addWeapon('weapon_pistol', 50)
+  end)
+end
+
+-- @case id=E10.38 class=10 expect=detect rule=missing-authorization severity=MEDIUM
+-- Writing through the local changes the player's job, so the check proves nothing.
+do
+  RegisterNetEvent('sast:E10.38:esxForgedLocalJob', function()
+    local xPlayer = ESX.GetPlayerFromId(source)
+    local job = xPlayer.getJob()
+    job.name = 'police'
+    if job.name ~= 'police' then return end
+    xPlayer.addWeapon('weapon_pistol', 50)
+  end)
+end
+
+-- @case id=E10.39 class=10 expect=clean rule=missing-authorization strict=yes
+-- An ESX group held in a local authorizes moderation.
+do
+  RegisterNetEvent('sast:E10.39:esxLocalGroupKick', function(target)
+    local xPlayer = ESX.GetPlayerFromId(source)
+    local group = xPlayer.getGroup()
+    if group ~= 'admin' then return end
+    DropPlayer(target, 'kicked')
+  end)
+end
+
+-- @case id=E10.40 class=10 expect=detect rule=missing-authorization severity=MEDIUM
+-- A local replaced with a forged table no longer holds the player's job.
+do
+  RegisterNetEvent('sast:E10.40:esxReboundLocalJob', function()
+    local xPlayer = ESX.GetPlayerFromId(source)
+    local job = xPlayer.getJob()
+    job = { name = 'police' }
+    if job.name ~= 'police' then return end
+    xPlayer.addWeapon('weapon_pistol', 50)
+  end)
+end
+
 -- Summary when loading the corpus outside FiveM.
 print(("loaded OK: %d net events registered"):format(#registered))

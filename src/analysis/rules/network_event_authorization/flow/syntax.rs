@@ -286,12 +286,13 @@ pub(super) fn static_field_path(variable: &full_moon::ast::VarExpression) -> Opt
     Some(path)
 }
 
-/// The static path of a value read below a named root, where a call without
+/// The static path of a name or a value read below it, where a call without
 /// arguments appears as `()`, so `xPlayer.getJob().name` and
 /// `xPlayer.getGroup()` keep their getter calls. Method calls, calls with
 /// arguments, and computed indexes are not static.
 pub(super) fn static_accessor_path(expression: &Expression) -> Option<String> {
     let (prefix, suffixes): (_, Vec<&Suffix>) = match without_parentheses(expression) {
+        Expression::Var(Var::Name(name)) => return Some(name.token().to_string()),
         Expression::Var(Var::Expression(variable)) => {
             (variable.prefix(), variable.suffixes().collect())
         }
