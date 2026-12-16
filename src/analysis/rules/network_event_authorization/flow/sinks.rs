@@ -399,7 +399,7 @@ impl FlowVisitor<'_> {
         if sink.kind == SinkKind::InventoryAdd {
             if paid_catalog_item {
                 self.guards.paid_item = None;
-            } else if self.paid_fixed_grant(sink) {
+            } else if self.paid_fixed_grant(sink) || self.paid_fixed_item_grant(sink) {
                 self.guards.paid_fixed_item = false;
             }
         }
@@ -429,6 +429,15 @@ impl FlowVisitor<'_> {
             self.guards.sold_price = None;
         }
         if verified_sale {
+            return;
+        }
+        if self.guards.paid_fixed_item
+            && recipient_is_source
+            && amount.is_some_and(|amount| self.is_server_reward_amount(amount))
+        {
+            // A fixed amount paid for by a checked fixed payment, such as
+            // items sold to the server at a fixed price.
+            self.guards.paid_fixed_item = false;
             return;
         }
         if self.guards.client_controlled && !self.guards.reward_is_protected() {
@@ -510,8 +519,19 @@ impl FlowVisitor<'_> {
             .amount
             .is_none_or(|amount| self.is_server_reward_amount(amount))
             && !self.guards.authorization
-            && !self.guards.paid_fixed_item
+            && !self.paid_fixed_item_grant(sink)
             && !self.guards.reward_is_protected()
+    }
+
+    /// A grant of a server-fixed item to the client after a checked fixed
+    /// payment in money or items, which the grant consumes.
+    fn paid_fixed_item_grant(&self, sink: &SinkCall) -> bool {
+        self.guards.paid_fixed_item
+            && self.recipient_is_source(&sink.recipient)
+            && sink.item.is_some_and(|item| {
+                matches!(item, Expression::String(_))
+                    || self.fact(item) == ValueFact::ServerConfigured
+            })
     }
 
     /// A single unit of a fixed item granted to the client after a checked

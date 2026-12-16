@@ -1359,5 +1359,43 @@ do
   end)
 end
 
+-- @case id=E10.50 class=10 expect=clean rule=unguarded-reward strict=yes
+-- A checked removal of fixed ingredients pays for the crafted item.
+do
+  RegisterNetEvent('sast:E10.50:craftLockpick', function()
+    if not exports.ox_inventory:RemoveItem(source, 'iron', 2) then return end
+    exports.ox_inventory:AddItem(source, 'lockpick', 1)
+  end)
+end
+
+-- @case id=E10.51 class=10 expect=clean rule=unguarded-reward strict=yes
+-- A checked removal of a fixed item pays for a fixed-price sale.
+do
+  RegisterNetEvent('sast:E10.51:sellFish', function()
+    if exports.ox_inventory:RemoveItem(source, 'fish', 1) then
+      exports.qbx_core:AddMoney(source, 'cash', 50, 'fish-sale')
+    end
+  end)
+end
+
+-- @case id=E10.52 class=10 expect=detect rule=unguarded-reward severity=MEDIUM
+-- An unchecked removal may fail, so it pays for nothing.
+do
+  RegisterNetEvent('sast:E10.52:uncheckedCraft', function()
+    exports.ox_inventory:RemoveItem(source, 'iron', 2)
+    exports.ox_inventory:AddItem(source, 'lockpick', 1)
+  end)
+end
+
+-- @case id=E10.53 class=10 expect=detect rule=unguarded-reward severity=MEDIUM
+-- One exchange pays for one grant, not for a second one.
+do
+  RegisterNetEvent('sast:E10.53:doubleGrant', function()
+    if not exports.ox_inventory:RemoveItem(source, 'iron', 2) then return end
+    exports.ox_inventory:AddItem(source, 'lockpick', 1)
+    exports.ox_inventory:AddItem(source, 'lockpick', 1)
+  end)
+end
+
 -- Summary when loading the corpus outside FiveM.
 print(("loaded OK: %d net events registered"):format(#registered))

@@ -286,7 +286,9 @@ A `money_set` sink with a client-controlled amount is reported like a `money_add
 
 The roles also drive the bounded purchase model: a checked `money_remove` from the triggering player (`recipient` is `source`, `account` is a literal string when declared) is accepted as payment, and the grant must give one unit (`amount` is `1`) to that same player.
 
-A grant whose amount and item are fixed by the server, such as `exports.ox_inventory:AddItem(source, 'money', 500)` or `Config.Reward`, is a reward that the client can trigger repeatedly. A money reward is reported as `unguarded-reward` unless an ACE or permission check, or an authorization or distance guard together with a cooldown, protects it. An item reward follows the rule for weapons instead: a verified authorization, such as a job or permission check, is enough, and so is a checked fixed payment earlier in the handler. Without one of these guards, an item reward is reported as `unguarded-reward`, and a weapon as `missing-authorization`. An exchange of items for items or money at fixed rates, such as crafting, is not modeled as a payment.
+A grant whose amount and item are fixed by the server, such as `exports.ox_inventory:AddItem(source, 'money', 500)` or `Config.Reward`, is a reward that the client can trigger repeatedly. A money reward is reported as `unguarded-reward` unless an ACE or permission check, or an authorization or distance guard together with a cooldown, protects it. An item reward follows the rule for weapons instead: a verified authorization, such as a job or permission check, is enough, and so is a checked fixed payment earlier in the handler. Without one of these guards, an item reward is reported as `unguarded-reward`, and a weapon as `missing-authorization`.
+
+A checked fixed payment is either a checked `money_remove` of a fixed positive price or a checked removal of a server-fixed item and positive amount through a sink marked `verifies_sale_removal` (see below), both from the triggering player. It pays for one later grant of a server-fixed item or amount to that player, which covers crafting (`if not exports.ox_inventory:RemoveItem(source, 'iron', 2) then return end` before `AddItem(source, 'lockpick', 1)`) and fixed-price sales to the server. A second grant needs another payment. An unchecked removal, a removal with a client-chosen item or amount, or one from another player pays for nothing. Whether the rate is fair is a business decision that FXSEC does not evaluate.
 
 ### Player Methods
 
@@ -335,7 +337,7 @@ Inventory removal sinks can optionally declare `verifies_sale_removal`:
 
 This property is only valid for `inventory_remove` sinks and player methods.
 
-It provides additional semantic information to the analyzer when evaluating sale-related inventory operations. It does not automatically make a call safe or establish that the surrounding event is properly authorized.
+It declares that the call returns a true value only when it removed the items, so a checked call proves the removal. FXSEC uses it for catalog-priced sales and for fixed-rate exchanges such as crafting. It does not automatically make a call safe or establish that the surrounding event is properly authorized. Removals without this property, such as one whose return value does not report success, are not accepted as payment.
 
 ## Complete Framework Example
 

@@ -99,6 +99,14 @@ impl FlowVisitor<'_> {
         }
         if let Some(removal) = direct_checked_call(condition)
             && condition_proves(condition, desired_truth, &|atom, truth| {
+                truth && self.verified_fixed_exchange(atom)
+            })
+            && self.verified_fixed_exchange(removal)
+        {
+            self.guards.paid_fixed_item = true;
+        }
+        if let Some(removal) = direct_checked_call(condition)
+            && condition_proves(condition, desired_truth, &|atom, truth| {
                 truth && self.verified_sale_removal(atom).is_some()
             })
             && let Some(price) = self.verified_sale_removal(removal)
@@ -129,6 +137,30 @@ impl FlowVisitor<'_> {
         let (validated_price, item) = self.guards.validated_price.as_ref()?;
         matches!(price, Expression::Var(Var::Name(name)) if name.token().to_string() == *validated_price)
             .then(|| Some(item.clone()))
+    }
+
+    /// A checked removal of a server-fixed, positive amount of a
+    /// server-fixed item from the triggering client, through a contract
+    /// marked `verifies_sale_removal`, such as the ingredients of a recipe.
+    /// Like a fixed money payment, it pays for one fixed grant.
+    pub(super) fn verified_fixed_exchange(&self, expression: &Expression) -> bool {
+        let Expression::FunctionCall(call) = expression else {
+            return false;
+        };
+        let Some(removal) = self.resolve_sink(call) else {
+            return false;
+        };
+        removal.kind == SinkKind::InventoryRemove
+            && removal.verifies_sale_removal
+            && self.recipient_is_source(&removal.recipient)
+            && removal.item.is_some_and(|item| {
+                matches!(item, Expression::String(_))
+                    || self.fact(item) == ValueFact::ServerConfigured
+            })
+            && removal.amount.is_some_and(|amount| {
+                static_number(amount).is_some_and(|value| value.is_finite() && value > 0.0)
+                    || self.fact(amount) == ValueFact::ServerConfigured
+            })
     }
 
     /// A checked removal of one unit of the validated catalog item from the

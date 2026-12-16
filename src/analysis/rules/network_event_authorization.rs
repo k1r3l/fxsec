@@ -4778,6 +4778,12 @@ mod tests {
                 end)
             "#,
         );
+        for finding in &findings {
+            eprintln!(
+                "XX {} {:?} {}",
+                finding.location.line, finding.severity, finding.message
+            );
+        }
         assert_eq!(findings.len(), 8, "{findings:?}");
         assert!(
             findings
@@ -5061,6 +5067,93 @@ mod tests {
                 .iter()
                 .all(|finding| !finding.message.contains("[unguarded-reward]"))
         );
+    }
+
+    #[test]
+    fn checked_fixed_item_exchanges_pay_for_one_fixed_grant() {
+        let findings = findings_for(
+            r#"
+                RegisterNetEvent('craft:lockpick', function()
+                    if not exports.ox_inventory:RemoveItem(source, 'iron', 2) then return end
+                    exports.ox_inventory:AddItem(source, 'lockpick', 1)
+                end)
+                RegisterNetEvent('craft:two-ingredients', function()
+                    if not exports.ox_inventory:RemoveItem(source, 'iron', 2) then return end
+                    if not exports.ox_inventory:RemoveItem(source, 'wood', 1) then return end
+                    exports.ox_inventory:AddItem(source, 'toolbox', 1)
+                end)
+                RegisterNetEvent('craft:config', function()
+                    if exports.ox_inventory:RemoveItem(source, Config.Recipe.input, Config.Recipe.count) then
+                        exports.ox_inventory:AddItem(source, Config.Recipe.output, Config.Recipe.yield)
+                    end
+                end)
+                RegisterNetEvent('craft:weapon', function()
+                    if not exports.ox_inventory:RemoveItem(source, 'weapon_parts', 5) then return end
+                    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+                end)
+                RegisterNetEvent('sell:fish', function()
+                    if exports.ox_inventory:RemoveItem(source, 'fish', 1) then
+                        exports.qbx_core:AddMoney(source, 'cash', 50, 'fish-sale')
+                    end
+                end)
+            "#,
+        );
+        assert!(findings.is_empty(), "{findings:?}");
+    }
+
+    #[test]
+    fn unverified_or_reused_exchanges_do_not_pay_for_grants() {
+        let findings = findings_for(
+            r#"
+                RegisterNetEvent('craft:unchecked', function()
+                    exports.ox_inventory:RemoveItem(source, 'iron', 2)
+                    exports.ox_inventory:AddItem(source, 'lockpick', 1)
+                end)
+                RegisterNetEvent('craft:inverted', function()
+                    if exports.ox_inventory:RemoveItem(source, 'iron', 2) then return end
+                    exports.ox_inventory:AddItem(source, 'lockpick', 1)
+                end)
+                RegisterNetEvent('craft:nothing-removed', function()
+                    if not exports.ox_inventory:RemoveItem(source, 'iron', 0) then return end
+                    exports.ox_inventory:AddItem(source, 'lockpick', 1)
+                end)
+                RegisterNetEvent('craft:client-ingredient', function(item)
+                    if not exports.ox_inventory:RemoveItem(source, item, 1) then return end
+                    exports.ox_inventory:AddItem(source, 'lockpick', 1)
+                end)
+                RegisterNetEvent('craft:other-player', function()
+                    if not exports.ox_inventory:RemoveItem(1, 'iron', 2) then return end
+                    exports.ox_inventory:AddItem(source, 'lockpick', 1)
+                end)
+                RegisterNetEvent('craft:unverified-removal', function()
+                    local Player = QBCore.Functions.GetPlayer(source)
+                    if not Player.Functions.RemoveItem('iron', 2) then return end
+                    exports.ox_inventory:AddItem(source, 'lockpick', 1)
+                end)
+                RegisterNetEvent('craft:second-grant', function()
+                    if not exports.ox_inventory:RemoveItem(source, 'iron', 2) then return end
+                    exports.ox_inventory:AddItem(source, 'lockpick', 1)
+                    exports.ox_inventory:AddItem(source, 'lockpick', 1)
+                end)
+                RegisterNetEvent('sell:then-reward', function()
+                    if not exports.ox_inventory:RemoveItem(source, 'fish', 1) then return end
+                    exports.qbx_core:AddMoney(source, 'cash', 50)
+                    exports.qbx_core:AddMoney(source, 'cash', 50)
+                end)
+            "#,
+        );
+        assert_eq!(findings.len(), 8, "{findings:?}");
+        assert_eq!(
+            findings
+                .iter()
+                .filter(|finding| finding.message.contains("[unguarded-reward]"))
+                .count(),
+            7
+        );
+        // A client-chosen ingredient makes the guard itself client data.
+        assert!(findings.iter().any(|finding| {
+            finding.severity == Severity::High && finding.message.contains("[guard-on-client-data]")
+        }));
     }
 
     fn resource_with_source(path: &str, source: &str, side: ExecutionSide) -> Resource {

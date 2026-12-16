@@ -6,7 +6,7 @@ This file tracks known gaps and planned work. FXSEC004 is a bounded analysis; th
 
 ### Framework coverage
 
-- **Fixed-rate exchanges.** A checked removal of fixed items followed by a fixed grant, as in crafting (`RemoveItem(source, 'iron', 2)` then `AddItem(source, 'lockpick', 1)`) or a fixed-price sale to the server, is not accepted as payment, so the grant is reported as `unguarded-reward`. Only catalog-priced sales and money payments are modeled.
+- **Exchanges through other inventories.** Fixed-rate exchanges (crafting, fixed-price sales) are accepted as payment only through removals declared with `verifies_sale_removal`, which the bundled profiles do for ox_inventory. QBCore, Qbox and ESX removals are not declared yet, and a count check followed by an unchecked removal (`Search(...) >= 2` then `RemoveItem`) is not modeled.
 - **SQL transactions.** `MySQL.transaction` is not a SQL sink, because its argument mixes query text with parameter values. Modeling it requires reading the query fields of the transaction table separately.
 
 ### Analysis model
