@@ -78,7 +78,7 @@ FXSEC includes built-in profiles for commonly used FiveM frameworks and librarie
 - **ox_inventory**
 - **oxmysql** (including its `exports.oxmysql` API and the mysql-async compatible `MySQL.Async`/`MySQL.Sync` functions)
 
-These profiles provide API contracts used by the analyzer to recognize framework core objects (such as `exports['qb-core']:GetCoreObject()`), player lookups, network callbacks, permission checks, job and group fields and sensitive operations such as money and inventory changes, including the argument position of each value.
+These profiles provide API contracts used by the analyzer to recognize framework core objects (such as `exports['qb-core']:GetCoreObject()` or the legacy `TriggerEvent('esx:getSharedObject', ...)`), player lookups, network callbacks, permission checks, job and group fields and sensitive operations such as money and inventory changes, including the argument position of each value.
 
 ### Custom Policies
 
@@ -86,7 +86,7 @@ FXSEC supports custom JSON policies, allowing developers to extend framework rec
 
 Custom policies can define:
 
-- Framework core object factories.
+- Framework core object factories and acquisition events.
 - Player lookup functions and the player's job and permission group fields, including getters such as ESX `xPlayer.getJob().name`.
 - Network callback signatures.
 - Permission checks equivalent to `IsPlayerAceAllowed`.

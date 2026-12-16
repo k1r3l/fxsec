@@ -145,15 +145,31 @@ pub struct PlayerMethodSpec {
     pub verifies_sale_removal: bool,
 }
 
-/// A call that returns a framework's shared object, such as
-/// `exports['qb-core']:GetCoreObject()`. A variable bound to its result
-/// holds the framework table named by `root`, so `root`-based contracts
-/// such as callbacks stay recognized through that variable.
+/// How a resource obtains a framework's shared object. A `factory` is a call
+/// that returns it, such as `exports['qb-core']:GetCoreObject()`; an `event`
+/// is a local event whose handler passes it synchronously to a callback, as
+/// in `TriggerEvent('esx:getSharedObject', function(obj) ESX = obj end)`.
+/// A variable bound to the object holds the framework table named by
+/// `root`, so `root`-based contracts such as callbacks stay recognized
+/// through that variable. Exactly one of `factory` and `event` is set.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct CoreObjectSpec {
-    pub factory: String,
+    #[serde(default)]
+    pub factory: Option<String>,
+    #[serde(default)]
+    pub event: Option<String>,
     pub root: String,
+}
+
+impl CoreObjectSpec {
+    /// The factory target or event name that identifies this contract.
+    fn key(&self) -> &str {
+        self.factory
+            .as_deref()
+            .or(self.event.as_deref())
+            .unwrap_or_default()
+    }
 }
 
 /// A framework call that returns true only when a player holds a named
@@ -557,18 +573,20 @@ impl Policy {
                 }
             }
             for core in framework.core_objects {
-                if !valid_factory(&core.factory)
-                    || !valid_method(&core.root)
-                    || core.root.contains('.')
-                {
-                    bail!("invalid core object contract `{}`", core.factory);
+                let source_is_valid = match (&core.factory, &core.event) {
+                    (Some(factory), None) => valid_factory(factory),
+                    (None, Some(event)) => valid_event_name(event),
+                    _ => false,
+                };
+                if !source_is_valid || !valid_method(&core.root) || core.root.contains('.') {
+                    bail!("invalid core object contract `{}`", core.key());
                 }
                 if let Some(previous) = core_objects
                     .iter()
-                    .find(|known| known.factory == core.factory)
+                    .find(|known| known.factory == core.factory && known.event == core.event)
                 {
                     if previous != &core {
-                        bail!("conflicting core object contract `{}`", core.factory);
+                        bail!("conflicting core object contract `{}`", core.key());
                     }
                 } else {
                     core_objects.push(core);
@@ -720,6 +738,16 @@ impl Policy {
 
 /// A dotted call target whose segments after the first may contain `-`,
 /// as resource names in `exports['qb-core']` do.
+/// A local event name such as `esx:getSharedObject`: printable ASCII
+/// without spaces or quotes.
+fn valid_event_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'"' | b'\\' | b'\''))
+}
+
 fn valid_factory(value: &str) -> bool {
     let mut parts = value.split('.');
     parts
@@ -909,6 +937,32 @@ mod tests {
         let moved = r#"{"version":2,"frameworks":[{"id":"b","player_methods":[{"method":"Functions.Pay","kind":"money_add","arguments":{"amount":1}}]}]}"#;
         assert!(Policy::from_arguments(&[first.into(), same.into()]).is_ok());
         assert!(Policy::from_arguments(&[first.into(), moved.into()]).is_err());
+    }
+
+    #[test]
+    fn validates_core_object_sources() {
+        let policy = Policy::parse(r#"{"version":2,"frameworks":[{"id":"x","core_objects":[{"event":"my:getObject","root":"MyCore"},{"factory":"exports.my.Get","root":"MyCore"}]}]}"#).unwrap();
+        assert!(
+            policy
+                .core_objects()
+                .iter()
+                .any(|core| core.event.as_deref() == Some("my:getObject"))
+        );
+        assert!(
+            Policy::default()
+                .core_objects()
+                .iter()
+                .any(|core| core.event.as_deref() == Some("esx:getSharedObject"))
+        );
+        for invalid in [
+            r#"{"version":2,"frameworks":[{"id":"x","core_objects":[{"root":"MyCore"}]}]}"#,
+            r#"{"version":2,"frameworks":[{"id":"x","core_objects":[{"event":"my:get","factory":"exports.my.Get","root":"MyCore"}]}]}"#,
+            r#"{"version":2,"frameworks":[{"id":"x","core_objects":[{"event":"","root":"MyCore"}]}]}"#,
+            r#"{"version":2,"frameworks":[{"id":"x","core_objects":[{"event":"my get","root":"MyCore"}]}]}"#,
+            r#"{"version":2,"frameworks":[{"id":"x","core_objects":[{"event":"esx:getSharedObject","root":"Other"}]}]}"#,
+        ] {
+            assert!(Policy::parse(invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]

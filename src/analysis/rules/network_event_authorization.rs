@@ -4802,6 +4802,111 @@ mod tests {
         assert_eq!(findings.len(), 1, "{findings:?}");
     }
 
+    fn handler_names(source: &str) -> Vec<String> {
+        let resource = resource_with_source("server/events.lua", source, ExecutionSide::Server);
+        super::model::EventModel::from_resource(&resource)
+            .handlers()
+            .iter()
+            .map(|handler| handler.event_name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn core_objects_acquired_through_events_keep_callbacks_recognized() {
+        assert_eq!(
+            handler_names(
+                r#"
+                    ESX = nil
+                    TriggerEvent('esx:getSharedObject', function(obj) ESX = obj end)
+                    ESX.RegisterServerCallback('esx:global', function(source, cb, amount) end)
+                "#
+            ),
+            ["esx:global"]
+        );
+        assert_eq!(
+            handler_names(
+                r#"
+                    local ESX = nil
+                    TriggerEvent('esx:getSharedObject', function(obj)
+                        ESX = obj
+                    end)
+                    ESX.RegisterServerCallback('esx:local', function(source, cb, amount) end)
+                "#
+            ),
+            ["esx:local"]
+        );
+        assert_eq!(
+            handler_names(
+                r#"
+                    local Core = nil
+                    TriggerEvent('QBCore:GetObject', function(obj) Core = obj end)
+                    Core.Functions.CreateCallback('qb:renamed', function(source, cb, amount) end)
+                "#
+            ),
+            ["qb:renamed"]
+        );
+    }
+
+    #[test]
+    fn unrelated_or_altered_event_acquisition_does_not_bind_the_root() {
+        for source in [
+            // An event that no policy declares.
+            r#"
+                ESX = nil
+                TriggerEvent('my:getObject', function(obj) ESX = obj end)
+                ESX.RegisterServerCallback('unknown:event', function(source, cb, amount) end)
+            "#,
+            // The callback stores another value.
+            r#"
+                ESX = nil
+                TriggerEvent('esx:getSharedObject', function(obj) ESX = obj.Players end)
+                ESX.RegisterServerCallback('other:value', function(source, cb, amount) end)
+            "#,
+            r#"
+                ESX = nil
+                TriggerEvent('esx:getSharedObject', function(obj, extra) ESX = extra end)
+                ESX.RegisterServerCallback('other:parameter', function(source, cb, amount) end)
+            "#,
+            // A shadowed TriggerEvent is not the native.
+            r#"
+                local TriggerEvent = function() end
+                ESX = nil
+                TriggerEvent('esx:getSharedObject', function(obj) ESX = obj end)
+                ESX.RegisterServerCallback('shadowed:trigger', function(source, cb, amount) end)
+            "#,
+            // A net event is not the framework's local handler.
+            r#"
+                ESX = nil
+                TriggerServerEvent('esx:getSharedObject', function(obj) ESX = obj end)
+                ESX.RegisterServerCallback('net:trigger', function(source, cb, amount) end)
+            "#,
+            // The root is replaced after the acquisition.
+            r#"
+                TriggerEvent('esx:getSharedObject', function(obj) ESX = obj end)
+                ESX = {}
+                ESX.RegisterServerCallback('replaced:root', function(source, cb, amount) end)
+            "#,
+        ] {
+            assert!(handler_names(source).is_empty(), "{source}");
+        }
+    }
+
+    #[test]
+    fn handlers_registered_through_an_event_acquired_root_are_analyzed() {
+        let findings = findings_for(
+            r#"
+                local ESX = nil
+                TriggerEvent('esx:getSharedObject', function(obj) ESX = obj end)
+                ESX.RegisterServerCallback('esx:pay', function(source, cb, amount)
+                    local xPlayer = ESX.GetPlayerFromId(source)
+                    xPlayer.addMoney(amount)
+                end)
+            "#,
+        );
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].severity, Severity::Critical);
+    }
+
     fn resource_with_source(path: &str, source: &str, side: ExecutionSide) -> Resource {
         let root = PathBuf::from("fixture");
         let manifest_source = match side {

@@ -11,6 +11,7 @@ end
 RegisterServerEvent = RegisterNetEvent
 function AddEventHandler(name, fn) end
 function TriggerServerEvent(...) end
+function TriggerEvent(...) end
 function TriggerClientEvent(...) end
 function CreateThread(fn) fn() end
 function GetGameTimer() return 0 end
@@ -1260,6 +1261,41 @@ do
     job = { name = 'police' }
     if job.name ~= 'police' then return end
     xPlayer.addWeapon('weapon_pistol', 50)
+  end)
+end
+
+-- @case id=E10.41 class=10 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- ESX shared object obtained through the legacy event after `ESX = nil`.
+do
+  ESX = nil
+  TriggerEvent('esx:getSharedObject', function(obj) ESX = obj end)
+  ESX.RegisterServerCallback('sast:E10.41:esxEventPay', function(source, cb, amount)
+    local xPlayer = ESX.GetPlayerFromId(source)
+    xPlayer.addMoney(amount)
+    cb(true)
+  end)
+end
+
+-- @case id=E10.42 class=10 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- QBCore object obtained through the legacy event into a local.
+do
+  local QBCore = nil
+  TriggerEvent('QBCore:GetObject', function(obj) QBCore = obj end)
+  QBCore.Functions.CreateCallback('sast:E10.42:qbEventPay', function(source, cb, amount)
+    local Player = QBCore.Functions.GetPlayer(source)
+    Player.Functions.AddMoney('cash', amount)
+    cb(true)
+  end)
+end
+
+-- @case id=E10.43 class=10 expect=clean rule=client-value-to-sink strict=yes
+-- A callback stored from an event no policy declares is not the framework root.
+do
+  local ESX = nil
+  TriggerEvent('sast:E10.43:getObject', function(obj) ESX = obj end)
+  ESX.RegisterServerCallback('sast:E10.43:unknownRoot', function(source, cb, amount)
+    local xPlayer = ESX.GetPlayerFromId(source)
+    xPlayer.addMoney(amount)
   end)
 end
 

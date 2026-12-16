@@ -4,7 +4,8 @@
     {
       "id": "esx",
       "core_objects": [
-        { "factory": "exports.es_extended.getSharedObject", "root": "ESX" }
+        { "factory": "exports.es_extended.getSharedObject", "root": "ESX" },
+        { "event": "esx:getSharedObject", "root": "ESX" }
       ],
       "callbacks": [
         { "target": "ESX.RegisterServerCallback", "signature": "source_reply_payload" }

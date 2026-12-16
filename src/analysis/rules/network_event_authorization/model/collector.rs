@@ -673,8 +673,39 @@ impl EventCollector {
         }
         self.core_objects
             .iter()
-            .find(|core| core.factory == target)
+            .find(|core| core.factory.as_deref() == Some(target.as_str()))
             .map(|core| core.root.clone())
+    }
+
+    /// Runs the callback of `TriggerEvent(<event>, function(obj) ... end)`
+    /// for a configured core object event immediately, with its first
+    /// parameter bound to the framework root, as the framework's local
+    /// handler does synchronously.
+    fn mark_core_object_event_callback(&mut self, call: &FunctionCall) {
+        let Some(target) = event_call_target(call, &|expression| self.static_field_key(expression))
+        else {
+            return;
+        };
+        if target != "TriggerEvent" || !self.native_target_is_unshadowed(&target) {
+            return;
+        }
+        let Some(event) = self.event_name(call) else {
+            return;
+        };
+        let Some(root) = self
+            .core_objects
+            .iter()
+            .find(|core| core.event.as_deref() == Some(event.as_str()))
+            .map(|core| core.root.clone())
+        else {
+            return;
+        };
+        if let Some(Expression::Function(function)) = call_arguments(call).get(1) {
+            let key = function.body() as *const _ as usize;
+            self.eager_bodies.insert(key);
+            self.call_bindings
+                .insert(key, vec![Binding::TableAlias(root)]);
+        }
     }
 
     fn canonical_native_target(&self, target: &str) -> Option<String> {

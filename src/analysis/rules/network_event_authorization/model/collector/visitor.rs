@@ -232,6 +232,7 @@ impl Visitor for EventCollector {
         }
         self.mark_immediately_executed_callback(call);
         self.mark_immediately_invoked_function(call);
+        self.mark_core_object_event_callback(call);
         let Some(target) = event_call_target(call, &|expression| self.static_field_key(expression))
         else {
             return;

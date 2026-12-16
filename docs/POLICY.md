@@ -100,7 +100,17 @@ Frameworks often hand their API to resources through a factory call, for example
 
 A local or global assigned from the factory call refers to the `root` table, whatever its name: `local Core = exports['my-framework']:GetCoreObject()` makes `Core.RegisterCallback` a recognized registration. Static bracket keys and both `:` and `.` calls match. Export segments of `factory` may contain `-`, as resource names do.
 
-The binding is not recognized when `exports` is shadowed, when the call result is indexed further (`GetCoreObject().Shared`), or after the variable or the callback field is reassigned. Event-based acquisition, such as `TriggerEvent('QBCore:GetObject', function(obj) QBCore = obj end)`, is not modeled.
+The binding is not recognized when `exports` is shadowed, when the call result is indexed further (`GetCoreObject().Shared`), or after the variable or the callback field is reassigned.
+
+Older resources obtain the object through a local event instead: the framework's handler passes it to a callback, as in `TriggerEvent('esx:getSharedObject', function(obj) ESX = obj end)`. Declare such an event with `event` instead of `factory`:
+
+```json
+{ "event": "esx:getSharedObject", "root": "ESX" }
+```
+
+FXSEC then runs an inline callback passed to `TriggerEvent` with that event name immediately, with its first parameter holding the `root` table, so `ESX = obj` (to a global or to a local such as `local ESX = nil`) keeps `ESX.RegisterServerCallback` recognized. The event name must be a string literal or a local constant, `TriggerEvent` must not be shadowed, and the callback must be an inline function; a callback passed by name, or acquisition inside a loop that waits for the object, is not modeled. Each core object entry declares exactly one of `factory` and `event`.
+
+The bundled profiles declare `esx:getSharedObject` (ESX) and `QBCore:GetObject` (QBCore). Current versions of both frameworks expose the object through exports; the events are kept for resources written against older versions.
 
 Core objects affect registration discovery. Inside a handler, player lookups and sinks are matched by their spelled target, so `Core.Functions.GetPlayer` matches only a lookup declared with that spelling.
 
