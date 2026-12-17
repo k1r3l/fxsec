@@ -12,6 +12,7 @@ This file tracks known gaps and planned work. FXSEC004 is a bounded analysis; th
 
 - Event names built at runtime are not evaluated: a handler registered inline under such a name is analyzed, and `AddEventHandler` links to `RegisterNetEvent` only when both spell the name with the same expression. Handlers kept in a table constructor with static keys and registered in a `pairs` loop are analyzed; a table written after its construction, and other indirect calls or handlers selected at runtime, are not resolved.
 - Helper calls, and the values they return, are followed up to a fixed depth: same-file local functions, and global functions any server file declares at file level. A global declared in a branch, loop or function is not followed. A helper used as a condition proves an authorization, ACE or distance guard when every return of a possibly truthy value proves it; a cooldown checked inside a helper of another file is not recognized.
+- Functions written inside a handler and passed to a call, such as database callbacks and `SetTimeout` bodies, are analyzed where they are written, with the handler's values and guards at that point. A local function declared in the handler and passed by name is not analyzed, and code inside such a function does not affect the handler after it.
 - State shared across events, resources, or restarts (cooldowns, business workflows) is not proved.
 
 ## Planned work

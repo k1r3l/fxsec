@@ -35,6 +35,18 @@ pub struct CallbackSpec {
     pub signature: CallbackSignature,
 }
 
+/// A server call that asks a client for a reply, such as
+/// `lib.callback.await(name, playerId)`. Its result is client data, and so
+/// are the parameters of the function passed at `callback`, which receives
+/// the reply.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ClientReplySpec {
+    pub target: String,
+    #[serde(default)]
+    pub callback: Option<ArgPosition>,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum CallbackSignature {
@@ -528,6 +540,23 @@ pub(super) fn insert_contract<T: Contract>(known: &mut Vec<T>, contract: T) -> R
             known.push(contract);
             Ok(())
         }
+    }
+}
+
+impl Contract for ClientReplySpec {
+    const KIND: &'static str = "client reply";
+    fn key(&self) -> &str {
+        &self.target
+    }
+    fn validate(&self) -> Result<()> {
+        if !valid_target(&self.target)
+            || self
+                .callback
+                .is_some_and(|position| !position.is_supported())
+        {
+            bail!("invalid client reply contract `{}`", self.target);
+        }
+        Ok(())
     }
 }
 

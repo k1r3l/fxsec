@@ -379,3 +379,30 @@ fn validation_and_conflict_errors_name_the_contract() {
         "duplicate cooldown target for resource `r`"
     );
 }
+
+#[test]
+fn validates_client_reply_contracts() {
+    let policy = Policy::parse(
+        r#"{"version":2,"frameworks":[{"id":"x","client_replies":[{"target":"X.Ask","callback":3},{"target":"X.Await"}]}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        policy
+            .client_reply("X.Ask")
+            .and_then(|spec| spec.callback)
+            .map(|position| position.index()),
+        Some(2)
+    );
+    assert!(policy.client_reply("X.Await").unwrap().callback.is_none());
+    assert!(policy.client_reply("X.Other").is_none());
+    assert!(policy.describes_table("X"));
+
+    for invalid in [
+        r#"{"version":2,"frameworks":[{"id":"x","client_replies":[{"target":"X.Ask","callback":0}]}]}"#,
+        r#"{"version":2,"frameworks":[{"id":"x","client_replies":[{"target":"X.Ask","callback":17}]}]}"#,
+        r#"{"version":2,"frameworks":[{"id":"x","client_replies":[{"target":"not a target"}]}]}"#,
+        r#"{"version":2,"frameworks":[{"id":"x","client_replies":[{"target":"X.Ask"}],"player_lookups":["X.Ask"]}]}"#,
+    ] {
+        assert!(Policy::parse(invalid).is_err(), "{invalid}");
+    }
+}

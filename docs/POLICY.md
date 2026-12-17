@@ -38,6 +38,7 @@ An API without a contract is not a sink, so a handler that pays through it produ
 Each entry has an `id` and can contain these types of contracts:
 
 - `callbacks`
+- `client_replies`
 - `player_lookups`
 - `sinks`
 - `player_methods`
@@ -318,6 +319,29 @@ Supported signatures:
 
 Only signatures explicitly supported by FXSEC can be declared.
 
+### Client Replies
+
+Client replies describe server calls that ask a client for a value, such as ox_lib `lib.callback.await(name, playerId)`. The client chooses the reply, so FXSEC treats the call's result as client data. With `callback`, the function passed at that one-based argument position receives the reply, and its parameters are client data too.
+
+```json
+{
+    "version": 2,
+    "frameworks": [
+        {
+            "id": "my_framework",
+            "client_replies": [
+                { "target": "MyFramework.AskClient", "callback": 3 },
+                { "target": "MyFramework.AwaitClient" }
+            ]
+        }
+    ]
+}
+```
+
+The bundled profiles declare `lib.callback` and `lib.callback.await` for ox_lib, `QBCore.Functions.TriggerClientCallback` for QBCore, and `ESX.TriggerClientCallback` and `ESX.AwaitClientCallback` for ESX.
+
+Functions written inside a handler, such as the callback of an asynchronous database query or the body of `SetTimeout`, are analyzed with the values and guards the handler has where the function is written. Their parameters are unknown values unless a client reply contract describes them.
+
 ### Sinks
 
 Sinks identify operations that modify sensitive application state.
@@ -596,7 +620,7 @@ The current limits are:
 | Server configuration roots |       128 |
 | Framework contracts  |             256 |
 
-Framework contracts include callbacks, player lookups, sinks, player methods, core objects, player job and group fields, permission checks, SQL queries, and inventory counts. These limits apply to the combined policy, including built-in contracts.
+Framework contracts include callbacks, client replies, player lookups, sinks, player methods, core objects, player job and group fields, permission checks, SQL queries, and inventory counts. These limits apply to the combined policy, including built-in contracts.
 
 Other validation requirements include:
 

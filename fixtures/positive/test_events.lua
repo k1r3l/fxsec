@@ -71,10 +71,13 @@ MySQL = {
   insert = { await = noop },
   update = { await = noop }
 }
-lib = { callback = { register = function(name, fn) end, await = noop } }
+lib = {
+  callback = setmetatable({ register = function(name, fn) end, await = noop }, { __call = noop })
+}
+function SetTimeout(ms, fn) end
 function RegisterCommand(name, fn, restricted) end
 getmetatable(exports).__call = function(_, name, fn) end
-QBCore = { Functions = { CreateCallback = function(name, fn) end } }
+QBCore = { Functions = { CreateCallback = function(name, fn) end, TriggerClientCallback = noop } }
 
 -- Class 1: client value to sink
 
@@ -293,6 +296,74 @@ do
   end)
 end
 
+-- @case id=E1.22 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- The function that receives a client's reply gets client data.
+do
+  RegisterNetEvent('sast:E1.22:replyCallback', function()
+    local src = source
+    lib.callback('sast:E1.22:amount', src, function(amount)
+      exports.qbx_core:AddMoney(src, 'cash', amount)
+    end)
+  end)
+end
+
+-- @case id=E1.23 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- QBCore's client callback passes the reply to the function at argument 3.
+do
+  RegisterNetEvent('sast:E1.23:qbReply', function()
+    local src = source
+    QBCore.Functions.TriggerClientCallback('sast:E1.23:amount', src, function(amount)
+      exports.qbx_core:AddMoney(src, 'cash', amount)
+    end)
+  end)
+end
+
+-- @case id=E1.24 class=1 expect=clean rule=client-value-to-sink
+-- An unrelated call with the same shape does not make its callback's
+-- parameters client data.
+do
+  RegisterNetEvent('sast:E1.24:unrelatedCallback', function()
+    local src = source
+    Ledger.callback('sast:E1.24:amount', src, function(amount)
+      exports.qbx_core:AddMoney(src, 'cash', amount)
+    end)
+  end)
+end
+
+-- @case id=E1.25 class=1 expect=clean rule=client-value-to-sink
+-- A database callback parameter that shadows the client value is the row
+-- data, not the client value.
+do
+  RegisterNetEvent('sast:E1.25:shadowedByRow', function(amount)
+    local src = source
+    MySQL.query('SELECT reward FROM jobs WHERE id = ?', { 1 }, function(amount)
+      exports.qbx_core:AddMoney(src, 'cash', amount)
+    end)
+  end)
+end
+
+-- @case id=E1.26 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- A return inside a closure leaves the closure, not the handler.
+do
+  RegisterNetEvent('sast:E1.26:returnInClosure', function(amount)
+    SetTimeout(0, function() return end)
+    exports.qbx_core:AddMoney(source, 'cash', amount)
+  end)
+end
+
+-- @case id=E1.27 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- A closure nested in a closure still sees the handler's client value.
+do
+  RegisterNetEvent('sast:E1.27:nestedClosure', function(amount)
+    local src = source
+    MySQL.query('SELECT 1', {}, function()
+      SetTimeout(1000, function()
+        exports.qbx_core:AddMoney(src, 'cash', amount)
+      end)
+    end)
+  end)
+end
+
 -- Class 2: client-controlled identity
 
 -- @case id=E2.01 class=2 expect=detect rule=client-identity severity=HIGH
@@ -398,6 +469,41 @@ do
   RegisterNetEvent('sast:E3.03:giveWeaponAce', function()
     if not IsPlayerAceAllowed(source, 'sast.giveweapon') then return end
     exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+  end)
+end
+
+-- @case id=E3.21 class=3 expect=clean rule=missing-authorization
+-- An ACE check before the closure guards the grant inside it.
+do
+  RegisterNetEvent('sast:E3.21:aceThenCallback', function()
+    local src = source
+    if not IsPlayerAceAllowed(src, 'sast.giveweapon') then return end
+    MySQL.query('SELECT 1', {}, function()
+      exports.ox_inventory:AddItem(src, 'weapon_pistol', 1)
+    end)
+  end)
+end
+
+-- @case id=E3.22 class=3 expect=detect rule=missing-authorization severity=MEDIUM
+-- A grant inside a closure needs the same authorization as one outside.
+do
+  RegisterNetEvent('sast:E3.22:callbackGrant', function()
+    local src = source
+    MySQL.query('SELECT 1', {}, function()
+      exports.ox_inventory:AddItem(src, 'weapon_pistol', 1)
+    end)
+  end)
+end
+
+-- @case id=E3.23 class=3 expect=detect rule=missing-authorization severity=MEDIUM
+-- An ACE check inside one closure does not guard a grant in another.
+do
+  RegisterNetEvent('sast:E3.23:checkInOtherClosure', function()
+    local src = source
+    SetTimeout(0, function()
+      if not IsPlayerAceAllowed(src, 'sast.giveweapon') then return end
+    end)
+    exports.ox_inventory:AddItem(src, 'weapon_pistol', 1)
   end)
 end
 
@@ -2088,7 +2194,7 @@ do
   end)
 end
 
--- @case id=G1.01 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL gap=1.1
+-- @case id=G1.01 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
 -- a sink inside a closure passed to an async database call.
 do
   RegisterNetEvent('gap11:pay', function(amount)
@@ -2099,7 +2205,7 @@ do
   end)
 end
 
--- @case id=G1.02 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL gap=1.1
+-- @case id=G1.02 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
 -- a sink inside a deferred closure.
 do
   RegisterNetEvent('gap11:later', function(amount)
@@ -2110,7 +2216,7 @@ do
   end)
 end
 
--- @case id=G1.03 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL gap=1.1
+-- @case id=G1.03 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
 -- the reply of a client callback is client data.
 do
   RegisterNetEvent('gap11:ask', function()

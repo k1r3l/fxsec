@@ -7,6 +7,9 @@
         { "factory": "exports.qb-core.GetCoreObject", "root": "QBCore" },
         { "event": "QBCore:GetObject", "root": "QBCore" }
       ],
+      "client_replies": [
+        { "target": "QBCore.Functions.TriggerClientCallback", "callback": 3 }
+      ],
       "callbacks": [
         { "target": "QBCore.Functions.CreateCallback", "signature": "source_reply_payload" }
       ],

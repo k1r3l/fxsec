@@ -17,8 +17,8 @@ mod tests;
 
 use contracts::insert_contract;
 pub use contracts::{
-    CallbackSignature, CallbackSpec, CheckArguments, CooldownSpec, CoreObjectSpec, CountArguments,
-    CountSelector, InventoryCheckSpec, InventoryCountSpec, PermissionArguments,
+    CallbackSignature, CallbackSpec, CheckArguments, ClientReplySpec, CooldownSpec, CoreObjectSpec,
+    CountArguments, CountSelector, InventoryCheckSpec, InventoryCountSpec, PermissionArguments,
     PermissionCheckSpec, PlayerMethodSpec, ServerConfigSpec, SinkArguments, SinkKind, SinkSpec,
     SqlArguments, SqlQuerySpec,
 };
@@ -35,6 +35,7 @@ pub struct Policy {
     scan: ScanPolicy,
     cooldowns: Vec<CooldownSpec>,
     callbacks: Vec<CallbackSpec>,
+    client_replies: Vec<ClientReplySpec>,
     player_lookups: Vec<String>,
     sinks: Vec<SinkSpec>,
     player_methods: Vec<PlayerMethodSpec>,
@@ -54,6 +55,7 @@ impl Default for Policy {
             scan: ScanPolicy::default(),
             cooldowns: Vec::new(),
             callbacks: Vec::new(),
+            client_replies: Vec::new(),
             player_lookups: Vec::new(),
             sinks: Vec::new(),
             player_methods: Vec::new(),
@@ -117,6 +119,8 @@ struct FrameworkDocument {
     #[serde(default)]
     callbacks: Vec<CallbackSpec>,
     #[serde(default)]
+    client_replies: Vec<ClientReplySpec>,
+    #[serde(default)]
     player_lookups: Vec<String>,
     #[serde(default)]
     sinks: Vec<SinkSpec>,
@@ -142,6 +146,7 @@ impl FrameworkDocument {
     fn contract_count(&self) -> usize {
         self.callbacks.len()
             + self.player_lookups.len()
+            + self.client_replies.len()
             + self.sinks.len()
             + self.player_methods.len()
             + self.core_objects.len()
@@ -262,6 +267,7 @@ impl Policy {
     fn contract_count(&self) -> usize {
         self.callbacks.len()
             + self.player_lookups.len()
+            + self.client_replies.len()
             + self.sinks.len()
             + self.player_methods.len()
             + self.core_objects.len()
@@ -306,6 +312,9 @@ impl Policy {
         }
         for callback in framework.callbacks {
             insert_contract(&mut self.callbacks, callback)?;
+        }
+        for reply in framework.client_replies {
+            insert_contract(&mut self.client_replies, reply)?;
         }
         for target in framework.player_lookups {
             if !valid_target(&target) {
@@ -380,6 +389,7 @@ impl Policy {
             .iter()
             .map(|spec| spec.target.as_str())
             .chain(self.player_lookups.iter().map(String::as_str))
+            .chain(self.client_replies.iter().map(|spec| spec.target.as_str()))
             .chain(self.sinks.iter().map(|spec| spec.target.as_str()))
             .chain(
                 self.permission_checks
@@ -513,6 +523,11 @@ impl Policy {
             .iter()
             .map(|known| known.target.as_str())
             .chain(self.callbacks.iter().map(|known| known.target.as_str()))
+            .chain(
+                self.client_replies
+                    .iter()
+                    .map(|known| known.target.as_str()),
+            )
             .chain(self.player_lookups.iter().map(String::as_str))
             .chain(
                 self.permission_checks
@@ -541,6 +556,12 @@ impl Policy {
                     .flat_map(|known| [known.check.as_str(), known.arm.as_str()]),
             )
             .any(|target| target.starts_with(prefix))
+    }
+    /// The contract of a call that asks a client for a reply.
+    pub fn client_reply(&self, target: &str) -> Option<&ClientReplySpec> {
+        self.client_replies
+            .iter()
+            .find(|known| known.target == target)
     }
     pub fn is_player_lookup(&self, target: &str) -> bool {
         self.player_lookups.iter().any(|known| known == target)

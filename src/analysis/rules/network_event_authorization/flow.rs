@@ -75,6 +75,10 @@ struct FlowVisitor<'a> {
     helper_results: HashMap<usize, ValueFact>,
     /// When a helper is analyzed as a predicate, its returns.
     helper_returns: Option<Vec<ReturnPoint>>,
+    /// The fact of the parameters of a function passed to the call being
+    /// inspected, keyed by the address of the function expression; `None`
+    /// for a handler the call registers, which is analyzed on its own.
+    closure_parameters: HashMap<usize, Option<ValueFact>>,
 }
 
 impl<'a> FlowVisitor<'a> {
@@ -121,6 +125,7 @@ impl<'a> FlowVisitor<'a> {
             return_fact: None,
             helper_results: HashMap::new(),
             helper_returns: None,
+            closure_parameters: HashMap::new(),
         }
     }
 
@@ -227,6 +232,12 @@ impl<'a> FlowVisitor<'a> {
         }
         if let Some(fact) = self.helper_results.get(&call_key(call)) {
             return *fact;
+        }
+        if target
+            .as_deref()
+            .is_some_and(|target| self.policy.client_reply(target).is_some())
+        {
+            return ValueFact::ClientControlled;
         }
         let arguments = call_or_method_arguments(call);
         match target.as_deref() {
@@ -721,8 +732,62 @@ impl<'a> FlowVisitor<'a> {
                 self.inspect_expression_calls(rhs);
             }
             Expression::TableConstructor(table) => self.inspect_table_calls(table),
+            Expression::Function(function) => {
+                let parameters = self
+                    .closure_parameters
+                    .get(&expression_key(expression))
+                    .copied()
+                    .unwrap_or(Some(ValueFact::Unknown));
+                if let Some(fact) = parameters {
+                    self.inspect_closure(function.body(), fact);
+                }
+            }
             _ => {}
         }
+    }
+
+    /// Analyzes a function written inside the handler, such as the callback
+    /// of `MySQL.query(sql, params, function(rows) ... end)` or the body of
+    /// `SetTimeout(ms, function() ... end)`. It sees the values and guards
+    /// of the handler where it is written; its parameters have `parameters`,
+    /// unknown unless a contract says what the call passes. Whatever it does
+    /// stays inside it, since it may run later or not at all.
+    fn inspect_closure(&mut self, body: &FunctionBody, parameters: ValueFact) {
+        let mut child = Self {
+            path: self.path,
+            policy: self.policy,
+            cooldowns: self.cooldowns,
+            resource_name: self.resource_name,
+            facts: self.facts.clone(),
+            parameter_names: self.parameter_names.clone(),
+            local_scopes: self.local_scopes.clone(),
+            local_rebound_scopes: self.local_rebound_scopes.clone(),
+            rebound_table_paths: self.rebound_table_paths.clone(),
+            definitely_rebound_paths: self.definitely_rebound_paths.clone(),
+            helpers: self.helpers,
+            core_aliases: self.core_aliases,
+            local_names: self.local_names,
+            globals: self.globals,
+            active_helpers: self.active_helpers.clone(),
+            guards: self.guards.clone(),
+            terminated: false,
+            findings: Vec::new(),
+            return_fact: None,
+            helper_results: HashMap::new(),
+            helper_returns: None,
+            closure_parameters: HashMap::new(),
+        };
+        child.local_scopes.push(HashMap::new());
+        child.local_rebound_scopes.push(HashMap::new());
+        for parameter in body.parameters() {
+            let name = match parameter {
+                full_moon::ast::Parameter::Name(name) => name.token().to_string(),
+                _ => String::from("..."),
+            };
+            child.bind_local(name, parameters);
+        }
+        child.analyze_block(body.block());
+        self.findings.extend(child.findings);
     }
 
     fn inspect_table_calls(&mut self, table: &full_moon::ast::TableConstructor) {
@@ -764,6 +829,7 @@ impl<'a> FlowVisitor<'a> {
     }
 
     fn inspect_call_tree(&mut self, call: &FunctionCall) {
+        self.classify_closure_arguments(call);
         if let Prefix::Expression(prefix) = call.prefix() {
             self.inspect_expression_calls(prefix);
         }
@@ -771,6 +837,50 @@ impl<'a> FlowVisitor<'a> {
             self.inspect_suffix_calls(suffix);
         }
         self.inspect_function_call(call);
+    }
+
+    /// Records what the functions passed to `call` receive: a handler that
+    /// a registration call registers is skipped, and the function a client
+    /// reply contract names receives client data.
+    fn classify_closure_arguments(&mut self, call: &FunctionCall) {
+        let arguments = call_or_method_arguments(call);
+        if !arguments
+            .iter()
+            .any(|argument| matches!(argument, Expression::Function(_)))
+        {
+            return;
+        }
+        let target = call_or_method_target(call).map(|target| self.canonical_target(target));
+        let registers = target.as_deref().is_some_and(|target| {
+            matches!(
+                target,
+                "RegisterNetEvent" | "RegisterServerEvent" | "AddEventHandler" | "RegisterCommand"
+            ) || self
+                .policy
+                .callbacks()
+                .iter()
+                .any(|spec| spec.target == target)
+        });
+        let reply_callback = target
+            .as_deref()
+            .filter(|target| !self.is_shadowed_root(target))
+            .and_then(|target| self.policy.client_reply(target))
+            .and_then(|spec| spec.callback)
+            .map(|position| position.index());
+        for (index, argument) in arguments.iter().enumerate() {
+            if !matches!(argument, Expression::Function(_)) {
+                continue;
+            }
+            let fact = if registers {
+                None
+            } else if reply_callback == Some(index) {
+                Some(ValueFact::ClientControlled)
+            } else {
+                Some(ValueFact::Unknown)
+            };
+            self.closure_parameters
+                .insert(expression_key(argument), fact);
+        }
     }
 
     fn analyze_if(&mut self, statement: &If) {
@@ -999,6 +1109,7 @@ impl<'a> FlowVisitor<'a> {
             return_fact: None,
             helper_results: HashMap::new(),
             helper_returns: None,
+            closure_parameters: HashMap::new(),
         };
         for (parameter, fact) in helper.parameters().iter().zip(argument_facts) {
             if let full_moon::ast::Parameter::Name(name) = parameter {
@@ -1111,4 +1222,8 @@ struct ReturnPoint {
 /// Identifies a call node for the duration of one handler analysis.
 fn call_key(call: &FunctionCall) -> usize {
     std::ptr::from_ref(call) as usize
+}
+
+fn expression_key(expression: &Expression) -> usize {
+    std::ptr::from_ref(expression) as usize
 }

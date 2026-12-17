@@ -3,6 +3,10 @@
   "frameworks": [
     {
       "id": "ox_lib",
+      "client_replies": [
+        { "target": "lib.callback", "callback": 3 },
+        { "target": "lib.callback.await" }
+      ],
       "callbacks": [
         { "target": "lib.callback.register", "signature": "source_payload" }
       ]
