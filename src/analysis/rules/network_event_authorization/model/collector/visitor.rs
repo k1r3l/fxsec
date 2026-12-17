@@ -221,6 +221,7 @@ impl Visitor for EventCollector {
                 self.assign(name, binding);
             }
             for (target, dynamic) in pending.field_writes {
+                self.forget_table_entries(&target);
                 if dynamic {
                     self.mark_computed_field_write(&target);
                 } else {
@@ -253,6 +254,7 @@ impl Visitor for EventCollector {
             Binding::Constant(_)
             | Binding::Function(_)
             | Binding::TableAlias(_)
+            | Binding::Table(_)
             | Binding::Unknown => None,
         });
         let position = call.start_position().unwrap_or_default();
@@ -468,7 +470,12 @@ impl Visitor for EventCollector {
                 .iter()
                 .map(|name| name.token().to_string())
                 .collect::<Vec<_>>();
-            self.visit_optional_loop_body(statement.block(), &names, 1, true);
+            let expressions = statement.expressions().iter().collect::<Vec<_>>();
+            if let Some(entries) = self.pairs_loop_entries(&expressions) {
+                self.visit_table_loop_body(statement.block(), &names, entries);
+            } else {
+                self.visit_optional_loop_body(statement.block(), &names, 1, true);
+            }
         }
         self.suppressed_if_depth = 1;
     }

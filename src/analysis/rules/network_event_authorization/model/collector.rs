@@ -5,7 +5,8 @@ use std::{
 
 use full_moon::{
     ast::{
-        Block, Expression, FunctionBody, FunctionCall, LastStmt, NumericFor, Prefix, Suffix, Var,
+        Block, Expression, Field, FunctionBody, FunctionCall, LastStmt, NumericFor, Prefix, Suffix,
+        TableConstructor, Var,
     },
     node::Node,
     visitors::{Visit, Visitor},
@@ -122,6 +123,9 @@ enum Binding {
     Function(FunctionBinding),
     RegistrationAlias(RegistrationAlias),
     TableAlias(String),
+    /// A table constructor whose keys are all static strings, such as
+    /// `{ ['shop:buy'] = function(item) ... end }`, until a field write.
+    Table(Vec<(String, Binding)>),
     Unknown,
 }
 
@@ -452,6 +456,9 @@ impl EventCollector {
         {
             return Binding::TableAlias(root);
         }
+        if let Expression::TableConstructor(table) = expression {
+            return self.table_binding(table);
+        }
         let Some(target) = static_value_target(expression, &|key| self.static_field_key(key))
         else {
             return Binding::Unknown;
@@ -555,6 +562,97 @@ impl EventCollector {
             }
         }
         self.active_calls.remove(&id);
+    }
+
+    /// The entries of a table constructor with static string keys, or
+    /// `Unknown` for an empty table or one with a positional or computed key.
+    fn table_binding(&self, table: &TableConstructor) -> Binding {
+        let mut entries = Vec::new();
+        for field in table.fields() {
+            let (key, value) = match field {
+                Field::NameKey { key, value, .. } => (key.token().to_string(), value),
+                Field::ExpressionKey { key, value, .. } => {
+                    let Some(key) = self.static_field_key(key) else {
+                        return Binding::Unknown;
+                    };
+                    (key, value)
+                }
+                _ => return Binding::Unknown,
+            };
+            entries.push((key, self.binding_for_expression(value)));
+        }
+        if entries.is_empty() {
+            Binding::Unknown
+        } else {
+            Binding::Table(entries)
+        }
+    }
+
+    /// The entries `for key, value in pairs(table)` visits, when `table`
+    /// names a known table and `pairs` is Lua's.
+    fn pairs_loop_entries(&self, expressions: &[&Expression]) -> Option<Vec<(String, Binding)>> {
+        let [Expression::FunctionCall(call)] = expressions else {
+            return None;
+        };
+        let Prefix::Name(name) = call.prefix() else {
+            return None;
+        };
+        if name.token().to_string() != "pairs" || self.resolve("pairs").is_some() {
+            return None;
+        }
+        let [Expression::Var(Var::Name(table))] = call_arguments(call)[..] else {
+            return None;
+        };
+        match self.resolve(&table.token().to_string())? {
+            Binding::Table(entries) => Some(entries.clone()),
+            _ => None,
+        }
+    }
+
+    /// Visits a loop body once per known table entry, with the loop names
+    /// bound to the entry's key and value, in place of one visit with
+    /// unknown names. The table may be empty at run time only through
+    /// writes, which make it unknown, so the body is still optional.
+    fn visit_table_loop_body(
+        &mut self,
+        block: &Block,
+        names: &[String],
+        entries: Vec<(String, Binding)>,
+    ) {
+        let baseline = self.branch_state();
+        self.loop_depth += 1;
+        for (key, value) in entries {
+            if !self.is_executing() {
+                break;
+            }
+            if self.work_units >= MAX_MODEL_WORK {
+                self.mark_incomplete();
+                break;
+            }
+            self.push_scope();
+            for (name, binding) in names.iter().zip(
+                [Binding::Constant(key), value]
+                    .into_iter()
+                    .chain(std::iter::repeat(Binding::Unknown)),
+            ) {
+                self.bind_current(name.clone(), binding);
+            }
+            block.visit(self);
+            self.refresh_closed_captures();
+            let _ = self.scopes.pop();
+            let _ = self.scope_ids.pop();
+        }
+        self.loop_depth -= 1;
+        let after_iterations = self.branch_state();
+        self.merge_branch_states(vec![baseline, after_iterations]);
+    }
+
+    /// A write to a field of a known table makes its entries unknown.
+    fn forget_table_entries(&mut self, target: &str) {
+        let root = target.split(['.', '[']).next().unwrap_or(target);
+        if let Some(binding @ Binding::Table(_)) = self.resolve_mut(root) {
+            *binding = Binding::Unknown;
+        }
     }
 
     fn argument_binding(&self, expression: &Expression) -> Binding {
@@ -818,6 +916,7 @@ impl EventCollector {
                     Binding::Constant(_)
                     | Binding::RegistrationAlias(_)
                     | Binding::TableAlias(_)
+                    | Binding::Table(_)
                     | Binding::Unknown => {
                         functions.remove(name);
                     }
@@ -859,6 +958,7 @@ impl EventCollector {
                 Binding::Function(_)
                 | Binding::RegistrationAlias(_)
                 | Binding::TableAlias(_)
+                | Binding::Table(_)
                 | Binding::Unknown => None,
             }
         })
@@ -889,6 +989,7 @@ impl EventCollector {
                 Binding::Constant(_)
                 | Binding::RegistrationAlias(_)
                 | Binding::TableAlias(_)
+                | Binding::Table(_)
                 | Binding::Unknown => None,
             },
             _ => None,

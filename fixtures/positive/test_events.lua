@@ -1119,6 +1119,47 @@ do
   end)
 end
 
+-- @case id=E7.10 class=7 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- Handlers kept in a table and registered in a pairs loop.
+do
+  local handlers = {
+    ['sast:E7.10:payFromTable'] = function(amount)
+      exports.qbx_core:AddMoney(source, 'cash', amount, 'pay')
+    end,
+  }
+  for name, handler in pairs(handlers) do
+    RegisterNetEvent(name, handler)
+  end
+end
+
+-- @case id=E7.11 class=7 expect=clean rule=client-value-to-sink strict=yes
+-- Every handler in the table is analyzed: this one pays a server price.
+do
+  local handlers = {
+    sastE711Sell = function(item)
+      local price = Config.prices[item]
+      if not price then return end
+      exports.qbx_core:RemoveMoney(source, 'cash', price, 'fee')
+    end,
+  }
+  for name, handler in pairs(handlers) do
+    RegisterNetEvent('sast:E7.11:' .. name, handler)
+  end
+end
+
+-- @case id=E7.12 class=7 expect=ambiguous rule=event-reachability max=LOW
+-- A loop with AddEventHandler only registers local events.
+do
+  local handlers = {
+    ['sast:E7.12:internal'] = function(amount)
+      exports.qbx_core:AddMoney(source, 'cash', amount, 'internal')
+    end,
+  }
+  for name, handler in pairs(handlers) do
+    AddEventHandler(name, handler)
+  end
+end
+
 -- Class 8: client and server event graph
 
 -- @case id=E8.01 class=8 expect=detect rule=client-value-to-sink severity=CRITICAL

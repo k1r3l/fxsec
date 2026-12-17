@@ -1610,3 +1610,50 @@ fn ignores_client_only_event_registrations() {
 
     assert!(InsecureNetworkEventRule.analyze(&resource).is_empty());
 }
+
+#[test]
+fn registers_each_handler_of_a_table_iterated_with_pairs() {
+    let names = handler_names(
+        r#"
+            local handlers = {
+                ['shop:buy'] = function(item) end,
+                sell = function(item) end,
+            }
+            for name, handler in pairs(handlers) do
+                RegisterNetEvent(name, handler)
+            end
+        "#,
+    );
+
+    assert_eq!(names, ["shop:buy", "sell"]);
+}
+
+#[test]
+fn a_table_written_after_construction_is_not_iterated_as_known() {
+    let names = handler_names(
+        r#"
+            local handlers = { ['shop:buy'] = function(item) end }
+            handlers['shop:buy'] = nil
+            for name, handler in pairs(handlers) do
+                RegisterNetEvent(name, handler)
+            end
+        "#,
+    );
+
+    assert!(names.is_empty(), "{names:?}");
+}
+
+#[test]
+fn a_shadowed_pairs_is_not_iterated_as_known() {
+    let names = handler_names(
+        r#"
+            local pairs = function() return function() end end
+            local handlers = { ['shop:buy'] = function(item) end }
+            for name, handler in pairs(handlers) do
+                RegisterNetEvent(name, handler)
+            end
+        "#,
+    );
+
+    assert!(names.is_empty(), "{names:?}");
+}
