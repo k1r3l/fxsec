@@ -72,6 +72,8 @@ MySQL = {
   update = { await = noop }
 }
 lib = { callback = { register = function(name, fn) end, await = noop } }
+function RegisterCommand(name, fn, restricted) end
+getmetatable(exports).__call = function(_, name, fn) end
 QBCore = { Functions = { CreateCallback = function(name, fn) end } }
 
 -- Class 1: client value to sink
@@ -2051,6 +2053,190 @@ do
     if not player.Functions.HasItem({ iron = 2 }, 0) then return end
     exports.ox_inventory:RemoveItem(source, 'iron', 2)
     player.Functions.AddItem('lockpick', 1)
+  end)
+end
+
+-- Known gaps
+--
+-- Each case below states the correct result for a pattern FXSEC004 does not
+-- handle yet, tagged with its gap number from the limitations list. The
+-- harness requires that a gap case still misses its expectation: closing
+-- the gap makes the case fail until its gap= tag is removed, and from then
+-- on it is an ordinary regression. A gap category not implemented yet,
+-- such as stale-source, is the intended name and may change with the fix.
+
+-- @case id=G0.01 class=1 expect=detect rule=unresolved-call severity=INFO gap=0
+-- client data passed to a call FXSEC cannot resolve is reported as
+-- clean. Expected: an INFO note at the call.
+do
+  RegisterNetEvent('gap0:pay', function(amount)
+    SomeFrameworkPay(source, amount)
+  end)
+end
+
+-- @case id=G1.01 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL gap=1.1
+-- a sink inside a closure passed to an async database call.
+do
+  RegisterNetEvent('gap11:pay', function(amount)
+    local src = source
+    MySQL.query('SELECT 1', {}, function(rows)
+      exports.qbx_core:AddMoney(src, 'cash', amount)
+    end)
+  end)
+end
+
+-- @case id=G1.02 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL gap=1.1
+-- a sink inside a deferred closure.
+do
+  RegisterNetEvent('gap11:later', function(amount)
+    local src = source
+    SetTimeout(1000, function()
+      exports.qbx_core:AddMoney(src, 'cash', amount)
+    end)
+  end)
+end
+
+-- @case id=G1.03 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL gap=1.1
+-- the reply of a client callback is client data.
+do
+  RegisterNetEvent('gap11:ask', function()
+    local src = source
+    local amount = lib.callback.await('gap11:amount', src)
+    exports.qbx_core:AddMoney(src, 'cash', amount)
+  end)
+end
+
+-- @case id=G1.04 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL gap=1.2
+-- a helper stored in a module table field.
+do
+  local Bank = {}
+  Bank.deposit = function(src, amount)
+    exports.qbx_core:AddMoney(src, 'bank', amount)
+  end
+  RegisterNetEvent('gap12:deposit', function(amount)
+    Bank.deposit(source, amount)
+  end)
+end
+
+-- @case id=G1.05 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL gap=1.2
+-- a helper declared as a method with `:`.
+do
+  local Shop = {}
+  function Shop:pay(src, amount)
+    exports.qbx_core:AddMoney(src, 'cash', amount)
+  end
+  RegisterNetEvent('gap12:pay', function(amount)
+    Shop:pay(source, amount)
+  end)
+end
+
+-- @case id=G1.06 class=7 expect=detect rule=client-value-to-sink severity=CRITICAL gap=1.3
+-- client data forwarded to a local server event that pays.
+do
+  AddEventHandler('gap13:internalPay', function(src, amount)
+    exports.qbx_core:AddMoney(src, 'cash', amount)
+  end)
+  RegisterNetEvent('gap13:pay', function(amount)
+    TriggerEvent('gap13:internalPay', source, amount)
+  end)
+end
+
+-- @case id=G1.07 class=7 expect=detect rule=client-value-to-sink severity=CRITICAL gap=1.3
+-- client data passed to an export of the same resource.
+do
+  exports('GapPay', function(src, amount)
+    exports.qbx_core:AddMoney(src, 'cash', amount)
+  end)
+  RegisterNetEvent('gap13:exportPay', function(amount)
+    exports[GetCurrentResourceName()]:GapPay(source, amount)
+  end)
+end
+
+-- @case id=G1.08 class=7 expect=detect rule=client-value-to-sink severity=CRITICAL gap=1.4
+-- an unrestricted server command paying from its arguments.
+do
+  RegisterCommand('gapgivecash', function(source, args)
+    exports.qbx_core:AddMoney(tonumber(args[1]), 'cash', tonumber(args[2]))
+  end, false)
+end
+
+-- @case id=G1.09 class=7 expect=detect rule=client-value-to-sink severity=CRITICAL gap=1.4
+-- A console branch without a return does not guard the code after it.
+do
+  RegisterCommand('gapconsolepay', function(source, args)
+    if source == 0 then print('console') end
+    exports.qbx_core:AddMoney(tonumber(args[1]), 'cash', tonumber(args[2]))
+  end, false)
+end
+
+-- @case id=G2.01 class=5 expect=detect rule=client-value-to-sink severity=HIGH gap=2.1
+-- a weapon native with a client-chosen weapon.
+do
+  RegisterNetEvent('gap21:weapon', function(weapon)
+    GiveWeaponToPed(GetPlayerPed(source), weapon, 250, false, true)
+  end)
+end
+
+-- @case id=G2.02 class=5 expect=detect rule=client-entity severity=MEDIUM gap=2.1
+-- deleting an entity the client names by network id.
+do
+  RegisterNetEvent('gap21:delete', function(netId)
+    DeleteEntity(NetworkGetEntityFromNetworkId(netId))
+  end)
+end
+
+-- @case id=G2.03 class=5 expect=detect rule=client-value-to-sink severity=MEDIUM gap=2.1
+-- spawning a vehicle model the client chooses.
+do
+  RegisterNetEvent('gap21:spawn', function(model)
+    CreateVehicle(model, 0.0, 0.0, 0.0, 0.0, true, true)
+  end)
+end
+
+-- @case id=G2.04 class=5 expect=detect rule=stale-source severity=MEDIUM gap=2.2
+-- `source` read after a Wait may name another player.
+do
+  RegisterNetEvent('gap22:pay', function()
+    Wait(5000)
+    exports.qbx_core:AddMoney(source, 'cash', 100)
+  end)
+end
+
+-- @case id=G2.05 class=5 expect=detect rule=client-value-to-sink severity=MEDIUM gap=2.4
+-- a replicated state bag written with client data.
+do
+  RegisterNetEvent('gap24:state', function(value)
+    Player(source).state:set('isAdmin', value, true)
+  end)
+end
+
+-- @case id=G3.01 class=4 expect=clean rule=unguarded-reward gap=3.1
+-- the start event is limited, so finishing the job is a guarded
+-- reward. Expected: no unguarded-reward.
+do
+  local ActiveJobs = {}
+  local lastStart = {}
+  RegisterNetEvent('gap31:start', function()
+    local src = source
+    if lastStart[src] and os.time() - lastStart[src] < 600 then return end
+    lastStart[src] = os.time()
+    if #(GetEntityCoords(GetPlayerPed(src)) - Config.jobStart) > 5 then return end
+    ActiveJobs[src] = true
+  end)
+  RegisterNetEvent('gap31:finish', function()
+    local src = source
+    if not ActiveJobs[src] then return end
+    ActiveJobs[src] = nil
+    exports.qbx_core:AddMoney(src, 'cash', Config.jobReward)
+  end)
+end
+
+-- @case id=G4.01 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL gap=4
+-- varargs of a network event are client data.
+do
+  RegisterNetEvent('gap4:pay', function(...)
+    local args = { ... }
+    exports.qbx_core:AddMoney(source, 'cash', args[1])
   end)
 end
 

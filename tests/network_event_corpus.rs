@@ -6,7 +6,8 @@ use std::{
 
 use fxsec::{
     analysis::{
-        Resource, ResourceManifest, Rule, Severity, SourceFile, rules::InsecureNetworkEventRule,
+        Finding, Resource, ResourceManifest, Rule, Severity, SourceFile,
+        rules::InsecureNetworkEventRule,
     },
     frontend::lua::parse_source,
     workspace::run,
@@ -58,6 +59,29 @@ fn severity(value: &str) -> Severity {
     }
 }
 
+/// Whether a case's findings meet its annotated expectation, for a known
+/// gap case, which must not meet it yet.
+fn case_meets_expectation(
+    fields: &HashMap<&str, &str>,
+    matching: &[&Finding],
+    findings: &[Finding],
+) -> bool {
+    match fields["expect"] {
+        "detect" => {
+            let minimum = severity(fields["severity"]);
+            matching.iter().any(|finding| finding.severity >= minimum)
+        }
+        "clean" => {
+            matching.is_empty() && (fields.get("strict") != Some(&"yes") || findings.is_empty())
+        }
+        "ambiguous" => {
+            let maximum = severity(fields["max"]);
+            matching.iter().all(|finding| finding.severity <= maximum)
+        }
+        other => panic!("unknown expectation {other}"),
+    }
+}
+
 #[test]
 fn annotated_event_corpus_matches_its_contract() {
     let markers = CORPUS
@@ -65,7 +89,7 @@ fn annotated_event_corpus_matches_its_contract() {
         .filter(|(offset, _)| *offset == 0 || CORPUS.as_bytes()[offset - 1] == b'\n')
         .map(|(offset, _)| offset)
         .collect::<Vec<_>>();
-    assert_eq!(markers.len(), 183, "all annotated cases must be exercised");
+    assert_eq!(markers.len(), 200, "all annotated cases must be exercised");
 
     for (index, start) in markers.iter().copied().enumerate() {
         let end = markers.get(index + 1).copied().unwrap_or(CORPUS.len());
@@ -84,6 +108,13 @@ fn annotated_event_corpus_matches_its_contract() {
             .iter()
             .filter(|finding| finding.message.contains(&category))
             .collect::<Vec<_>>();
+        if let Some(gap) = fields.get("gap") {
+            assert!(
+                !case_meets_expectation(&fields, &matching, &findings),
+                "{id} now meets its expectation, so gap {gap} is closed: remove its gap= tag"
+            );
+            continue;
+        }
         match fields["expect"] {
             "detect" => {
                 let minimum = severity(fields["severity"]);
