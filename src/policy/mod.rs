@@ -496,6 +496,43 @@ impl Policy {
     pub fn player_group_fields(&self) -> &[String] {
         &self.player_group_fields
     }
+    /// Whether a contract names one of a resource's exports, a target
+    /// `exports.<resource>.<name>`.
+    pub fn describes_export_resource(&self, resource: &str) -> bool {
+        let prefix = format!("exports.{resource}.");
+        self.sinks
+            .iter()
+            .map(|known| known.target.as_str())
+            .chain(self.callbacks.iter().map(|known| known.target.as_str()))
+            .chain(self.player_lookups.iter().map(String::as_str))
+            .chain(
+                self.permission_checks
+                    .iter()
+                    .map(|known| known.target.as_str()),
+            )
+            .chain(self.sql_queries.iter().map(|known| known.target.as_str()))
+            .chain(
+                self.inventory_counts
+                    .iter()
+                    .filter_map(|known| known.site.target()),
+            )
+            .chain(
+                self.inventory_checks
+                    .iter()
+                    .filter_map(|known| known.site.target()),
+            )
+            .chain(
+                self.core_objects
+                    .iter()
+                    .filter_map(|known| known.source.factory()),
+            )
+            .chain(
+                self.cooldowns
+                    .iter()
+                    .flat_map(|known| [known.check.as_str(), known.arm.as_str()]),
+            )
+            .any(|target| target.starts_with(&prefix))
+    }
     pub fn is_player_lookup(&self, target: &str) -> bool {
         self.player_lookups.iter().any(|known| known == target)
     }

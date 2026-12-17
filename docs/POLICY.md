@@ -33,6 +33,8 @@ All sections are optional.
 
 The `frameworks` section describes APIs that FXSEC should recognize during analysis.
 
+An API without a contract is not a sink, so a handler that pays through it produces no finding. To make that gap visible, FXSEC reports an `[unmodeled-export]` note at INFO severity when client data reaches an export of a resource, `exports.<resource>:<name>(...)`, and no contract of any kind names an export of that resource. Once one contract names an export of the resource, its other exports are taken as described.
+
 Each entry has an `id` and can contain these types of contracts:
 
 - `callbacks`

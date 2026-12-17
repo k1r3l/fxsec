@@ -541,7 +541,9 @@ fn qb_inventory_exports_are_inventory_sinks() {
                 end)
             "#,
     );
-    assert_eq!(findings.len(), 3, "{findings:?}");
+    // The other resource's AddItem is not a sink; it is only noted as an
+    // export no policy describes.
+    assert_eq!(findings.len(), 4, "{findings:?}");
     assert_eq!(
         findings
             .iter()
@@ -549,6 +551,11 @@ fn qb_inventory_exports_are_inventory_sinks() {
             .count(),
         2
     );
+    assert!(findings.iter().any(|finding| {
+        finding.severity == Severity::Info
+            && finding.message.contains("[unmodeled-export]")
+            && finding.message.contains("qb-inventory-extra")
+    }));
     assert!(
         findings
             .iter()

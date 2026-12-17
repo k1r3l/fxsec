@@ -828,3 +828,48 @@ fn a_global_helper_declared_in_a_branch_is_not_followed() {
 
     assert!(client_sink_findings(&findings).is_empty(), "{findings:#?}");
 }
+
+fn unmodeled_exports(source: &str) -> Vec<String> {
+    findings_for(source)
+        .into_iter()
+        .filter(|finding| finding.message.contains("[unmodeled-export]"))
+        .map(|finding| {
+            assert_eq!(finding.severity, Severity::Info);
+            finding.message
+        })
+        .collect()
+}
+
+#[test]
+fn notes_client_data_reaching_an_export_no_policy_describes() {
+    let notes = unmodeled_exports(
+        "RegisterNetEvent('give', function(item) exports['my-inventory']:GiveItem(source, item) end)",
+    );
+
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("`exports.my-inventory:GiveItem`"));
+}
+
+#[test]
+fn does_not_note_server_data_or_exports_of_described_resources() {
+    assert!(
+        unmodeled_exports(
+            "RegisterNetEvent('give', function() exports['my-inventory']:GiveItem(source, 'bread') end)"
+        )
+        .is_empty()
+    );
+    // ox_inventory has contracts, so its other exports are not unknown.
+    assert!(
+        unmodeled_exports(
+            "RegisterNetEvent('look', function(slot) exports.ox_inventory:GetSlot(source, slot) end)"
+        )
+        .is_empty()
+    );
+    // A local named exports is not FiveM's exports table.
+    assert!(
+        unmodeled_exports(
+            "local exports = {}\nRegisterNetEvent('give', function(item) exports.inv:GiveItem(source, item) end)"
+        )
+        .is_empty()
+    );
+}

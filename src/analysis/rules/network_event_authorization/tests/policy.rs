@@ -149,7 +149,12 @@ fn sql_query_contracts_come_from_policy() {
             ExecutionSide::Server,
         ))
     };
-    assert!(findings_with(Policy::default()).is_empty());
+    // Without a contract the call is not a query API, but client data
+    // reaching an undescribed resource's export is noted.
+    let default = findings_with(Policy::default());
+    assert_eq!(default.len(), 1, "{default:?}");
+    assert_eq!(default[0].severity, Severity::Info);
+    assert!(default[0].message.contains("[unmodeled-export]"));
     let custom = findings_with(
         Policy::parse(r#"{"version":2,"frameworks":[{"id":"ghmattimysql","sql_queries":[{"target":"exports.ghmattimysql.execute","arguments":{"query":1}}]}]}"#)
             .unwrap(),

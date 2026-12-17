@@ -270,6 +270,26 @@ impl FlowVisitor<'_> {
             return;
         }
 
+        if let Some((resource, export)) = target
+            .strip_prefix("exports.")
+            .and_then(|rest| rest.split_once('.'))
+            && !self.policy.describes_export_resource(resource)
+            && !self.local_names.contains("exports")
+            && arguments
+                .iter()
+                .any(|argument| self.fact(argument).is_client_influenced())
+        {
+            self.report(
+                call,
+                Severity::Info,
+                "unmodeled-export",
+                &format!(
+                    "Client data reaches `exports.{resource}:{export}`, and no policy describes the exports of `{resource}`; FXSEC cannot tell whether this call changes money, items, or permissions. Describe it in a policy if it does."
+                ),
+            );
+            return;
+        }
+
         if let Some(query) = self.policy.sql_query(&target) {
             self.report_client_argument(
                 call,
