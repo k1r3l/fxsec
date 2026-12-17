@@ -71,26 +71,12 @@ pub fn run_with_policy(
         excluded_directories: Vec::new(),
     };
     let is_included = |path: &Path| !scan_policy.is_excluded(root, path);
-    let resource_roots = WalkDir::new(root)
-        .into_iter()
-        .filter_entry(|entry| is_included(entry.path()))
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_type().is_file() && is_resource_manifest(entry.path()))
-        .filter_map(|entry| entry.path().parent().map(Path::to_path_buf))
-        .collect::<Vec<_>>();
-
-    let mut resource_roots = resource_roots;
-    resource_roots.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
-    resource_roots.dedup();
+    let resource_roots = discover_resource_roots(root, &is_included);
     report.resources_scanned = resource_roots.len();
-
-    let mut resource_files = (0..resource_roots.len())
-        .map(|_| Vec::new())
+    let mut parts = resource_roots
+        .iter()
+        .map(|_| ResourceParts::default())
         .collect::<Vec<_>>();
-    let mut file_indexes = (0..resource_roots.len())
-        .map(|_| Vec::new())
-        .collect::<Vec<_>>();
-    let mut manifests = (0..resource_roots.len()).map(|_| None).collect::<Vec<_>>();
     let mut orphan_files = Vec::new();
 
     let excluded_directories = RefCell::new(Vec::new());
@@ -120,7 +106,7 @@ pub fn run_with_policy(
                 .expect("resource owner is a path prefix")
                 .to_string_lossy()
                 .replace('\\', "/");
-            file_indexes[index].push(ResourceFile::new(
+            parts[index].file_index.push(ResourceFile::new(
                 path.to_path_buf(),
                 relative_path,
                 metadata.len(),
@@ -148,13 +134,15 @@ pub fn run_with_policy(
                 report.files_parsed += 1;
                 if let Some(index) = owner {
                     if is_resource_manifest(path) {
-                        manifests[index] = Some(ResourceManifest::new(
+                        parts[index].manifest = Some(ResourceManifest::new(
                             resource_roots[index].clone(),
                             path.to_path_buf(),
                             parsed.ast.clone(),
                         ));
                     }
-                    resource_files[index].push(SourceFile::new(path.to_path_buf(), parsed.ast));
+                    parts[index]
+                        .files
+                        .push(SourceFile::new(path.to_path_buf(), parsed.ast));
                 } else {
                     orphan_files.push(SourceFile::new(path.to_path_buf(), parsed.ast));
                 }
@@ -172,11 +160,11 @@ pub fn run_with_policy(
 
     let mut resources = resource_roots
         .into_iter()
-        .enumerate()
-        .map(|(index, resource_root)| {
-            Resource::new(resource_root, std::mem::take(&mut resource_files[index]))
-                .with_manifests(manifests[index].take().into_iter().collect())
-                .with_file_index(std::mem::take(&mut file_indexes[index]))
+        .zip(parts)
+        .map(|(resource_root, parts)| {
+            Resource::new(resource_root, parts.files)
+                .with_manifests(parts.manifest.into_iter().collect())
+                .with_file_index(parts.file_index)
         })
         .collect::<Vec<_>>();
     if !orphan_files.is_empty() {
@@ -186,7 +174,36 @@ pub fn run_with_policy(
     let workspace = Workspace::new(root.to_path_buf(), resources);
     report.findings.extend(rules.analyze(&workspace));
 
-    report.findings.sort_by(|left, right| {
+    sort_findings(&mut report.findings);
+    Ok(report)
+}
+
+/// What the scan collects for one resource while it walks the scan root.
+#[derive(Default)]
+struct ResourceParts {
+    files: Vec<SourceFile>,
+    file_index: Vec<ResourceFile>,
+    manifest: Option<ResourceManifest>,
+}
+
+/// The directories that hold a resource manifest, deepest first, so a file
+/// belongs to the innermost resource that contains it.
+fn discover_resource_roots(root: &Path, is_included: &dyn Fn(&Path) -> bool) -> Vec<PathBuf> {
+    let mut resource_roots = WalkDir::new(root)
+        .into_iter()
+        .filter_entry(|entry| is_included(entry.path()))
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_type().is_file() && is_resource_manifest(entry.path()))
+        .filter_map(|entry| entry.path().parent().map(Path::to_path_buf))
+        .collect::<Vec<_>>();
+    resource_roots.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
+    resource_roots.dedup();
+    resource_roots
+}
+
+/// Orders findings by file, position, and rule, so reports are stable.
+fn sort_findings(findings: &mut [Finding]) {
+    findings.sort_by(|left, right| {
         left.location
             .path
             .cmp(&right.location.path)
@@ -194,7 +211,6 @@ pub fn run_with_policy(
             .then(left.location.column.cmp(&right.location.column))
             .then(left.rule_id.cmp(right.rule_id))
     });
-    Ok(report)
 }
 
 fn is_resource_manifest(path: &Path) -> bool {

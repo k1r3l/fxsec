@@ -121,7 +121,6 @@ impl<'a> FlowVisitor<'a> {
                         self.fact(key).join(self.fact(value))
                     }
                     Field::NameKey { value, .. } | Field::NoKey(value) => self.fact(value),
-                    #[allow(unreachable_patterns)]
                     _ => ValueFact::ServerDerived,
                 })
                 .fold(ValueFact::ServerDerived, ValueFact::join),
@@ -173,7 +172,6 @@ impl<'a> FlowVisitor<'a> {
                 root.and_then(|name| self.facts.get(&name).copied())
                     .unwrap_or(ValueFact::Unknown)
             }
-            #[allow(unreachable_patterns)]
             _ => ValueFact::Unknown,
         }
     }
@@ -395,7 +393,6 @@ impl FlowVisitor<'_> {
                         Some(false) => {}
                     }
                 }
-                #[allow(unreachable_patterns)]
                 _ => {}
             }
         }
@@ -556,7 +553,6 @@ impl FlowVisitor<'_> {
                         self.facts.insert(root, aggregate.join(fact));
                     }
                 }
-                #[allow(unreachable_patterns)]
                 _ => {}
             }
         }

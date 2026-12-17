@@ -57,7 +57,6 @@ pub fn static_call_target(call: &FunctionCall) -> Option<String> {
             }
             Suffix::Call(_) => return Some(target),
             Suffix::Index(_) => return None,
-            #[allow(unreachable_patterns)]
             _ => return None,
         }
     }

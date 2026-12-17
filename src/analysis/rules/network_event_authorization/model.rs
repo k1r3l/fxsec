@@ -25,22 +25,17 @@ pub(crate) enum HandlerKind {
 }
 
 #[derive(Clone, Debug)]
-#[allow(
-    dead_code,
-    reason = "The event-flow component consumes this handler contract after reachability is established."
-)]
 pub(crate) struct HandlerParameter {
     pub name: String,
     pub trust: ParameterTrust,
 }
 
 #[derive(Clone, Debug)]
-#[allow(
-    dead_code,
-    reason = "The event-flow component consumes this handler contract after reachability is established."
-)]
 pub(crate) struct Handler {
     pub event_name: String,
+    /// Whether the handler serves a network event or a callback. The flow
+    /// does not depend on it; the model tests check it.
+    #[cfg_attr(not(test), expect(dead_code, reason = "only the model tests read it"))]
     pub kind: HandlerKind,
     pub parameters: Vec<HandlerParameter>,
     pub body: FunctionBody,
@@ -61,10 +56,6 @@ pub(crate) struct EventModel {
 }
 
 impl EventModel {
-    #[allow(
-        dead_code,
-        reason = "The event-flow component consumes reachable handlers after this reachability-only component."
-    )]
     pub(crate) fn handlers(&self) -> &[Handler] {
         &self.handlers
     }
@@ -130,7 +121,6 @@ fn build_handler_with_signature(
                 trust: parameter_trust(signature, index),
             }),
             Parameter::Ellipsis(_) => None,
-            #[allow(unreachable_patterns)]
             _ => None,
         })
         .collect();

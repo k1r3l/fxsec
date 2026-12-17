@@ -693,7 +693,6 @@ impl BuiltinResolver {
                 Suffix::Call(_) => {
                     return value.as_builtin();
                 }
-                #[allow(unreachable_patterns)]
                 _ => return None,
             }
         }
@@ -732,7 +731,6 @@ impl BuiltinResolver {
                     value = self.resolve_index_candidates(value, keys)?;
                 }
                 Suffix::Call(_) => return None,
-                #[allow(unreachable_patterns)]
                 _ => return None,
             }
         }
@@ -743,7 +741,6 @@ impl BuiltinResolver {
         match prefix {
             Prefix::Name(name) => self.resolve_name(&name.token().to_string()),
             Prefix::Expression(expression) => self.resolve_expression(expression),
-            #[allow(unreachable_patterns)]
             _ => None,
         }
     }
@@ -903,7 +900,6 @@ impl BuiltinResolver {
                 }
                 Suffix::Index(_) => return false,
                 Suffix::Call(_) => return indexed_with_unknown_key,
-                #[allow(unreachable_patterns)]
                 _ => return false,
             }
         }

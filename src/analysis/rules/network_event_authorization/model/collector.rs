@@ -972,7 +972,6 @@ fn event_call_target(
                 target.push_str(&static_key(expression)?);
             }
             Suffix::Call(_) => return Some(target),
-            #[allow(unreachable_patterns)]
             _ => return None,
         }
     }
@@ -1007,7 +1006,6 @@ fn variable_write_target(
                 target.push_str(&key);
             }
             Suffix::Call(_) => return None,
-            #[allow(unreachable_patterns)]
             _ => return None,
         }
     }

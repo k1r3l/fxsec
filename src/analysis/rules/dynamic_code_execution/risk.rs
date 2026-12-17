@@ -50,7 +50,6 @@ pub(super) fn classify(call: &FunctionCall) -> DynamicExecutionRisk {
             .map(classify_source_expression)
             .unwrap_or(DynamicExecutionRisk::UnknownSource),
         Some(FunctionArgs::TableConstructor(_)) | None => DynamicExecutionRisk::UnknownSource,
-        #[allow(unreachable_patterns)]
         Some(_) => DynamicExecutionRisk::UnknownSource,
     }
 }

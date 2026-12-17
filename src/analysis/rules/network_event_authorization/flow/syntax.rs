@@ -184,7 +184,6 @@ pub(super) fn call_or_method_target(call: &FunctionCall) -> Option<String> {
                 return Some(target);
             }
             Suffix::Index(_) => return None,
-            #[allow(unreachable_patterns)]
             _ => return None,
         }
     }
@@ -227,7 +226,6 @@ pub(super) fn policy_call_target(call: &FunctionCall) -> Option<String> {
                 target.push_str(&method.name().token().to_string());
                 return suffixes.peek().is_none().then_some(target);
             }
-            #[allow(unreachable_patterns)]
             _ => return None,
         }
     }
@@ -255,7 +253,6 @@ pub(super) fn variable_root_name(variable: &full_moon::ast::VarExpression) -> Op
     match variable.prefix() {
         Prefix::Name(name) => Some(name.token().to_string()),
         Prefix::Expression(_) => None,
-        #[allow(unreachable_patterns)]
         _ => None,
     }
 }
