@@ -1,6 +1,6 @@
 use full_moon::{
     ast::{
-        Assignment, FunctionBody, FunctionCall, FunctionDeclaration, GenericFor, If,
+        Assignment, Expression, FunctionBody, FunctionCall, FunctionDeclaration, GenericFor, If,
         LocalAssignment, LocalFunction, NumericFor, Parameter, Repeat, Return, Var, While,
     },
     node::Node,
@@ -113,7 +113,8 @@ impl Visitor for EventCollector {
         }
         if let Some(bindings) = self.pending_locals.pop() {
             for (name, binding) in bindings {
-                self.bind_current(name, binding);
+                self.bind_current(name.clone(), binding.clone());
+                self.track_module_table(&name, &binding, true);
             }
         }
     }
@@ -159,6 +160,11 @@ impl Visitor for EventCollector {
             target.push_str(&method.token().to_string());
         }
         if target.contains('.') {
+            self.record_module_function(
+                &target,
+                function.name().method_name().is_some(),
+                Some(function.body()),
+            );
             self.mark_native_field_write(&target);
         } else {
             let is_global = self.scopes.iter().all(|scope| !scope.contains_key(&target));
@@ -177,6 +183,7 @@ impl Visitor for EventCollector {
             self.pending_assignments.push(PendingAssignment {
                 bindings: Vec::new(),
                 field_writes: Vec::new(),
+                module_functions: Vec::new(),
             });
             return;
         }
@@ -206,9 +213,26 @@ impl Visitor for EventCollector {
             })
             .filter(|(target, dynamic)| *dynamic || target.contains('.'))
             .collect::<Vec<_>>();
+        let module_functions = assignment
+            .variables()
+            .iter()
+            .zip(assignment.expressions().iter())
+            .filter_map(|(variable, expression)| {
+                let Expression::Function(function) = expression else {
+                    return None;
+                };
+                let (target, false) =
+                    variable_write_target(variable, &|key| self.static_field_key(key))?
+                else {
+                    return None;
+                };
+                Some((target, function.body().clone()))
+            })
+            .collect::<Vec<_>>();
         self.pending_assignments.push(PendingAssignment {
             bindings,
             field_writes,
+            module_functions,
         });
     }
 
@@ -218,9 +242,22 @@ impl Visitor for EventCollector {
         }
         if let Some(pending) = self.pending_assignments.pop() {
             for (name, binding) in pending.bindings {
-                self.assign(name, binding);
+                self.assign(name.clone(), binding.clone());
+                self.track_module_table(&name, &binding, false);
             }
             for (target, dynamic) in pending.field_writes {
+                if dynamic {
+                    self.invalidate_module_table(
+                        target.split(['.', '[']).next().unwrap_or(&target),
+                    );
+                } else {
+                    let body = pending
+                        .module_functions
+                        .iter()
+                        .find(|(known, _)| *known == target)
+                        .map(|(_, body)| body);
+                    self.record_module_function(&target, false, body);
+                }
                 self.forget_table_entries(&target);
                 if dynamic {
                     self.mark_computed_field_write(&target);

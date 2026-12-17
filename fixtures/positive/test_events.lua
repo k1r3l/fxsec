@@ -75,6 +75,7 @@ lib = {
   callback = setmetatable({ register = function(name, fn) end, await = noop }, { __call = noop })
 }
 function SetTimeout(ms, fn) end
+function GetConvar(name, default) return default end
 function RegisterCommand(name, fn, restricted) end
 getmetatable(exports).__call = function(_, name, fn) end
 QBCore = { Functions = { CreateCallback = function(name, fn) end, TriggerClientCallback = noop } }
@@ -364,6 +365,60 @@ do
   end)
 end
 
+-- @case id=E1.28 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- A function written in a module table's constructor is followed.
+do
+  local Payouts = {
+    cash = function(target, value)
+      exports.qbx_core:AddMoney(target, 'cash', value)
+    end
+  }
+  RegisterNetEvent('sast:E1.28:constructorModule', function(amount)
+    Payouts.cash(source, amount)
+  end)
+end
+
+-- @case id=E1.29 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- A global module table, with data fields beside its functions.
+do
+  Treasury = {}
+  Treasury.rate = 1
+  function Treasury.pay(target, value)
+    exports.qbx_core:AddMoney(target, 'cash', value)
+  end
+  RegisterNetEvent('sast:E1.29:globalModule', function(amount)
+    Treasury.pay(source, amount)
+  end)
+end
+
+-- @case id=E1.30 class=1 expect=detect rule=unresolved-call severity=INFO
+-- A module table written with a computed key may hold any function, so
+-- its calls are unresolved, not followed.
+do
+  local Handlers = {}
+  function Handlers.pay(target, value) end
+  Handlers[GetConvar('sast_handler', 'pay')] = function(target, value)
+    exports.qbx_core:AddMoney(target, 'cash', value)
+  end
+  RegisterNetEvent('sast:E1.30:computedModuleWrite', function(amount)
+    Handlers.pay(source, amount)
+  end)
+end
+
+-- @case id=E1.31 class=1 expect=detect rule=unresolved-call severity=INFO
+-- A module function declared in a branch may not exist when the event runs.
+do
+  local Rewards = {}
+  if Config.rewardsEnabled then
+    function Rewards.give(target, value)
+      exports.qbx_core:AddMoney(target, 'cash', value)
+    end
+  end
+  RegisterNetEvent('sast:E1.31:branchModule', function(amount)
+    Rewards.give(source, amount)
+  end)
+end
+
 -- Class 2: client-controlled identity
 
 -- @case id=E2.01 class=2 expect=detect rule=client-identity severity=HIGH
@@ -504,6 +559,19 @@ do
       if not IsPlayerAceAllowed(src, 'sast.giveweapon') then return end
     end)
     exports.ox_inventory:AddItem(src, 'weapon_pistol', 1)
+  end)
+end
+
+-- @case id=E3.24 class=3 expect=clean rule=missing-authorization
+-- A module method that returns an ACE check guards the grant.
+do
+  local Perms = {}
+  function Perms:isAdmin(src)
+    return IsPlayerAceAllowed(src, 'sast.giveweapon')
+  end
+  RegisterNetEvent('sast:E3.24:moduleGuard', function()
+    if not Perms:isAdmin(source) then return end
+    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
   end)
 end
 
@@ -2226,7 +2294,7 @@ do
   end)
 end
 
--- @case id=G1.04 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL gap=1.2
+-- @case id=G1.04 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
 -- a helper stored in a module table field.
 do
   local Bank = {}
@@ -2238,7 +2306,7 @@ do
   end)
 end
 
--- @case id=G1.05 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL gap=1.2
+-- @case id=G1.05 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
 -- a helper declared as a method with `:`.
 do
   local Shop = {}

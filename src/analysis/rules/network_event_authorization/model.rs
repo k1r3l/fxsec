@@ -10,6 +10,7 @@ mod collector;
 mod link;
 mod registration;
 mod sources;
+pub(crate) use collector::module_local_prefix;
 use registration::HandlerSignature;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

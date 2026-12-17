@@ -873,3 +873,54 @@ fn does_not_note_server_data_or_exports_of_described_resources() {
         .is_empty()
     );
 }
+
+#[test]
+fn follows_a_global_module_table_declared_in_another_server_file() {
+    let findings = findings_for_server_files(&[
+        (
+            "server/events.lua",
+            "RegisterNetEvent('pay', function(amount)\n    Bank:deposit(source, amount)\nend)",
+        ),
+        (
+            "server/bank.lua",
+            "Bank = {}\nfunction Bank:deposit(target, value)\n    exports.qbx_core:AddMoney(target, 'bank', value)\nend",
+        ),
+    ]);
+
+    assert_eq!(
+        client_sink_findings(&findings),
+        [("fixture/server/bank.lua".to_owned(), 3)]
+    );
+}
+
+#[test]
+fn a_file_local_module_table_is_not_visible_in_another_file() {
+    let findings = findings_for_server_files(&[
+        (
+            "server/bank.lua",
+            "local Bank = {}\nfunction Bank.deposit(target, value)\n    exports.qbx_core:AddMoney(target, 'bank', value)\nend",
+        ),
+        (
+            "server/events.lua",
+            "RegisterNetEvent('pay', function(amount)\n    Bank.deposit(source, amount)\nend)",
+        ),
+    ]);
+
+    assert!(client_sink_findings(&findings).is_empty(), "{findings:?}");
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding.message.contains("[unresolved-call]")),
+        "{findings:?}"
+    );
+}
+
+#[test]
+fn a_method_is_followed_only_when_called_as_a_method() {
+    let findings = findings_for_server_files(&[(
+        "server/events.lua",
+        "local Shop = {}\nfunction Shop:pay(target, value)\n    exports.qbx_core:AddMoney(target, 'cash', value)\nend\nRegisterNetEvent('pay', function(amount)\n    Shop.pay(source, amount)\nend)",
+    )]);
+
+    assert!(client_sink_findings(&findings).is_empty(), "{findings:?}");
+}

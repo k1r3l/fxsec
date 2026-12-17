@@ -14,7 +14,9 @@ use full_moon::ast::{
 
 use crate::analysis::Finding;
 
-use super::model::{EventModel, GlobalFunction, GlobalFunctions, Handler, ParameterTrust};
+use super::model::{
+    EventModel, GlobalFunction, GlobalFunctions, Handler, ParameterTrust, module_local_prefix,
+};
 use crate::policy::{CooldownSpec, Policy};
 
 mod cooldowns;
@@ -985,7 +987,7 @@ impl<'a> FlowVisitor<'a> {
         if self.is_shadowed_root(&target) {
             return;
         }
-        let Some((helper, global)) = self.resolve_helper(&target) else {
+        let Some((helper, global)) = self.resolve_helper(&target, call) else {
             self.inspect_sink(call);
             return;
         };
@@ -1036,20 +1038,32 @@ impl<'a> FlowVisitor<'a> {
         self.active_helpers.remove(&target);
     }
 
-    /// The function a call target names: a same-file local function, or
-    /// else, for a bare name no file local hides, a global function of any
-    /// server file, which runs with the locals of its own file.
+    /// The function a call target names: a same-file local function; for
+    /// a bare name no file local hides, a global function of any server
+    /// file, which runs with the locals of its own file; or a function of a
+    /// module table, `T.f(...)` or the method `T:f(...)`, called the way it
+    /// was declared, from a file-local `T` of this file or a global `T`.
     fn resolve_helper(
         &self,
         target: &str,
+        call: &FunctionCall,
     ) -> Option<(&'a FunctionBody, Option<&'a GlobalFunction>)> {
         if let Some(helper) = self.helpers.get(target) {
             return Some((helper, None));
         }
-        if self.local_names.contains(target) {
-            return None;
-        }
-        let global = self.globals.get(target)?;
+        let global = match target.split_once('.') {
+            None if self.local_names.contains(target) => return None,
+            None => self.globals.get(target)?,
+            Some((root, field)) => {
+                let separator = if is_method_call(call) { ':' } else { '.' };
+                let prefix = if self.local_names.contains(root) {
+                    module_local_prefix(self.path, root)
+                } else {
+                    root.to_owned()
+                };
+                self.globals.get(&format!("{prefix}{separator}{field}"))?
+            }
+        };
         Some((&global.body, Some(global)))
     }
 
@@ -1142,7 +1156,7 @@ impl<'a> FlowVisitor<'a> {
         {
             return None;
         }
-        let (helper, global) = self.resolve_helper(&target)?;
+        let (helper, global) = self.resolve_helper(&target, call)?;
         let mut active_helpers = self.active_helpers.clone();
         active_helpers.insert(target);
         let mut child = self.helper_visitor(helper, global, call, active_helpers);
@@ -1222,6 +1236,14 @@ struct ReturnPoint {
 /// Identifies a call node for the duration of one handler analysis.
 fn call_key(call: &FunctionCall) -> usize {
     std::ptr::from_ref(call) as usize
+}
+
+/// Whether `call` is a method call, `receiver:name(...)`.
+fn is_method_call(call: &FunctionCall) -> bool {
+    matches!(
+        call.suffixes().last(),
+        Some(Suffix::Call(Call::MethodCall(_)))
+    )
 }
 
 fn expression_key(expression: &Expression) -> usize {

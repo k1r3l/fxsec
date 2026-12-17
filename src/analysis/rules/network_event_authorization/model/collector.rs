@@ -90,6 +90,12 @@ pub(super) struct EventCollector {
     global_functions: HashMap<String, Option<GlobalFunction>>,
     /// How many loop bodies enclose the statement being visited.
     loop_depth: usize,
+    /// Tables created with a constructor at file level, by module prefix
+    /// (see `module_prefix`), whose function fields are followed as helpers.
+    module_tables: HashSet<String>,
+    /// Module tables reassigned or written with a computed key, whose
+    /// functions are no longer known.
+    invalid_module_tables: HashSet<String>,
     invalidated_native_fields: HashSet<String>,
     execution_contexts: Vec<bool>,
     top_level_continues: bool,
@@ -115,6 +121,8 @@ pub(super) struct EventCollector {
 struct PendingAssignment {
     bindings: Vec<(String, Binding)>,
     field_writes: Vec<(String, bool)>,
+    /// Static field targets assigned a function expression.
+    module_functions: Vec<(String, FunctionBody)>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -262,12 +270,97 @@ impl EventCollector {
         }
     }
 
-    /// The global functions the collected files leave declared.
+    /// The global functions the collected files leave declared, and the
+    /// functions of module tables still known.
     pub(super) fn global_functions(&self) -> GlobalFunctions {
         self.global_functions
             .iter()
+            .filter(|(name, _)| {
+                name.rsplit_once(['.', ':'])
+                    .is_none_or(|(prefix, _)| !self.invalid_module_tables.contains(prefix))
+            })
             .filter_map(|(name, function)| Some((name.clone(), function.clone()?)))
             .collect()
+    }
+
+    /// The name under which the functions of the table `root` are kept: the
+    /// root for a global table, or the file and the root for a local one,
+    /// since a local table is visible only in its file.
+    fn module_prefix(&self, root: &str) -> String {
+        if self.scopes.iter().any(|scope| scope.contains_key(root)) {
+            module_local_prefix(&self.path, root)
+        } else {
+            root.to_owned()
+        }
+    }
+
+    /// Notes that `name` now holds `binding`: a table constructor at file
+    /// level starts a module table, and any other value, or a second table,
+    /// ends the one the name held.
+    fn track_module_table(&mut self, name: &str, binding: &Binding, declares: bool) {
+        let prefix = self.module_prefix(name);
+        let at_file_level = self.function_continues.is_empty()
+            && self.branch_path.is_empty()
+            && self.loop_depth == 0;
+        if matches!(binding, Binding::Table(_))
+            && at_file_level
+            && (declares || !self.module_tables.contains(&prefix))
+        {
+            self.module_tables.insert(prefix.clone());
+            self.invalid_module_tables.remove(&prefix);
+            let separator = format!("{prefix}.");
+            let colon = format!("{prefix}:");
+            self.global_functions
+                .retain(|key, _| !key.starts_with(&separator) && !key.starts_with(&colon));
+            if let Binding::Table(entries) = binding {
+                for (field, value) in entries {
+                    if let Binding::Function(function) = value {
+                        let body = function.body.as_ref().clone();
+                        self.record_module_function(&format!("{name}.{field}"), false, Some(&body));
+                    }
+                }
+            }
+        } else if self.module_tables.contains(&prefix) {
+            self.invalid_module_tables.insert(prefix);
+        }
+    }
+
+    /// Records the function `body` stored at `target`, `T.f`, or declared as
+    /// the method `T:f` when `method`, for a module table `T`. A function
+    /// stored where it may not run, or any other value, makes the field
+    /// unknown. Deeper paths are not followed.
+    fn record_module_function(&mut self, target: &str, method: bool, body: Option<&FunctionBody>) {
+        let Some((root, field)) = target.split_once('.') else {
+            return;
+        };
+        let prefix = self.module_prefix(root);
+        if field.contains('.') || !self.module_tables.contains(&prefix) {
+            return;
+        }
+        let key = format!("{prefix}{}{field}", if method { ':' } else { '.' });
+        let at_file_level = self.function_continues.is_empty()
+            && self.branch_path.is_empty()
+            && self.loop_depth == 0;
+        let function = body.filter(|_| at_file_level).map(|body| GlobalFunction {
+            body: body.clone(),
+            helpers: self.visible_functions(),
+            core_aliases: self.visible_core_aliases(),
+            local_names: self.local_names(),
+            path: self.path.clone(),
+        });
+        // A field is either a function or a method; the other spelling is
+        // gone once the field is written.
+        let other = format!("{prefix}{}{field}", if method { '.' } else { ':' });
+        self.global_functions.insert(other, None);
+        self.global_functions.insert(key, function);
+    }
+
+    /// Notes a write to `root[key]` with a key that is not static.
+    fn invalidate_module_table(&mut self, root: &str) {
+        let prefix = self.module_prefix(root);
+        if self.module_tables.contains(&prefix) {
+            self.invalid_module_tables.insert(prefix);
+        }
     }
 
     /// Records `function name(...) ... end` for a name with no visible local.
@@ -581,11 +674,7 @@ impl EventCollector {
             };
             entries.push((key, self.binding_for_expression(value)));
         }
-        if entries.is_empty() {
-            Binding::Unknown
-        } else {
-            Binding::Table(entries)
-        }
+        Binding::Table(entries)
     }
 
     /// The entries `for key, value in pairs(table)` visits, when `table`
@@ -1141,6 +1230,11 @@ fn event_call_target(
         }
     }
     None
+}
+
+/// The module prefix of the file-local table `root` of `path`.
+pub(crate) fn module_local_prefix(path: &std::path::Path, root: &str) -> String {
+    format!("{}\u{0}{root}", path.display())
 }
 
 fn variable_write_target(
