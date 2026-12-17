@@ -352,6 +352,7 @@ impl<'a> FlowVisitor<'a> {
         self.invalidate_purchase_name(&name);
         self.invalidate_player_views(&name);
         self.invalidate_count_local(&name);
+        self.guards.distance_locals.remove(&name);
         self.invalidate_cooldown_path(&name);
         if !self
             .local_scopes
@@ -563,6 +564,7 @@ impl<'a> FlowVisitor<'a> {
                 self.record_purchase_binding(&name, expression);
                 self.record_player_view(&name, expression);
                 self.record_count_local(&name, expression);
+                self.record_distance_local(&name, expression);
             }
             if let Some(fields) = fields.get(index) {
                 self.bind_table_fields(&name, fields);
@@ -645,6 +647,7 @@ impl<'a> FlowVisitor<'a> {
                         self.record_purchase_binding(&name, expression);
                         self.record_player_view(&name, expression);
                         self.record_count_local(&name, expression);
+                        self.record_distance_local(&name, expression);
                     }
                     if let Some(fields) = fields.get(index) {
                         self.bind_table_fields(&name, fields);
@@ -661,6 +664,7 @@ impl<'a> FlowVisitor<'a> {
                     } else if let Some(root) = variable_root_name(expression) {
                         self.record_player_view_write(&root);
                         self.invalidate_count_local(&root);
+                        self.guards.distance_locals.remove(&root);
                         let aggregate =
                             self.facts.get(&root).copied().unwrap_or(ValueFact::Unknown);
                         self.facts.insert(root, aggregate.join(fact));

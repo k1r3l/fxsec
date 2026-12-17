@@ -60,6 +60,7 @@ impl FlowVisitor<'_> {
             self.invalidate_purchase_name(&name);
             self.invalidate_player_views(&name);
             self.invalidate_count_local(&name);
+            self.guards.distance_locals.remove(&name);
             self.invalidate_cooldown_path(&name);
             if let Some(previous) = previous {
                 self.facts.insert(name, previous);
@@ -145,6 +146,7 @@ impl FlowVisitor<'_> {
         self.invalidate_cooldown_path(path);
         self.record_player_view_write(path);
         self.invalidate_count_local(path);
+        self.guards.distance_locals.remove(path);
         let root = path.split('.').next().unwrap_or(path);
         if self
             .local_scopes

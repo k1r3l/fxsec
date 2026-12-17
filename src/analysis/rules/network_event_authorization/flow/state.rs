@@ -68,6 +68,9 @@ pub(super) struct Guards {
     /// Client keys a guard condition checked against a server list, and no
     /// other client data; see `FlowVisitor::client_guard_for`.
     pub(super) listed_keys: Vec<String>,
+    /// Locals bound to the distance between the triggering player and a
+    /// server position, as `dist` after `local dist = #(coords - zone)`.
+    pub(super) distance_locals: HashSet<String>,
     /// The name bound to the triggering client's player object.
     pub(super) source_player: Option<SourcePlayer>,
     /// Names bound to a part of a server-side player object on the path
@@ -152,6 +155,11 @@ impl Guards {
                 &other.cooldown_written_table,
             ),
             client_controlled: self.client_controlled && other.client_controlled,
+            distance_locals: self
+                .distance_locals
+                .intersection(&other.distance_locals)
+                .cloned()
+                .collect(),
             listed_keys: self
                 .listed_keys
                 .iter()

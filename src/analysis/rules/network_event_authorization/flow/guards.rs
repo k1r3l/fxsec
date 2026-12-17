@@ -9,7 +9,7 @@ use super::{
     syntax::{
         bound_rejection, call_or_method_arguments, call_or_method_target, collect_or_terms,
         comparison_proves_not_greater, condition_proves, is_type_rejection, static_field_path,
-        without_parentheses,
+        variable_root_name, without_parentheses,
     },
 };
 
@@ -160,6 +160,16 @@ impl FlowVisitor<'_> {
     }
 
     pub(super) fn has_server_distance(&self, expression: &Expression) -> bool {
+        match without_parentheses(expression) {
+            Expression::FunctionCall(call) => return self.is_native_distance_call(call),
+            Expression::Var(Var::Name(name)) => {
+                return self
+                    .guards
+                    .distance_locals
+                    .contains(&name.token().to_string());
+            }
+            _ => {}
+        }
         let Expression::UnaryOperator {
             unop: UnOp::Hash(_),
             expression,
@@ -185,6 +195,78 @@ impl FlowVisitor<'_> {
                     | ValueFact::ServerConfigured
                     | ValueFact::ServerCoordinates
             )
+    }
+
+    /// Remembers a local bound to a distance `has_server_distance` accepts.
+    pub(super) fn record_distance_local(&mut self, name: &str, expression: &Expression) {
+        if self.has_server_distance(expression) {
+            self.guards.distance_locals.insert(name.to_owned());
+        } else {
+            self.guards.distance_locals.remove(name);
+        }
+    }
+
+    /// `Vdist`, `Vdist2` or `GetDistanceBetweenCoords` between the
+    /// components of the triggering player's position, as in
+    /// `coords.x, coords.y, coords.z`, and three server values. `Vdist2`
+    /// returns the squared distance, which a comparison bounds just as well.
+    fn is_native_distance_call(&self, call: &full_moon::ast::FunctionCall) -> bool {
+        let Some(target) = call_or_method_target(call) else {
+            return false;
+        };
+        if !matches!(
+            target.as_str(),
+            "Vdist" | "Vdist2" | "GetDistanceBetweenCoords"
+        ) || self.is_shadowed_root(&target)
+            || self.is_rebound_target(&target)
+        {
+            return false;
+        }
+        let arguments = call_or_method_arguments(call);
+        let (Some(first), Some(second)) = (arguments.get(0..3), arguments.get(3..6)) else {
+            return false;
+        };
+        let server_point = |point: &[&Expression]| {
+            point.iter().all(|component| {
+                matches!(
+                    self.fact(component),
+                    ValueFact::ServerDerived
+                        | ValueFact::ServerConfigured
+                        | ValueFact::ServerCoordinates
+                )
+            })
+        };
+        let player_first = self.is_player_position_components(first);
+        let player_second = self.is_player_position_components(second);
+        (player_first && !player_second && server_point(second))
+            || (player_second && !player_first && server_point(first))
+    }
+
+    /// Whether three arguments are `name.x, name.y, name.z` of one name
+    /// bound to the triggering player's position.
+    fn is_player_position_components(&self, components: &[&Expression]) -> bool {
+        let mut roots = components
+            .iter()
+            .zip(["x", "y", "z"])
+            .map(|(component, axis)| {
+                let Expression::Var(Var::Expression(variable)) = without_parentheses(component)
+                else {
+                    return None;
+                };
+                let mut suffixes = variable.suffixes();
+                let (Some(Suffix::Index(Index::Dot { name, .. })), None) =
+                    (suffixes.next(), suffixes.next())
+                else {
+                    return None;
+                };
+                let root = variable_root_name(variable)?;
+                (name.token().to_string() == axis).then_some(root)
+            });
+        let Some(Some(root)) = roots.next() else {
+            return false;
+        };
+        roots.all(|other| other.as_deref() == Some(root.as_str()))
+            && self.facts.get(&root) == Some(&ValueFact::ServerCoordinates)
     }
 
     pub(super) fn is_server_coordinate_value(&self, expression: &Expression) -> bool {

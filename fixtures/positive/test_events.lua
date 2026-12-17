@@ -38,6 +38,8 @@ function vector3(x, y, z)
   return setmetatable({ x = x, y = y, z = z }, Vector)
 end
 function GetEntityCoords(ent) return vector3(0, 0, 0) end
+function Vdist(x1, y1, z1, x2, y2, z2) return 0 end
+function GetDistanceBetweenCoords(x1, y1, z1, x2, y2, z2, useZ) return 0 end
 
 Config = {
   prices = { burger = 10 },
@@ -860,6 +862,75 @@ do
     if (cd[source] or 0) > GetGameTimer() then return end
     cd[source] = GetGameTimer() + 30000
     if not isFarFromZone(source) then return end
+    exports.qbx_core:AddMoney(source, 'cash', Config.reward, 'delivery')
+  end)
+end
+
+-- @case id=E4.25 class=4 expect=clean rule=unguarded-reward
+-- Vdist between the player's position and a configured point bounds the distance.
+do
+  local cd = {}
+  RegisterNetEvent('sast:E4.25:deliveryVdist', function()
+    if (cd[source] or 0) > GetGameTimer() then return end
+    cd[source] = GetGameTimer() + 30000
+    local coords = GetEntityCoords(GetPlayerPed(source))
+    local zone = Config.zone
+    if Vdist(coords.x, coords.y, coords.z, zone.x, zone.y, zone.z) > 5.0 then return end
+    exports.qbx_core:AddMoney(source, 'cash', Config.reward, 'delivery')
+  end)
+end
+
+-- @case id=E4.26 class=4 expect=clean rule=unguarded-reward
+-- GetDistanceBetweenCoords with the configured point first.
+do
+  local cd = {}
+  RegisterNetEvent('sast:E4.26:deliveryDistanceBetween', function()
+    if (cd[source] or 0) > GetGameTimer() then return end
+    cd[source] = GetGameTimer() + 30000
+    local coords = GetEntityCoords(GetPlayerPed(source))
+    local distance = GetDistanceBetweenCoords(Config.zone.x, Config.zone.y, Config.zone.z, coords.x, coords.y, coords.z, true)
+    if distance < 5.0 then
+      exports.qbx_core:AddMoney(source, 'cash', Config.reward, 'delivery')
+    end
+  end)
+end
+
+-- @case id=E4.27 class=4 expect=detect rule=guard-on-client-data severity=HIGH
+-- Vdist to a point the client sends proves nothing.
+do
+  local cd = {}
+  RegisterNetEvent('sast:E4.27:deliveryVdistClient', function(target)
+    if (cd[source] or 0) > GetGameTimer() then return end
+    cd[source] = GetGameTimer() + 30000
+    local coords = GetEntityCoords(GetPlayerPed(source))
+    if Vdist(coords.x, coords.y, coords.z, target.x, target.y, target.z) > 5.0 then return end
+    exports.qbx_core:AddMoney(source, 'cash', Config.reward, 'delivery')
+  end)
+end
+
+-- @case id=E4.28 class=4 expect=clean rule=unguarded-reward
+-- The distance is kept in a local before the check.
+do
+  local cd = {}
+  RegisterNetEvent('sast:E4.28:deliveryDistanceLocal', function()
+    if (cd[source] or 0) > GetGameTimer() then return end
+    cd[source] = GetGameTimer() + 30000
+    local dist = #(GetEntityCoords(GetPlayerPed(source)) - Config.zone)
+    if dist > 5 then return end
+    exports.qbx_core:AddMoney(source, 'cash', Config.reward, 'delivery')
+  end)
+end
+
+-- @case id=E4.29 class=4 expect=detect rule=unguarded-reward severity=MEDIUM
+-- A distance local reassigned before the check no longer holds a distance.
+do
+  local cd = {}
+  RegisterNetEvent('sast:E4.29:deliveryDistanceReassigned', function()
+    if (cd[source] or 0) > GetGameTimer() then return end
+    cd[source] = GetGameTimer() + 30000
+    local dist = #(GetEntityCoords(GetPlayerPed(source)) - Config.zone)
+    dist = 0
+    if dist > 5 then return end
     exports.qbx_core:AddMoney(source, 'cash', Config.reward, 'delivery')
   end)
 end
