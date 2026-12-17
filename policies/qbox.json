@@ -24,7 +24,13 @@
         { "method": "Functions.RemoveItem", "kind": "inventory_remove", "arguments": { "item": 1, "amount": 2 }, "verifies_sale_removal": true }
       ],
       "inventory_checks": [
-        { "method": "Functions.HasItem", "arguments": { "item": 1, "amount": 2 } }
+        { "method": "Functions.HasItem", "arguments": { "item": 1, "amount": 2 } },
+        {
+          "method": "Functions.HasItem",
+          "arguments": { "item": 1, "amount": 2 },
+          "item_lists": true,
+          "lookups": ["exports.qbx_core.GetPlayer", "exports.qbx_core.GetPlayerByCitizenId"]
+        }
       ]
     }
   ]

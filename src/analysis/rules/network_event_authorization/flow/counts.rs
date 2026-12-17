@@ -61,7 +61,16 @@ impl FlowVisitor<'_> {
     /// Whether a configured method contract applies to the triggering
     /// client's player object.
     fn player_contract_applies(&self, receiver: &str) -> bool {
-        self.is_player_receiver(receiver) && self.guards.shop_player.as_deref() == Some(receiver)
+        self.is_player_receiver(receiver) && self.guards.source_player() == Some(receiver)
+    }
+
+    /// The player lookup that returned the triggering client's player
+    /// object, which selects the method contracts scoped to it.
+    fn source_player_lookup(&self) -> Option<&str> {
+        self.guards
+            .shop_player
+            .as_ref()
+            .map(|player| player.lookup.as_str())
     }
 
     /// The item key of an expression that reads how many units of a
@@ -134,14 +143,14 @@ impl FlowVisitor<'_> {
         listed_items(call.arguments.get(spec.arguments.item())?)
     }
 
-    /// The item key and proven least count of an expression that is true
-    /// only when the triggering client holds a server-fixed item, through a
+    /// The item keys and proven least counts of an expression that is true
+    /// only when the triggering client holds server-fixed items, through a
     /// configured check contract or a name bound to such a check.
-    fn check_read(&self, expression: &Expression) -> Option<(String, f64)> {
+    fn check_read(&self, expression: &Expression) -> Option<Vec<(String, f64)>> {
         let expression = without_parentheses(expression);
         if let Some(local) = self.count_local(expression) {
             return match local {
-                CountLocal::Holds(item, bound) => Some((item.clone(), *bound)),
+                CountLocal::Holds(items) => Some(items.clone()),
                 CountLocal::Count(_) => None,
             };
         }
@@ -150,32 +159,80 @@ impl FlowVisitor<'_> {
             return None;
         }
         let target = self.canonical_target(call.target.clone());
-        let arguments = if let Some(spec) = self.policy.inventory_check(&target) {
+        let spec = if let Some(spec) = self.policy.inventory_check(&target) {
             if !self.source_contract_applies(&call, spec.arguments.recipient()) {
                 return None;
             }
-            spec.arguments
+            spec
         } else {
-            let (receiver, spec) = self.policy.inventory_check_method(&target)?;
+            let (receiver, spec) = self
+                .policy
+                .inventory_check_method(&target, self.source_player_lookup())?;
             if !self.player_contract_applies(receiver) {
                 return None;
             }
-            spec.arguments
+            spec
         };
-        let item = self.fixed_item_key(call.arguments.get(arguments.item())?)?;
         // An absent amount requires one unit; a present one must be a
         // static positive number, since some checks accept any inventory
         // for a zero or negative amount.
-        let bound = match arguments
+        let amount = match spec
+            .arguments
             .amount()
             .and_then(|index| call.arguments.get(index))
         {
-            None => 1.0,
-            Some(amount) => {
-                static_number(amount).filter(|amount| amount.is_finite() && *amount >= 1.0)?
-            }
+            None => None,
+            Some(amount) => Some(positive_count(amount)?),
         };
-        Some((item, bound))
+        let item = call.arguments.get(spec.arguments.item())?;
+        if let Some(item) = self.fixed_item_key(item) {
+            return Some(vec![(item, amount.unwrap_or(1.0))]);
+        }
+        if spec.item_lists {
+            return self.checked_item_table(item, amount);
+        }
+        None
+    }
+
+    /// The item keys and required counts of a table of items that a check
+    /// with `item_lists` verifies name by name: a list of fixed items, each
+    /// needing `amount` units or one, or a map from item name to a static
+    /// count, which a present `amount` replaces. A table with no items, a
+    /// repeated item, or any other field proves nothing.
+    fn checked_item_table(
+        &self,
+        table: &Expression,
+        amount: Option<f64>,
+    ) -> Option<Vec<(String, f64)>> {
+        let Expression::TableConstructor(table) = without_parentheses(table) else {
+            return None;
+        };
+        let mut items: Vec<(String, f64)> = Vec::new();
+        for field in table.fields() {
+            let (item, bound) = match field {
+                Field::NoKey(value) => (self.fixed_item_key(value)?, amount.unwrap_or(1.0)),
+                Field::NameKey { key, value, .. } => (
+                    format!("'{}", key.token()),
+                    amount.or_else(|| positive_count(value))?,
+                ),
+                Field::ExpressionKey { key, value, .. } => (
+                    format!("'{}", constant_string(key)?),
+                    amount.or_else(|| positive_count(value))?,
+                ),
+                _ => return None,
+            };
+            if items.iter().any(|(known, _)| known == &item) {
+                return None;
+            }
+            items.push((item, bound));
+        }
+        // A mixed table is neither a list nor a map.
+        let keyed = table
+            .fields()
+            .iter()
+            .filter(|field| !matches!(field, Field::NoKey(_)))
+            .count();
+        (!items.is_empty() && (keyed == 0 || keyed == items.len())).then_some(items)
     }
 
     /// The least count of an item that an atom comparing a count read with
@@ -223,11 +280,16 @@ impl FlowVisitor<'_> {
         (bound >= 1.0).then_some((item, bound))
     }
 
-    /// The least count of an item that an atom proves when it evaluates to
+    /// The least counts of items that an atom proves when it evaluates to
     /// `truth`: a count comparison, or a true item check.
-    fn atom_lower_bound(&self, atom: &Expression, truth: bool) -> Option<(String, f64)> {
-        self.count_lower_bound(atom, truth)
-            .or_else(|| truth.then(|| self.check_read(atom)).flatten())
+    fn atom_lower_bounds(&self, atom: &Expression, truth: bool) -> Vec<(String, f64)> {
+        if let Some(bound) = self.count_lower_bound(atom, truth) {
+            return vec![bound];
+        }
+        if truth {
+            return self.check_read(atom).unwrap_or_default();
+        }
+        Vec::new()
     }
 
     /// Records the item counts that `condition` proves on the path where it
@@ -237,12 +299,15 @@ impl FlowVisitor<'_> {
         collect_atoms(condition, &mut atoms);
         for atom in atoms {
             for truth in [true, false] {
-                let Some((item, bound)) = self.atom_lower_bound(atom, truth) else {
+                let bounds = self.atom_lower_bounds(atom, truth);
+                if bounds.is_empty()
+                    || !condition_proves(condition, desired_truth, &|candidate, candidate_truth| {
+                        std::ptr::eq(candidate, atom) && candidate_truth == truth
+                    })
+                {
                     continue;
-                };
-                if condition_proves(condition, desired_truth, &|candidate, candidate_truth| {
-                    std::ptr::eq(candidate, atom) && candidate_truth == truth
-                }) {
+                }
+                for (item, bound) in bounds {
                     let known = self.guards.counted_items.entry(item).or_insert(0.0);
                     *known = known.max(bound);
                 }
@@ -257,10 +322,10 @@ impl FlowVisitor<'_> {
             self.guards
                 .count_locals
                 .insert(name.to_owned(), CountLocal::Count(item));
-        } else if let Some((item, bound)) = self.check_read(expression) {
+        } else if let Some(items) = self.check_read(expression) {
             self.guards
                 .count_locals
-                .insert(name.to_owned(), CountLocal::Holds(item, bound));
+                .insert(name.to_owned(), CountLocal::Holds(items));
         } else if let Some(items) = self.count_table_read(expression) {
             for item in items {
                 self.guards.count_locals.insert(
@@ -292,7 +357,8 @@ impl FlowVisitor<'_> {
             return;
         };
         self.guards.count_locals.retain(|_, local| match local {
-            CountLocal::Count(counted) | CountLocal::Holds(counted, _) => counted != &item,
+            CountLocal::Count(counted) => counted != &item,
+            CountLocal::Holds(items) => items.iter().all(|(counted, _)| counted != &item),
         });
         let Some(bound) = self.guards.counted_items.remove(&item) else {
             return;
@@ -304,6 +370,11 @@ impl FlowVisitor<'_> {
             self.guards.paid_fixed_item = true;
         }
     }
+}
+
+/// A static count of at least one unit.
+fn positive_count(expression: &Expression) -> Option<f64> {
+    static_number(expression).filter(|count| count.is_finite() && *count >= 1.0)
 }
 
 /// The static path of a name or a value read below it through fixed keys,

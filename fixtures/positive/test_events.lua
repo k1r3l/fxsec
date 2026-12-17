@@ -1529,5 +1529,65 @@ do
   end)
 end
 
+-- @case id=E10.66 class=10 expect=clean rule=unguarded-reward strict=yes
+-- A Qbox player object checks each listed item by name, so the list proves
+-- one unit of each item before the unchecked removals.
+do
+  RegisterNetEvent('sast:E10.66:qbxHasItemList', function()
+    local player = exports.qbx_core:GetPlayer(source)
+    if not player.Functions.HasItem({ 'iron', 'wood' }) then return end
+    exports.ox_inventory:RemoveItem(source, 'iron', 1)
+    exports.ox_inventory:RemoveItem(source, 'wood', 1)
+    player.Functions.AddItem('lockpick', 1)
+  end)
+end
+
+-- @case id=E10.67 class=10 expect=clean rule=unguarded-reward strict=yes
+-- A Qbox check with a map of required counts, kept in a local.
+do
+  RegisterNetEvent('sast:E10.67:qbxHasItemMap', function()
+    local player = exports.qbx_core:GetPlayer(source)
+    local hasParts = player.Functions.HasItem({ iron = 2, ['wood'] = 1 })
+    if not hasParts then return end
+    exports.ox_inventory:RemoveItem(source, 'iron', 2)
+    exports.ox_inventory:RemoveItem(source, 'wood', 1)
+    player.Functions.AddItem('lockpick', 1)
+  end)
+end
+
+-- @case id=E10.68 class=10 expect=detect rule=unguarded-reward severity=MEDIUM
+-- The same method on a QBCore player counts matching slots for a table, so
+-- two iron slots pass the check without any wood.
+do
+  RegisterNetEvent('sast:E10.68:qbHasItemList', function()
+    local player = QBCore.Functions.GetPlayer(source)
+    if not player.Functions.HasItem({ 'iron', 'wood' }, 1) then return end
+    exports['qb-inventory']:RemoveItem(source, 'wood', 1)
+    player.Functions.AddItem('lockpick', 1)
+  end)
+end
+
+-- @case id=E10.69 class=10 expect=detect rule=unguarded-reward severity=MEDIUM
+-- A map of required counts proves two iron, not the three that are removed.
+do
+  RegisterNetEvent('sast:E10.69:qbxHasItemShortMap', function()
+    local player = exports.qbx_core:GetPlayer(source)
+    if not player.Functions.HasItem({ iron = 2, wood = 1 }) then return end
+    exports.ox_inventory:RemoveItem(source, 'iron', 3)
+    player.Functions.AddItem('lockpick', 1)
+  end)
+end
+
+-- @case id=E10.70 class=10 expect=detect rule=unguarded-reward severity=MEDIUM
+-- An amount of zero overrides the listed counts and passes for any inventory.
+do
+  RegisterNetEvent('sast:E10.70:qbxHasItemZero', function()
+    local player = exports.qbx_core:GetPlayer(source)
+    if not player.Functions.HasItem({ iron = 2 }, 0) then return end
+    exports.ox_inventory:RemoveItem(source, 'iron', 2)
+    player.Functions.AddItem('lockpick', 1)
+  end)
+end
+
 -- Summary when loading the corpus outside FiveM.
 print(("loaded OK: %d net events registered"):format(#registered))

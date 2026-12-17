@@ -198,7 +198,7 @@ impl FlowVisitor<'_> {
     pub(super) fn recipient_is_source(&self, recipient: &Recipient) -> bool {
         match recipient {
             Recipient::Argument(expression) => self.fact(expression) == ValueFact::TrustedSource,
-            Recipient::Receiver(name) => self.guards.shop_player.as_deref() == Some(name.as_str()),
+            Recipient::Receiver(name) => self.guards.source_player() == Some(name.as_str()),
             Recipient::Unspecified => false,
         }
     }

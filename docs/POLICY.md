@@ -248,7 +248,17 @@ exports['qb-inventory']:AddItem(source, 'lockpick', 1)
 
 `target` and `method` work as in `inventory_counts`. `amount` is the position of the required amount. When the call omits it, the check proves one unit; when present, it must be a static number of at least 1, because some implementations accept any inventory for a zero or negative amount. The check may also be bound to a local, as in `local hasIron = ...HasItem(...)` followed by `if not hasIron then return end`.
 
-Only a single item name is modeled. A table of items is not accepted, because qb-inventory counts matching inventory slots rather than distinct names, so two slots of iron pass a check for `{ 'iron', 'wood' }`. The bundled profiles declare `exports['qb-inventory']:HasItem`, QBCore `QBCore.Functions.HasItem` and `exports['qb-core']:HasItem`, and `Player.Functions.HasItem` for QBCore and Qbox.
+By default only a single item name is modeled. A table of items is not accepted, because qb-inventory counts matching inventory slots rather than distinct names, so two slots of iron pass a check for `{ 'iron', 'wood' }`.
+
+`item_lists: true` declares a check that verifies a table of items name by name. The item argument may then be a list of fixed item names, each needing `amount` units (one when the amount is omitted), or a map from item name to a static required count of at least 1, as in `{ iron = 2, ['wood'] = 1 }`; a present `amount` replaces every count of a map. A true check proves each listed count. A table that is empty, repeats an item, mixes listed and keyed fields, or holds a value that is not fixed proves nothing.
+
+`lookups` limits a `method` contract to player objects returned by the listed `player_lookups`, which must be declared. This lets two frameworks declare different contracts for the same method name. For a player returned by one of those lookups, a scoped contract takes precedence over an unscoped contract for the same method; a scoped contract does not apply to other players. Contracts for the same method conflict when their scopes overlap and they differ. A `target` contract cannot have `lookups`.
+
+```json
+{ "method": "Functions.HasItem", "arguments": { "item": 1, "amount": 2 }, "item_lists": true, "lookups": ["exports.qbx_core.GetPlayer"] }
+```
+
+The bundled profiles declare `exports['qb-inventory']:HasItem`, QBCore `QBCore.Functions.HasItem` and `exports['qb-core']:HasItem`, and `Player.Functions.HasItem` for QBCore and Qbox. Only the Qbox contract has `item_lists`, and only for players returned by `exports.qbx_core:GetPlayer` or `GetPlayerByCitizenId`. Qbox checks each name with `GetItemCount`. A player returned by `QBCore.Functions.GetPlayer` keeps the single-item contract, because the same code can run on qb-core.
 
 ### SQL Queries
 

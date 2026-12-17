@@ -61,7 +61,8 @@ pub(super) struct Guards {
     pub(super) cooldown_table: Option<String>,
     pub(super) cooldown_written_table: Option<String>,
     pub(super) client_controlled: bool,
-    pub(super) shop_player: Option<String>,
+    /// The name bound to the triggering client's player object.
+    pub(super) shop_player: Option<SourcePlayer>,
     pub(super) catalog_price: Option<(String, String)>,
     pub(super) validated_price: Option<(String, String)>,
     pub(super) paid_item: Option<String>,
@@ -79,14 +80,22 @@ pub(super) struct Guards {
     pub(super) count_locals: HashMap<String, CountLocal>,
 }
 
+/// A name bound to the triggering client's player object, and the player
+/// lookup that returned it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct SourcePlayer {
+    pub(super) name: String,
+    pub(super) lookup: String,
+}
+
 /// What a name bound to an inventory read holds.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum CountLocal {
     /// How many units of the item with this key the client holds.
     Count(String),
-    /// A value that is true only when the client holds at least this many
-    /// units of the item with this key.
-    Holds(String, f64),
+    /// A value that is true only when the client holds at least the given
+    /// number of units of every item with these keys.
+    Holds(Vec<(String, f64)>),
 }
 
 /// A value read from a player object: the player's name and the accessor
@@ -98,6 +107,11 @@ pub(super) struct PlayerView {
 }
 
 impl Guards {
+    /// The name bound to the triggering client's player object.
+    pub(super) fn source_player(&self) -> Option<&str> {
+        self.shop_player.as_ref().map(|player| player.name.as_str())
+    }
+
     pub(super) fn reward_is_protected(&self) -> bool {
         self.ace_privilege
             || ((self.authorization || self.distance)

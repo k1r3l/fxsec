@@ -6,7 +6,6 @@ This file tracks known gaps and planned work. FXSEC004 is a bounded analysis; th
 
 ### Framework coverage
 
-- **Item checks of several items.** `HasItem` with a table of items is not accepted as payment, because qb-inventory counts matching slots rather than distinct names. Qbox's `Player.Functions.HasItem` checks each name correctly, but it shares the `Functions.HasItem` contract with QBCore. Supporting it would need contracts that differ per framework for the same method.
 - **SQL transactions.** `MySQL.transaction` is not a SQL sink, because its argument mixes query text with parameter values. Modeling it requires reading the query fields of the transaction table separately.
 
 ### Analysis model

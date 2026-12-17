@@ -292,9 +292,19 @@ impl CountArguments {
 /// A call that returns a true value only when a player holds at least
 /// `amount` units of an item, or one unit when the amount argument is
 /// absent, such as `exports['qb-inventory']:HasItem(source, 'iron', 2)`.
-/// Only a single item name is modeled: qb-inventory counts matching slots,
-/// not names, for a table of items. `target` and `method` work as in
-/// [`InventoryCountSpec`].
+/// `target` and `method` work as in [`InventoryCountSpec`].
+///
+/// Without `item_lists`, only a single item name is modeled: qb-inventory
+/// counts matching slots, not names, for a table of items. With
+/// `item_lists`, the item argument may also be a table that the check
+/// verifies name by name: a list of names, each needing `amount` units, or
+/// a map from name to its required count, whose counts a present `amount`
+/// replaces, as in Qbox `Player.Functions.HasItem({ iron = 2 })`.
+///
+/// `lookups` limits a method contract to player objects returned by the
+/// listed player lookups, so two frameworks that share a method name can
+/// declare different contracts for it. A contract with `lookups` takes
+/// precedence over one without for those players.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct InventoryCheckSpec {
@@ -303,6 +313,10 @@ pub struct InventoryCheckSpec {
     #[serde(default)]
     pub method: Option<String>,
     pub arguments: CheckArguments,
+    #[serde(default)]
+    pub item_lists: bool,
+    #[serde(default)]
+    pub lookups: Vec<String>,
 }
 
 impl InventoryCheckSpec {
@@ -819,7 +833,9 @@ impl Policy {
             for check in framework.inventory_checks {
                 let location_is_valid = match (&check.target, &check.method) {
                     (Some(target), None) => {
-                        valid_target(target) && check.arguments.recipient.is_some()
+                        valid_target(target)
+                            && check.arguments.recipient.is_some()
+                            && check.lookups.is_empty()
                     }
                     (None, Some(method)) => {
                         valid_method(method) && check.arguments.recipient.is_none()
@@ -833,13 +849,27 @@ impl Policy {
                 if !location_is_valid
                     || !positions.iter().all(|position| range.contains(position))
                     || positions.iter().collect::<HashSet<_>>().len() != positions.len()
+                    || !check.lookups.iter().all(|lookup| valid_target(lookup))
+                    || check.lookups.iter().collect::<HashSet<_>>().len() != check.lookups.len()
                 {
                     bail!("invalid inventory check contract `{}`", check.key());
                 }
-                if let Some(previous) = inventory_checks
-                    .iter()
-                    .find(|known| known.target == check.target && known.method == check.method)
-                {
+                // Contracts for the same location coexist when they apply to
+                // different players: one without `lookups`, and scoped ones
+                // whose lookups do not overlap.
+                let same_players = |known: &InventoryCheckSpec| {
+                    known.lookups.is_empty() == check.lookups.is_empty()
+                        && (known.lookups.is_empty()
+                            || known
+                                .lookups
+                                .iter()
+                                .any(|lookup| check.lookups.contains(lookup)))
+                };
+                if let Some(previous) = inventory_checks.iter().find(|known| {
+                    known.target == check.target
+                        && known.method == check.method
+                        && same_players(known)
+                }) {
                     if previous != &check {
                         bail!("conflicting inventory check contract `{}`", check.key());
                     }
@@ -847,6 +877,13 @@ impl Policy {
                     inventory_checks.push(check);
                 }
             }
+        }
+        if let Some(lookup) = inventory_checks
+            .iter()
+            .flat_map(|check| &check.lookups)
+            .find(|lookup| !player_lookups.contains(lookup))
+        {
+            bail!("inventory check lookup `{lookup}` is not a declared player lookup");
         }
         if let Some(field) = player_group_fields
             .iter()
@@ -944,19 +981,27 @@ impl Policy {
             .find(|known| known.target.as_deref() == Some(target))
     }
     /// Resolves a `receiver.method` check call on a player object, like
-    /// `player_method`.
+    /// `player_method`, for a player returned by `lookup`. Among methods of
+    /// the same length, a contract scoped to `lookup` wins over an unscoped
+    /// one; a contract scoped to other lookups does not apply.
     pub fn inventory_check_method<'t>(
         &self,
         target: &'t str,
+        lookup: Option<&str>,
     ) -> Option<(&'t str, &InventoryCheckSpec)> {
         self.inventory_checks
             .iter()
+            .filter(|known| {
+                known.lookups.is_empty()
+                    || lookup
+                        .is_some_and(|lookup| known.lookups.iter().any(|known| known == lookup))
+            })
             .filter_map(|known| {
                 let method = known.method.as_deref()?;
                 let receiver = target.strip_suffix(method)?.strip_suffix('.')?;
                 (!receiver.is_empty()).then_some((receiver, known))
             })
-            .max_by_key(|(_, known)| known.key().len())
+            .max_by_key(|(_, known)| (known.key().len(), !known.lookups.is_empty()))
     }
     pub fn sql_query(&self, target: &str) -> Option<&SqlQuerySpec> {
         self.sql_queries.iter().find(|known| known.target == target)
@@ -1258,7 +1303,9 @@ mod tests {
     fn validates_inventory_check_contracts() {
         let policy = Policy::parse(r#"{"version":2,"frameworks":[{"id":"x","inventory_checks":[{"target":"Bag.Has","arguments":{"recipient":1,"item":2,"amount":3}},{"method":"bag.has","arguments":{"item":1}}]}]}"#).unwrap();
         assert!(policy.inventory_check("Bag.Has").is_some());
-        let (receiver, spec) = policy.inventory_check_method("player.bag.has").unwrap();
+        let (receiver, spec) = policy
+            .inventory_check_method("player.bag.has", None)
+            .unwrap();
         assert_eq!(receiver, "player");
         assert_eq!(spec.arguments.amount(), None);
         assert!(
@@ -1275,6 +1322,57 @@ mod tests {
             r#"{"version":2,"frameworks":[{"id":"x","inventory_checks":[{"target":"exports.qb-inventory.HasItem","arguments":{"recipient":2,"item":1}}]}]}"#,
             r#"{"version":2,"frameworks":[{"id":"x","inventory_counts":[{"target":"Bag.Count","arguments":{"recipient":1,"item":2}}],"inventory_checks":[{"target":"Bag.Count","arguments":{"recipient":1,"item":2}}]}]}"#,
             r#"{"version":2,"frameworks":[{"id":"x","inventory_counts":[{"method":"get","arguments":{"item":1},"field":"count","item_lists":true}]}]}"#,
+        ] {
+            assert!(Policy::parse(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn scopes_inventory_check_methods_to_player_lookups() {
+        let policy = Policy::parse(r#"{"version":2,"frameworks":[
+            {"id":"a","player_lookups":["A.Get"],"inventory_checks":[{"method":"Functions.Has","arguments":{"item":1,"amount":2}}]},
+            {"id":"b","player_lookups":["B.Get"],"inventory_checks":[{"method":"Functions.Has","arguments":{"item":1,"amount":2},"item_lists":true,"lookups":["B.Get"]}]}
+        ]}"#).unwrap();
+        let scoped = |lookup| {
+            policy
+                .inventory_check_method("player.Functions.Has", lookup)
+                .map(|(_, spec)| spec.item_lists)
+        };
+        assert_eq!(scoped(Some("B.Get")), Some(true));
+        assert_eq!(scoped(Some("A.Get")), Some(false));
+        assert_eq!(scoped(None), Some(false));
+
+        let only_scoped = Policy::parse(r#"{"version":2,"frameworks":[{"id":"b","player_lookups":["B.Get"],"inventory_checks":[{"method":"Functions.Has","arguments":{"item":1},"lookups":["B.Get"]}]}]}"#).unwrap();
+        assert!(
+            only_scoped
+                .inventory_check_method("player.Functions.Has", Some("A.Get"))
+                .is_none()
+        );
+        assert!(
+            Policy::default()
+                .inventory_check_method(
+                    "player.Functions.HasItem",
+                    Some("exports.qbx_core.GetPlayer")
+                )
+                .is_some_and(|(_, spec)| spec.item_lists)
+        );
+        assert!(
+            Policy::default()
+                .inventory_check_method(
+                    "player.Functions.HasItem",
+                    Some("QBCore.Functions.GetPlayer")
+                )
+                .is_some_and(|(_, spec)| !spec.item_lists)
+        );
+
+        for invalid in [
+            // A scope must name a declared player lookup.
+            r#"{"version":2,"frameworks":[{"id":"x","inventory_checks":[{"method":"has","arguments":{"item":1},"lookups":["X.Get"]}]}]}"#,
+            // Function targets cannot be scoped.
+            r#"{"version":2,"frameworks":[{"id":"x","player_lookups":["X.Get"],"inventory_checks":[{"target":"Bag.Has","arguments":{"recipient":1,"item":2},"lookups":["X.Get"]}]}]}"#,
+            r#"{"version":2,"frameworks":[{"id":"x","player_lookups":["X.Get"],"inventory_checks":[{"method":"has","arguments":{"item":1},"lookups":["X.Get","X.Get"]}]}]}"#,
+            // Overlapping scopes with different contracts conflict.
+            r#"{"version":2,"frameworks":[{"id":"x","player_lookups":["X.Get","Y.Get"],"inventory_checks":[{"method":"has","arguments":{"item":1},"lookups":["X.Get"]},{"method":"has","arguments":{"item":1},"item_lists":true,"lookups":["X.Get","Y.Get"]}]}]}"#,
         ] {
             assert!(Policy::parse(invalid).is_err(), "{invalid}");
         }

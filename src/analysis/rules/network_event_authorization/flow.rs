@@ -18,7 +18,7 @@ mod guards;
 mod sinks;
 mod state;
 mod syntax;
-use state::{Guards, ValueFact, join_branch_facts};
+use state::{Guards, SourcePlayer, ValueFact, join_branch_facts};
 use syntax::{
     block_returns, call_arguments, call_target, numeric_for_runs, static_field_path, static_number,
     static_truth, variable_root_name,
@@ -272,7 +272,7 @@ impl<'a> FlowVisitor<'a> {
     }
 
     fn invalidate_purchase_name(&mut self, name: &str) {
-        if self.guards.shop_player.as_deref() == Some(name) {
+        if self.guards.source_player() == Some(name) {
             self.guards.shop_player = None;
         }
         if self
@@ -614,15 +614,18 @@ impl FlowVisitor<'_> {
 
     fn record_purchase_binding(&mut self, name: &str, expression: &Expression) {
         if let Expression::FunctionCall(call) = expression
-            && call_target(call)
+            && let Some(lookup) = call_target(call)
                 .map(|target| self.canonical_target(target))
-                .is_some_and(|target| self.policy.is_player_lookup(&target))
+                .filter(|target| self.policy.is_player_lookup(target))
             && self.call_result_fact(call) == ValueFact::ServerPlayer
             && call_arguments(call)
                 .first()
                 .is_some_and(|argument| self.fact(argument) == ValueFact::TrustedSource)
         {
-            self.guards.shop_player = Some(name.to_owned());
+            self.guards.shop_player = Some(SourcePlayer {
+                name: name.to_owned(),
+                lookup,
+            });
         }
         if let Some(item) = self.catalog_item_lookup(expression) {
             self.guards.catalog_price = Some((name.to_owned(), item));
@@ -766,9 +769,7 @@ impl FlowVisitor<'_> {
                     }
                 }
                 Var::Expression(expression) => {
-                    if variable_root_name(expression).as_deref()
-                        == self.guards.shop_player.as_deref()
-                    {
+                    if variable_root_name(expression).as_deref() == self.guards.source_player() {
                         self.guards.shop_player = None;
                     }
                     if let Some(path) = static_field_path(expression) {
