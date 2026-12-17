@@ -11,7 +11,7 @@ This file tracks known gaps and planned work. FXSEC004 is a bounded analysis; th
 ### Analysis model
 
 - Dynamic event names, indirect calls, and handlers selected at runtime are not resolved.
-- Same-file helper calls are followed up to a fixed depth; helper return values are not tracked.
+- Same-file helper calls, and the values they return, are followed up to a fixed depth; helpers in other files are not.
 - State shared across events, resources, or restarts (cooldowns, business workflows) is not proved.
 
 ## Planned work

@@ -29,7 +29,7 @@ mod syntax;
 use state::{Guards, ValueFact, join_branch_facts};
 use syntax::{
     block_returns, call_or_method_arguments, call_or_method_target, numeric_for_runs,
-    static_field_path, static_truth, variable_root_name,
+    static_field_path, static_number, static_truth, variable_root_name, without_parentheses,
 };
 
 pub(super) fn analyze(model: &EventModel, policy: &Policy, resource_name: &str) -> Vec<Finding> {
@@ -63,6 +63,12 @@ struct FlowVisitor<'a> {
     guards: Guards,
     terminated: bool,
     findings: Vec<Finding>,
+    /// The join of the values a followed helper returns on the paths
+    /// analyzed so far; `None` in a handler or before any return.
+    return_fact: Option<ValueFact>,
+    /// The value returned by each followed same-file helper call, keyed by
+    /// the address of the call node.
+    helper_results: HashMap<usize, ValueFact>,
 }
 
 impl<'a> FlowVisitor<'a> {
@@ -104,6 +110,8 @@ impl<'a> FlowVisitor<'a> {
             guards: Guards::default(),
             terminated: false,
             findings: Vec::new(),
+            return_fact: None,
+            helper_results: HashMap::new(),
         }
     }
 
@@ -208,6 +216,9 @@ impl<'a> FlowVisitor<'a> {
         {
             return ValueFact::Unknown;
         }
+        if let Some(fact) = self.helper_results.get(&call_key(call)) {
+            return *fact;
+        }
         let arguments = call_or_method_arguments(call);
         match target.as_deref() {
             Some("GetGameTimer") if arguments.is_empty() => ValueFact::ServerTimer,
@@ -253,8 +264,79 @@ impl<'a> FlowVisitor<'a> {
                     _ => ValueFact::Unknown,
                 })
                 .unwrap_or(ValueFact::Unknown),
-            _ => ValueFact::Unknown,
+            Some(outer @ ("math.min" | "math.max"))
+                if let Some(fact) = self.clamped_client_value(outer, &arguments) =>
+            {
+                fact
+            }
+            _ => {
+                // A call the flow does not model may return a value derived
+                // from its arguments, so client data passed to it stays
+                // client data, as in `math.floor(amount)`.
+                let joined = arguments
+                    .iter()
+                    .map(|argument| self.fact(argument))
+                    .fold(ValueFact::ServerDerived, ValueFact::join);
+                if joined.is_client_influenced() {
+                    joined
+                } else {
+                    ValueFact::Unknown
+                }
+            }
         }
+    }
+
+    /// `math.max(lo, math.min(value, hi))` or `math.min(hi, math.max(value,
+    /// lo))` with static bounds `lo <= hi` keeps a client value in range.
+    /// Lua's `math.min` and `math.max` return NaN only when NaN is their
+    /// first argument, so the client value may not be the first argument of
+    /// the inner call when the inner call is the first argument of the outer
+    /// one.
+    fn clamped_client_value(&self, outer: &str, arguments: &[&Expression]) -> Option<ValueFact> {
+        let inner_target = if outer == "math.min" {
+            "math.max"
+        } else {
+            "math.min"
+        };
+        let [first, second] = arguments else {
+            return None;
+        };
+        let (outer_bound, inner, inner_first) = match (static_number(first), static_number(second))
+        {
+            (Some(bound), None) => (bound, *second, false),
+            (None, Some(bound)) => (bound, *first, true),
+            _ => return None,
+        };
+        let Expression::FunctionCall(inner) = without_parentheses(inner) else {
+            return None;
+        };
+        if call_or_method_target(inner).as_deref() != Some(inner_target)
+            || self.is_shadowed_root("math")
+            || self.is_rebound_target(inner_target)
+        {
+            return None;
+        }
+        let [inner_left, inner_right] = call_or_method_arguments(inner)[..] else {
+            return None;
+        };
+        let (inner_bound, value, value_first) =
+            match (static_number(inner_left), static_number(inner_right)) {
+                (Some(bound), None) => (bound, inner_right, false),
+                (None, Some(bound)) => (bound, inner_left, true),
+                _ => return None,
+            };
+        let (low, high) = if outer == "math.max" {
+            (outer_bound, inner_bound)
+        } else {
+            (inner_bound, outer_bound)
+        };
+        let fact = self.fact(value);
+        (fact.is_client_influenced()
+            && low.is_finite()
+            && high.is_finite()
+            && low <= high
+            && !(value_first && inner_first))
+            .then_some(ValueFact::Bounded)
     }
 
     fn bind(&mut self, name: String, fact: ValueFact) {
@@ -402,6 +484,14 @@ impl FlowVisitor<'_> {
             for expression in statement.returns() {
                 self.inspect_expression_calls(expression);
             }
+            // A helper's value is its first return value; `return` alone
+            // returns nil.
+            let fact = statement
+                .returns()
+                .iter()
+                .next()
+                .map_or(ValueFact::ServerDerived, |expression| self.fact(expression));
+            self.return_fact = Some(self.return_fact.map_or(fact, |known| known.join(fact)));
             self.terminated = true;
         }
         self.exit_scope();
@@ -814,6 +904,8 @@ impl FlowVisitor<'_> {
             guards: self.guards.clone(),
             terminated: false,
             findings: Vec::new(),
+            return_fact: None,
+            helper_results: HashMap::new(),
         };
         for (parameter, fact) in helper.parameters().iter().zip(argument_facts) {
             if let full_moon::ast::Parameter::Name(name) = parameter {
@@ -840,6 +932,22 @@ impl FlowVisitor<'_> {
         self.definitely_rebound_paths = helper_rebounds;
         self.definitely_rebound_paths.extend(local_rebounds);
         self.findings.extend(child.findings);
+        // Falling off the end of the helper returns nil.
+        let returned = if child.terminated {
+            child.return_fact
+        } else {
+            Some(child.return_fact.map_or(ValueFact::ServerDerived, |fact| {
+                fact.join(ValueFact::ServerDerived)
+            }))
+        };
+        if let Some(fact) = returned {
+            self.helper_results.insert(call_key(call), fact);
+        }
         self.active_helpers.remove(&target);
     }
+}
+
+/// Identifies a call node for the duration of one handler analysis.
+fn call_key(call: &FunctionCall) -> usize {
+    std::ptr::from_ref(call) as usize
 }

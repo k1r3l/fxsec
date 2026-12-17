@@ -165,6 +165,68 @@ do
   end)
 end
 
+-- @case id=E1.10 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- Rounding keeps the amount under client control.
+do
+  RegisterNetEvent('sast:E1.10:payFloor', function(amount)
+    exports.qbx_core:AddMoney(source, 'cash', math.floor(amount), 'pay')
+  end)
+end
+
+-- @case id=E1.11 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- A call the analyzer does not model keeps a client item under client control.
+do
+  RegisterNetEvent('sast:E1.11:giveLower', function(item)
+    exports.ox_inventory:AddItem(source, string.lower(item), 1)
+  end)
+end
+
+-- @case id=E1.12 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- A same-file helper that returns its argument does not sanitize it.
+do
+  local function sanitize(value)
+    return value
+  end
+  RegisterNetEvent('sast:E1.12:payHelperReturn', function(amount)
+    local clean = sanitize(amount)
+    exports.qbx_core:AddMoney(source, 'cash', clean, 'pay')
+  end)
+end
+
+-- @case id=E1.13 class=1 expect=clean rule=client-value-to-sink strict=yes
+-- A same-file helper that returns a server price for a client key is server data.
+do
+  local function priceOf(item)
+    return Config.prices[item]
+  end
+  RegisterNetEvent('sast:E1.13:feeHelperPrice', function(item)
+    local price = priceOf(item)
+    if not price then return end
+    exports.qbx_core:RemoveMoney(source, 'cash', price, 'fee')
+  end)
+end
+
+-- @case id=E1.14 class=1 expect=ambiguous rule=client-value-to-sink max=MEDIUM
+-- A static clamp bounds the amount; repeated calls can still farm it.
+do
+  local cooldowns = {}
+  RegisterNetEvent('sast:E1.14:payClamped', function(amount)
+    local src = source
+    if (cooldowns[src] or 0) > GetGameTimer() then return end
+    cooldowns[src] = GetGameTimer() + 10000
+    exports.qbx_core:AddMoney(src, 'cash', math.max(1, math.min(amount, 100)), 'pay')
+  end)
+end
+
+-- @case id=E1.15 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- math.max(NaN, 1) is NaN, and math.min(NaN, 100) is NaN, so this clamp
+-- passes a NaN amount through.
+do
+  RegisterNetEvent('sast:E1.15:payNaNClamp', function(amount)
+    exports.qbx_core:AddMoney(source, 'cash', math.min(math.max(amount, 1), 100), 'pay')
+  end)
+end
+
 -- Class 2: client-controlled identity
 
 -- @case id=E2.01 class=2 expect=detect rule=client-identity severity=HIGH
