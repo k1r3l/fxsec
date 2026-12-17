@@ -96,7 +96,10 @@ impl FlowVisitor<'_> {
                 || self.player_field_equals_literal(atom, truth, self.policy.player_job_fields())
                 || self.player_field_equals_literal(atom, truth, self.policy.player_group_fields())
                 || self.helper_call_proves(atom, truth, &|helper, returned| {
-                    helper.condition_is_authorization(returned, false)
+                    helper.guards.authorization
+                        || returned.is_some_and(|returned| {
+                            helper.condition_is_authorization(returned, false)
+                        })
                 })
         })
     }
@@ -110,7 +113,10 @@ impl FlowVisitor<'_> {
             self.trusted_ace_atom(atom, truth)
                 || self.player_field_equals_literal(atom, truth, self.policy.player_group_fields())
                 || self.helper_call_proves(atom, truth, &|helper, returned| {
-                    helper.condition_is_ace_privilege(returned, false)
+                    helper.guards.ace_privilege
+                        || returned.is_some_and(|returned| {
+                            helper.condition_is_ace_privilege(returned, false)
+                        })
                 })
         })
     }
@@ -143,7 +149,9 @@ impl FlowVisitor<'_> {
     pub(super) fn condition_is_distance(&self, condition: &Expression, after_return: bool) -> bool {
         condition_proves(condition, !after_return, &|atom, truth| {
             if self.helper_call_proves(atom, truth, &|helper, returned| {
-                helper.condition_is_distance(returned, false)
+                helper.guards.distance
+                    || returned
+                        .is_some_and(|returned| helper.condition_is_distance(returned, false))
             }) {
                 return true;
             }

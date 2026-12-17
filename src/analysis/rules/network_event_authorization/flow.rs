@@ -26,6 +26,7 @@ mod scopes;
 mod sinks;
 mod state;
 mod syntax;
+use cooldowns::{cooldown_slot, elapsed_cooldown};
 use state::{Guards, ValueFact, join_branch_facts};
 use syntax::{
     block_returns, call_or_method_arguments, call_or_method_target, numeric_for_runs,
@@ -72,9 +73,8 @@ struct FlowVisitor<'a> {
     /// The value returned by each followed same-file helper call, keyed by
     /// the address of the call node.
     helper_results: HashMap<usize, ValueFact>,
-    /// When a helper is analyzed as a predicate, the returns whose value
-    /// may be truthy.
-    truthy_returns: Option<Vec<ReturnPoint>>,
+    /// When a helper is analyzed as a predicate, its returns.
+    helper_returns: Option<Vec<ReturnPoint>>,
 }
 
 impl<'a> FlowVisitor<'a> {
@@ -120,7 +120,7 @@ impl<'a> FlowVisitor<'a> {
             findings: Vec::new(),
             return_fact: None,
             helper_results: HashMap::new(),
-            truthy_returns: None,
+            helper_returns: None,
         }
     }
 
@@ -230,7 +230,7 @@ impl<'a> FlowVisitor<'a> {
         }
         let arguments = call_or_method_arguments(call);
         match target.as_deref() {
-            Some("GetGameTimer") if arguments.is_empty() => ValueFact::ServerTimer,
+            Some("GetGameTimer" | "os.time") if arguments.is_empty() => ValueFact::ServerTimer,
             Some("tonumber") | Some("tostring") => arguments
                 .first()
                 .map(|argument| self.fact(argument))
@@ -502,19 +502,11 @@ impl<'a> FlowVisitor<'a> {
                 .next()
                 .map_or(ValueFact::ServerDerived, |expression| self.fact(expression));
             self.return_fact = Some(self.return_fact.map_or(fact, |known| known.join(fact)));
-            if let Some(value) = statement.returns().iter().next()
-                && static_truth(value) != Some(false)
-                && let Some(points) = &mut self.truthy_returns
-            {
-                let point = ReturnPoint {
-                    value: value.clone(),
-                    facts: self.facts.clone(),
-                    guards: self.guards.clone(),
-                    local_scopes: self.local_scopes.clone(),
-                    rebound_table_paths: self.rebound_table_paths.clone(),
-                    definitely_rebound_paths: self.definitely_rebound_paths.clone(),
-                };
-                points.push(point);
+            if self.helper_returns.is_some() {
+                let point = self.return_point(statement.returns().iter().next().cloned());
+                if let Some(points) = &mut self.helper_returns {
+                    points.push(point);
+                }
             }
             self.terminated = true;
         }
@@ -618,16 +610,22 @@ impl<'a> FlowVisitor<'a> {
             if let Var::Expression(variable) = variable
                 && let Some(slot) = self.source_indexed_slot(variable)
             {
-                if self.guards.cooldown_written_table.as_deref() == Some(slot.as_str()) {
+                if self
+                    .guards
+                    .cooldown_written_table
+                    .as_deref()
+                    .is_some_and(|written| cooldown_slot(written) == slot)
+                {
                     self.guards.cooldown_written_table = None;
                 }
-                if assignment
-                    .expressions()
-                    .iter()
-                    .nth(index)
-                    .is_some_and(|value| self.is_future_timer_write(value))
-                {
-                    self.guards.cooldown_written_table = Some(slot);
+                match assignment.expressions().iter().nth(index) {
+                    Some(value) if self.is_future_timer_write(value) => {
+                        self.guards.cooldown_written_table = Some(slot);
+                    }
+                    Some(value) if self.is_timer_value(value) => {
+                        self.guards.cooldown_written_table = Some(elapsed_cooldown(&slot));
+                    }
+                    _ => {}
                 }
             }
             match variable {
@@ -1000,7 +998,7 @@ impl<'a> FlowVisitor<'a> {
             findings: Vec::new(),
             return_fact: None,
             helper_results: HashMap::new(),
-            truthy_returns: None,
+            helper_returns: None,
         };
         for (parameter, fact) in helper.parameters().iter().zip(argument_facts) {
             if let full_moon::ast::Parameter::Name(name) = parameter {
@@ -1010,59 +1008,99 @@ impl<'a> FlowVisitor<'a> {
         child
     }
 
-    /// Whether `atom`, known to be truthy, is a call to a helper every
-    /// truthy return of which satisfies `prove`, as in
-    /// `if not IsAdmin(source) then return end` with
-    /// `function IsAdmin(src) return IsPlayerAceAllowed(src, 'admin') end`.
-    /// A helper that may return a truthy value `prove` rejects, or returns
-    /// none, proves nothing.
+    /// What `atom`, a call to a helper known to return a value with the
+    /// given truthiness, proves: the value `find` gives for every return
+    /// that may have that truthiness, read in the state at that return, if
+    /// they all agree. `find` receives the returned expression, or `None`
+    /// for nil. For `if not IsAdmin(source) then return end` with
+    /// `function IsAdmin(src) return IsPlayerAceAllowed(src, 'admin') end`,
+    /// the truthy return proves an ACE check.
+    pub(super) fn helper_call_find<T: PartialEq>(
+        &self,
+        atom: &Expression,
+        truth: bool,
+        find: &dyn Fn(&Self, Option<&Expression>) -> Option<T>,
+    ) -> Option<T> {
+        let Expression::FunctionCall(call) = without_parentheses(atom) else {
+            return None;
+        };
+        let target = call_or_method_target(call)?;
+        if self.is_shadowed_root(&target)
+            || self.active_helpers.len() >= MAX_HELPER_DEPTH
+            || self.active_helpers.contains(&target)
+        {
+            return None;
+        }
+        let (helper, global) = self.resolve_helper(&target)?;
+        let mut active_helpers = self.active_helpers.clone();
+        active_helpers.insert(target);
+        let mut child = self.helper_visitor(helper, global, call, active_helpers);
+        child.helper_returns = Some(Vec::new());
+        child.analyze_block(helper.block());
+        let mut returns = child.helper_returns.take().unwrap_or_default();
+        if !child.terminated {
+            // Falling off the end returns nil.
+            returns.push(child.return_point(None));
+        }
+        let mut found = None;
+        for point in returns {
+            let may_match = point
+                .value
+                .as_ref()
+                .map_or(!truth, |value| static_truth(value) != Some(!truth));
+            if !may_match {
+                continue;
+            }
+            child.facts = point.facts;
+            child.guards = point.guards;
+            child.local_scopes = point.local_scopes;
+            child.rebound_table_paths = point.rebound_table_paths;
+            child.definitely_rebound_paths = point.definitely_rebound_paths;
+            let value = find(&child, point.value.as_ref())?;
+            if found.as_ref().is_some_and(|known| *known != value) {
+                return None;
+            }
+            found = Some(value);
+        }
+        found
+    }
+
+    /// Whether `atom`, known to be truthy, is a helper call every truthy
+    /// return of which proves the guard `prove` checks on a returned
+    /// expression, or that the path to the return already holds.
     pub(super) fn helper_call_proves(
         &self,
         atom: &Expression,
         truth: bool,
-        prove: &dyn Fn(&Self, &Expression) -> bool,
+        prove: &dyn Fn(&Self, Option<&Expression>) -> bool,
     ) -> bool {
-        let Expression::FunctionCall(call) = without_parentheses(atom) else {
-            return false;
-        };
-        let Some(target) = call_or_method_target(call) else {
-            return false;
-        };
-        if !truth
-            || self.is_shadowed_root(&target)
-            || self.active_helpers.len() >= MAX_HELPER_DEPTH
-            || self.active_helpers.contains(&target)
-        {
-            return false;
+        truth
+            && self
+                .helper_call_find(atom, true, &|child, returned| {
+                    prove(child, returned).then_some(())
+                })
+                .is_some()
+    }
+
+    fn return_point(&self, value: Option<Expression>) -> ReturnPoint {
+        ReturnPoint {
+            value,
+            facts: self.facts.clone(),
+            guards: self.guards.clone(),
+            local_scopes: self.local_scopes.clone(),
+            rebound_table_paths: self.rebound_table_paths.clone(),
+            definitely_rebound_paths: self.definitely_rebound_paths.clone(),
         }
-        let Some((helper, global)) = self.resolve_helper(&target) else {
-            return false;
-        };
-        let mut active_helpers = self.active_helpers.clone();
-        active_helpers.insert(target);
-        let mut child = self.helper_visitor(helper, global, call, active_helpers);
-        child.truthy_returns = Some(Vec::new());
-        child.analyze_block(helper.block());
-        let returns = child.truthy_returns.take().unwrap_or_default();
-        !returns.is_empty()
-            && returns.into_iter().all(|point| {
-                child.facts = point.facts;
-                child.guards = point.guards;
-                child.local_scopes = point.local_scopes;
-                child.rebound_table_paths = point.rebound_table_paths;
-                child.definitely_rebound_paths = point.definitely_rebound_paths;
-                prove(&child, &point.value)
-            })
     }
 }
 
 /// How many helper calls the flow follows inside one another.
 const MAX_HELPER_DEPTH: usize = 8;
 
-/// A `return` of a helper whose value may be truthy, with the state the
-/// value is read in.
+/// A `return` of a helper, with the state its value is read in; `None` is
+/// nil.
 struct ReturnPoint {
-    value: Expression,
+    value: Option<Expression>,
     facts: HashMap<String, ValueFact>,
     guards: Guards,
     local_scopes: Vec<HashMap<String, Option<ValueFact>>>,

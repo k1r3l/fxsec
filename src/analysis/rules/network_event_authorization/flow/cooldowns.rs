@@ -1,5 +1,9 @@
 //! Cooldowns: tables indexed by the triggering client that are checked against
-//! the game timer and then armed with a later time.
+//! a server clock (`GetGameTimer()` or `os.time()`) and then armed. A table
+//! holds either the time the cooldown ends (`cd[src] = now + delay`, checked
+//! with `cd[src] > now`) or the time of the last use (`cd[src] = now`,
+//! checked with `now - cd[src] < delay`). The two are not interchangeable,
+//! so the guard key of a last-use table carries an `elapsed:` prefix.
 
 use full_moon::ast::{BinOp, Expression, FunctionCall, Suffix, Var};
 
@@ -31,6 +35,16 @@ impl FlowVisitor<'_> {
                     && comparison_proves_not_greater(binop, truth, left)
             })
         {
+            return Some(table);
+        }
+        if let Some(table) = self.source_indexed_table(condition)
+            && condition_proves(condition, !after_return, &|atom, truth| {
+                self.proves_elapsed_cooldown(atom, truth, &table)
+            })
+        {
+            return Some(elapsed_cooldown(&table));
+        }
+        if let Some(table) = self.helper_cooldown_table(condition, !after_return) {
             return Some(table);
         }
 
@@ -149,8 +163,9 @@ impl FlowVisitor<'_> {
     }
 
     pub(super) fn invalidate_cooldown_path(&mut self, path: &str) {
-        let invalidates = |slot: &Option<String>| {
-            slot.as_ref()
+        let invalidates = |key: &Option<String>| {
+            key.as_deref()
+                .map(cooldown_slot)
                 .is_some_and(|slot| slot == path || slot.starts_with(&format!("{path}.")))
         };
         if invalidates(&self.guards.cooldown_table) {
@@ -186,4 +201,79 @@ impl FlowVisitor<'_> {
             _ => false,
         }
     }
+
+    /// The cooldown a same-file helper checks, as in
+    /// `if onCooldown(src) then return end` with a helper that returns
+    /// `lastUse[src] and os.time() - lastUse[src] < 60`. A helper of another
+    /// file is not accepted, because a table name there may name a
+    /// different table.
+    fn helper_cooldown_table(&self, condition: &Expression, truth: bool) -> Option<String> {
+        let (call, truth) = match without_parentheses(condition) {
+            Expression::UnaryOperator {
+                unop: full_moon::ast::UnOp::Not(_),
+                expression,
+            } => (without_parentheses(expression), !truth),
+            call => (call, truth),
+        };
+        if !matches!(call, Expression::FunctionCall(_)) {
+            return None;
+        }
+        self.helper_call_find(call, truth, &|helper, returned| {
+            if helper.path != self.path {
+                return None;
+            }
+            returned
+                .and_then(|returned| helper.condition_cooldown_table(returned, !truth))
+                .or_else(|| helper.guards.cooldown_table.clone())
+        })
+    }
+
+    /// Whether `atom` with the given truth proves that the last use stored
+    /// in `table` is at least a fixed delay ago: `now - cd[src] >= delay`,
+    /// in any spelling of the comparison, or `cd[src]` unset.
+    fn proves_elapsed_cooldown(&self, atom: &Expression, truth: bool, table: &str) -> bool {
+        let atom = without_parentheses(atom);
+        if !truth
+            && let Expression::Var(Var::Expression(variable)) = atom
+            && self.source_indexed_slot(variable).as_deref() == Some(table)
+        {
+            return true;
+        }
+        let Expression::BinaryOperator { lhs, binop, rhs } = atom else {
+            return false;
+        };
+        let is_delay = |side: &Expression| {
+            static_number(side).is_some_and(|delay| delay.is_finite() && delay > 0.0)
+        };
+        let (elapsed_on_left, elapsed) = if is_delay(rhs) {
+            (true, lhs.as_ref())
+        } else if is_delay(lhs) {
+            (false, rhs.as_ref())
+        } else {
+            return false;
+        };
+        let Expression::BinaryOperator {
+            lhs: now,
+            binop: BinOp::Minus(_),
+            rhs: last,
+        } = without_parentheses(elapsed)
+        else {
+            return false;
+        };
+        self.is_timer_value(now)
+            && matches!(without_parentheses(last), Expression::Var(Var::Expression(variable))
+                if self.source_indexed_slot(variable).as_deref() == Some(table))
+            // `elapsed >= delay` is `delay <= elapsed`.
+            && comparison_proves_not_greater(binop, truth, !elapsed_on_left)
+    }
+}
+
+/// The guard key of a table holding the time of the last use.
+pub(super) fn elapsed_cooldown(slot: &str) -> String {
+    format!("elapsed:{slot}")
+}
+
+/// The table path a cooldown guard key names.
+pub(super) fn cooldown_slot(key: &str) -> &str {
+    key.strip_prefix("elapsed:").unwrap_or(key)
 }

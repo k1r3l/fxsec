@@ -470,6 +470,13 @@ You can combine multiple framework entries in the same document.
 
 Cooldown policies describe resource-specific calls used to check and activate cooldowns.
 
+A policy is needed only for cooldowns kept behind calls. FXSEC recognizes, without a policy, a table indexed by the triggering player that is checked against a server clock, `GetGameTimer()` or `os.time()`, and armed on the same path, in either of two forms:
+
+- the end of the cooldown: `if (cd[src] or 0) > os.time() then return end` and then `cd[src] = os.time() + 30`;
+- the last use: `if lastUse[src] and os.time() - lastUse[src] < 30 then return end` and then `lastUse[src] = os.time()`.
+
+The check and the write must use the same form. The check may also live in a same-file helper, such as `if onCooldown(src) then return end`.
+
 ```json
 {
     "version": 2,

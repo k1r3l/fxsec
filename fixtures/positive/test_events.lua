@@ -935,6 +935,93 @@ do
   end)
 end
 
+-- @case id=E4.30 class=4 expect=clean rule=unguarded-reward
+-- os.time() is a server clock for a cooldown that stores its end.
+do
+  local cd = {}
+  RegisterNetEvent('sast:E4.30:deliveryOsTime', function()
+    if (cd[source] or 0) > os.time() then return end
+    cd[source] = os.time() + 30
+    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end
+    exports.qbx_core:AddMoney(source, 'cash', Config.reward, 'delivery')
+  end)
+end
+
+-- @case id=E4.31 class=4 expect=clean rule=unguarded-reward
+-- A cooldown that stores the last use and checks the time elapsed since.
+do
+  local lastUse = {}
+  RegisterNetEvent('sast:E4.31:deliveryLastUse', function()
+    local src = source
+    if lastUse[src] and os.time() - lastUse[src] < 30 then return end
+    lastUse[src] = os.time()
+    if #(GetEntityCoords(GetPlayerPed(src)) - Config.zone) > 5 then return end
+    exports.qbx_core:AddMoney(src, 'cash', Config.reward, 'delivery')
+  end)
+end
+
+-- @case id=E4.32 class=4 expect=detect rule=unguarded-reward severity=MEDIUM
+-- The check reads an end time but the write stores the last use, so the
+-- cooldown is never active.
+do
+  local cd = {}
+  RegisterNetEvent('sast:E4.32:deliveryMixedCooldown', function()
+    if (cd[source] or 0) > GetGameTimer() then return end
+    cd[source] = GetGameTimer()
+    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end
+    exports.qbx_core:AddMoney(source, 'cash', Config.reward, 'delivery')
+  end)
+end
+
+-- @case id=E4.33 class=4 expect=clean rule=unguarded-reward
+-- The cooldown check lives in a same-file helper.
+do
+  local lastUse = {}
+  local function onCooldown(src)
+    return lastUse[src] and os.time() - lastUse[src] < 30
+  end
+  RegisterNetEvent('sast:E4.33:deliveryCooldownHelper', function()
+    local src = source
+    if onCooldown(src) then return end
+    lastUse[src] = os.time()
+    if #(GetEntityCoords(GetPlayerPed(src)) - Config.zone) > 5 then return end
+    exports.qbx_core:AddMoney(src, 'cash', Config.reward, 'delivery')
+  end)
+end
+
+-- @case id=E4.34 class=4 expect=clean rule=unguarded-reward
+-- A helper that answers whether the player may act, with an early return.
+do
+  local lastUse = {}
+  local function canUse(src)
+    if not lastUse[src] then return true end
+    return os.time() - lastUse[src] >= 30
+  end
+  RegisterNetEvent('sast:E4.34:deliveryCanUseHelper', function()
+    local src = source
+    if not canUse(src) then return end
+    lastUse[src] = os.time()
+    if #(GetEntityCoords(GetPlayerPed(src)) - Config.zone) > 5 then return end
+    exports.qbx_core:AddMoney(src, 'cash', Config.reward, 'delivery')
+  end)
+end
+
+-- @case id=E4.35 class=4 expect=detect rule=unguarded-reward severity=MEDIUM
+-- A helper that never reports a cooldown proves nothing.
+do
+  local lastUse = {}
+  local function onCooldown(src)
+    return false
+  end
+  RegisterNetEvent('sast:E4.35:deliveryNoCooldownHelper', function()
+    local src = source
+    if onCooldown(src) then return end
+    lastUse[src] = os.time()
+    if #(GetEntityCoords(GetPlayerPed(src)) - Config.zone) > 5 then return end
+    exports.qbx_core:AddMoney(src, 'cash', Config.reward, 'delivery')
+  end)
+end
+
 -- Class 5: other sinks
 
 -- @case id=E5.01 class=5 expect=detect rule=sqli severity=CRITICAL
