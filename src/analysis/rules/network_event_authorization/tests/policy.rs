@@ -380,3 +380,39 @@ fn custom_callback_alias_keeps_registration_provenance() {
             .any(|finding| finding.message.contains("client-controlled-command"))
     );
 }
+
+#[test]
+fn notes_sink_calls_that_do_not_reach_a_contract_argument() {
+    // An off-by-one contract: GrantCash(target, account, amount) declared
+    // with the amount as the fourth argument.
+    let policy = |amount: usize| {
+        Policy::parse(&format!(
+            r#"{{"version":2,"frameworks":[{{"id":"mi_core","sinks":[{{"target":"MyCore.GrantCash","kind":"money_add","arguments":{{"recipient":1,"account":2,"amount":{amount}}}}}]}}]}}"#
+        ))
+        .unwrap()
+    };
+    let notes = |policy: Policy, call: &str| {
+        ConfiguredNetworkEventRule(policy)
+            .analyze(&resource_with_source(
+                "server/events.lua",
+                &format!("RegisterNetEvent('pay', function(amount) {call} end)"),
+                ExecutionSide::Server,
+            ))
+            .into_iter()
+            .filter(|finding| finding.message.contains("[contract-mismatch]"))
+            .collect::<Vec<_>>()
+    };
+
+    let wrong = notes(policy(4), "MyCore.GrantCash(source, 'cash', amount)");
+    assert_eq!(wrong.len(), 1, "{wrong:?}");
+    assert_eq!(wrong[0].severity, Severity::Info);
+    assert!(
+        wrong[0]
+            .message
+            .contains("reads the amount from argument 4")
+    );
+
+    assert!(notes(policy(3), "MyCore.GrantCash(source, 'cash', amount)").is_empty());
+    // A last call or `...` argument may expand to the missing values.
+    assert!(notes(policy(4), "MyCore.GrantCash(source, unpack(amount))").is_empty());
+}

@@ -608,6 +608,8 @@ Other validation requirements include:
 
 Invalid policies produce an error instead of being silently accepted.
 
+Validation cannot tell whether a contract matches the API it describes. When a call that matches a sink contract has fewer arguments than the position the contract reads its recipient, amount, or item from, FXSEC reports a `[contract-mismatch]` note at INFO severity, because it cannot check that call. A call whose last argument is a function call or `...` is not noted, since that argument may expand to the missing values.
+
 ## Organizing Policy Files
 
 You can keep all custom policies in a single JSON document or split them across multiple files. FXSEC combines the loaded documents with its built-in profiles, so the choice is purely organizational.

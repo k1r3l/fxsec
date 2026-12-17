@@ -37,6 +37,9 @@ pub(super) struct SinkCall<'a> {
     pub(super) account: Option<&'a Expression>,
     pub(super) amount: Option<&'a Expression>,
     pub(super) item: Option<&'a Expression>,
+    /// A role the contract reads from an argument position the call does
+    /// not reach, with that zero-based position.
+    pub(super) missing_role: Option<(&'static str, usize)>,
 }
 
 impl<'a> SinkCall<'a> {
@@ -48,6 +51,26 @@ impl<'a> SinkCall<'a> {
         receiver: Option<&str>,
     ) -> Self {
         let argument = |index: Option<usize>| index.and_then(|index| arguments.get(index).copied());
+        // A last argument that is a call or `...` may expand to any number
+        // of values, so the call's arity is unknown.
+        let open_ended = arguments.last().is_some_and(|last| {
+            matches!(last, Expression::FunctionCall(_))
+                || matches!(last, Expression::Symbol(token) if token.token().to_string() == "...")
+        });
+        let missing_role = [
+            (
+                "recipient",
+                roles.recipient().filter(|_| receiver.is_none()),
+            ),
+            ("amount", roles.amount()),
+            ("item", roles.item()),
+        ]
+        .into_iter()
+        .find_map(|(role, index)| {
+            index
+                .filter(|index| !open_ended && *index >= arguments.len())
+                .map(|index| (role, index))
+        });
         let recipient = match (receiver, argument(roles.recipient())) {
             (Some(receiver), _) => Recipient::Receiver(receiver.to_owned()),
             (None, Some(expression)) => Recipient::Argument(expression),
@@ -60,6 +83,7 @@ impl<'a> SinkCall<'a> {
             account: argument(roles.account()),
             amount: argument(roles.amount()),
             item: argument(roles.item()),
+            missing_role,
         }
     }
 }
@@ -224,6 +248,18 @@ impl FlowVisitor<'_> {
             return;
         };
         if let Some(sink) = self.resolve_sink(call) {
+            if let Some((role, index)) = sink.missing_role {
+                self.report(
+                    call,
+                    Severity::Info,
+                    "contract-mismatch",
+                    &format!(
+                        "`{target}` is called with {} argument(s), but its policy contract reads the {role} from argument {}; FXSEC cannot check this call. Check the contract's argument positions.",
+                        call_or_method_arguments(call).len(),
+                        index + 1
+                    ),
+                );
+            }
             match sink.kind {
                 SinkKind::MoneyAdd | SinkKind::MoneyRemove | SinkKind::MoneySet => {
                     self.inspect_money_sink(call, &sink)
