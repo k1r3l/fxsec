@@ -5,8 +5,7 @@ use std::{
 
 use full_moon::{
     ast::{
-        Block, Expression, FunctionBody, FunctionCall, LastStmt, NumericFor, Prefix, Suffix, UnOp,
-        Var,
+        Block, Expression, FunctionBody, FunctionCall, LastStmt, NumericFor, Prefix, Suffix, Var,
     },
     node::Node,
     visitors::{Visit, Visitor},
@@ -14,7 +13,7 @@ use full_moon::{
 
 use crate::analysis::{
     SourceFile,
-    lua::{call_arguments, call_string_argument, constant_string},
+    lua::{call_arguments, call_string_argument, constant_string, static_number, static_truth},
 };
 use crate::policy::{CallbackSpec, CoreObjectSpec};
 
@@ -147,31 +146,6 @@ fn field_invalidates_target(fields: &HashSet<String>, target: &str) -> bool {
     fields
         .iter()
         .any(|field| target == field || target.starts_with(&format!("{field}.")))
-}
-
-fn static_truth(expression: &Expression) -> Option<bool> {
-    match expression {
-        Expression::Symbol(token) => match token.token().to_string().as_str() {
-            "true" => Some(true),
-            "false" | "nil" => Some(false),
-            _ => None,
-        },
-        Expression::Number(_) | Expression::String(_) | Expression::Function(_) => Some(true),
-        Expression::Parentheses { expression, .. } => static_truth(expression),
-        _ => None,
-    }
-}
-
-fn static_number(expression: &Expression) -> Option<f64> {
-    match expression {
-        Expression::Number(token) => token.token().to_string().parse().ok(),
-        Expression::Parentheses { expression, .. } => static_number(expression),
-        Expression::UnaryOperator {
-            unop: UnOp::Minus(_),
-            expression,
-        } => static_number(expression).map(|value| -value),
-        _ => None,
-    }
 }
 
 fn numeric_for_iteration_count(statement: &NumericFor) -> Option<usize> {

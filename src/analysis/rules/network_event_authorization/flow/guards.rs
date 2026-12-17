@@ -7,10 +7,10 @@ use super::{
     sinks::is_single_item,
     state::PlayerView,
     syntax::{
-        boolean_literal, bound_rejection, call_arguments, call_target, collect_or_terms,
-        comparison_proves_not_greater, condition_proves, direct_checked_call, is_type_rejection,
-        policy_call_target, static_accessor_path, static_number, variable_root_name,
-        without_parentheses,
+        boolean_literal, bound_rejection, call_or_method_arguments, call_or_method_target,
+        collect_or_terms, comparison_proves_not_greater, condition_proves, direct_checked_call,
+        is_type_rejection, policy_call_target, static_accessor_path, static_number,
+        variable_root_name, without_parentheses,
     },
 };
 
@@ -59,7 +59,7 @@ impl FlowVisitor<'_> {
             return true;
         }
         match expression {
-            Expression::FunctionCall(call) => call_arguments(call)
+            Expression::FunctionCall(call) => call_or_method_arguments(call)
                 .iter()
                 .any(|argument| self.condition_uses_client_data(argument)),
             Expression::BinaryOperator { lhs, rhs, .. } => {
@@ -310,7 +310,8 @@ impl FlowVisitor<'_> {
         let Expression::FunctionCall(call) = atom else {
             return false;
         };
-        let Some(target) = call_target(call).map(|target| self.canonical_target(target)) else {
+        let Some(target) = call_or_method_target(call).map(|target| self.canonical_target(target))
+        else {
             return false;
         };
         let (identity, permission) = if target == "IsPlayerAceAllowed" {
@@ -320,7 +321,7 @@ impl FlowVisitor<'_> {
         } else {
             return false;
         };
-        let arguments = call_arguments(call);
+        let arguments = call_or_method_arguments(call);
         truth
             && !self.is_shadowed_root(&target)
             && !self.is_rebound_target(&target)
@@ -437,7 +438,7 @@ impl FlowVisitor<'_> {
                         && policy_call_target(call).as_deref() == Some(spec.check.as_str())
                         && !self.is_shadowed_root(&spec.check)
                         && !self.is_rebound_target(&spec.check)
-                        && matches!(call_arguments(call).as_slice(), [source] if self.fact(source) == ValueFact::TrustedSource)
+                        && matches!(call_or_method_arguments(call).as_slice(), [source] if self.fact(source) == ValueFact::TrustedSource)
                 })
             })
             .map(|spec| format!("policy:{}", spec.check))
@@ -449,7 +450,7 @@ impl FlowVisitor<'_> {
         };
         if self.is_shadowed_root(&target)
             || self.is_rebound_target(&target)
-            || !matches!(call_arguments(call).as_slice(), [source] if self.fact(source) == ValueFact::TrustedSource)
+            || !matches!(call_or_method_arguments(call).as_slice(), [source] if self.fact(source) == ValueFact::TrustedSource)
         {
             return;
         }

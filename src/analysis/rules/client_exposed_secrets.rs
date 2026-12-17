@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use crate::analysis::{
     Finding, Location, ManifestEntry, Resource, ResourceFile, Rule, RuleMetadata, Severity,
-    manifest_glob_matches,
+    is_external_manifest_path, manifest_glob_matches,
 };
 
 const RULE_ID: &str = "FXSEC003";
@@ -46,7 +46,7 @@ fn analyze_manifest(
     let mut seen = HashSet::new();
     let mut findings = Vec::new();
     for entry in entries {
-        if is_external_path(&entry.value) {
+        if is_external_manifest_path(&entry.value) {
             continue;
         }
         for file in resource.file_index().iter().filter(|file| {
@@ -183,10 +183,6 @@ fn is_real_fivemanage_value(value: &str) -> bool {
         && !lower.contains("example")
         && !lower.contains("token_here")
         && !value.starts_with("${")
-}
-
-fn is_external_path(path: &str) -> bool {
-    path.starts_with('@') || path.contains("://")
 }
 
 fn manifest_finding(

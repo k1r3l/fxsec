@@ -17,11 +17,15 @@ use full_moon::{
     visitors::Visitor,
 };
 
-use crate::analysis::{Finding, Location, Resource, Rule, RuleMetadata, Severity};
+use crate::analysis::{
+    Finding, Location, Resource, Rule, RuleMetadata, Severity,
+    lua::{
+        MAX_CONSTANT_EXPRESSION_DEPTH, MAX_CONSTANT_STRING_BYTES, decode_lua_string,
+        first_call_arguments, static_call_target,
+    },
+};
 
 const RULE_ID: &str = "FXSEC001";
-const MAX_CONSTANT_STRING_BYTES: usize = 256;
-const MAX_CONSTANT_EXPRESSION_DEPTH: usize = 64;
 
 pub struct DynamicCodeExecutionRule;
 
@@ -1083,14 +1087,6 @@ fn possible_dynamic_execution_message(builtin: BuiltinReference) -> String {
     )
 }
 
-pub(super) fn first_call_arguments(call: &FunctionCall) -> Option<&FunctionArgs> {
-    call.suffixes().find_map(|suffix| match suffix {
-        Suffix::Call(Call::AnonymousCall(arguments)) => Some(arguments),
-        Suffix::Call(Call::MethodCall(_)) => None,
-        _ => None,
-    })
-}
-
 pub(super) fn constant_string(expression: &Expression) -> Option<ConstantString> {
     constant_string_at_depth(expression, 0)
 }
@@ -1105,7 +1101,7 @@ fn constant_string_at_depth(expression: &Expression, depth: usize) -> Option<Con
             let TokenType::StringLiteral { literal, .. } = token.token().token_type() else {
                 return None;
             };
-            decode_lua_string(&literal.to_string())
+            decode_constant_string(&literal.to_string())
         }
         Expression::Parentheses { expression, .. } => {
             constant_string_at_depth(expression, depth + 1)
@@ -1233,87 +1229,13 @@ pub(super) fn parse_lua_integer(text: &str) -> Option<u32> {
         .unwrap_or_else(|| text.parse::<u32>().ok())
 }
 
-fn decode_lua_string(raw: &str) -> Option<ConstantString> {
-    let mut output = String::new();
-    let mut characters = raw.chars().peekable();
-
-    while let Some(character) = characters.next() {
-        if character != '\\' {
-            output.push(character);
-        } else {
-            let escaped = characters.next()?;
-            match escaped {
-                'a' => output.push('\u{0007}'),
-                'b' => output.push('\u{0008}'),
-                'f' => output.push('\u{000c}'),
-                'n' => output.push('\n'),
-                'r' => output.push('\r'),
-                't' => output.push('\t'),
-                'v' => output.push('\u{000b}'),
-                '\\' | '\"' | '\'' => output.push(escaped),
-                'x' => {
-                    let high = characters.next()?;
-                    let low = characters.next()?;
-                    output.push(char::from(
-                        u8::from_str_radix(&format!("{high}{low}"), 16).ok()?,
-                    ));
-                }
-                'z' => {
-                    while characters
-                        .peek()
-                        .is_some_and(|character| character.is_whitespace())
-                    {
-                        let _ = characters.next();
-                    }
-                }
-                digit if digit.is_ascii_digit() => {
-                    let mut decimal = String::from(digit);
-                    for _ in 0..2 {
-                        let Some(next) = characters.peek().copied() else {
-                            break;
-                        };
-                        if !next.is_ascii_digit() {
-                            break;
-                        }
-                        decimal.push(next);
-                        let _ = characters.next();
-                    }
-                    output.push(char::from(decimal.parse::<u8>().ok()?));
-                }
-                newline @ ('\n' | '\r') => output.push(newline),
-                _ => return None,
-            }
-        }
-        if output.len() > MAX_CONSTANT_STRING_BYTES {
-            return None;
-        }
-    }
-
-    Some(ConstantString {
-        value: output,
+/// Decodes a quoted Lua string literal, and records whether it used escape
+/// sequences, which can hide the text from a plain search.
+fn decode_constant_string(raw: &str) -> Option<ConstantString> {
+    decode_lua_string(raw).map(|value| ConstantString {
+        value,
         obfuscated: raw.contains('\\'),
     })
-}
-
-pub(super) fn static_call_target(call: &FunctionCall) -> Option<String> {
-    let Prefix::Name(name) = call.prefix() else {
-        return None;
-    };
-    let mut target = name.token().to_string();
-
-    for suffix in call.suffixes() {
-        match suffix {
-            Suffix::Index(full_moon::ast::Index::Dot { name, .. }) => {
-                target.push('.');
-                target.push_str(&name.token().to_string());
-            }
-            Suffix::Index(_) => return None,
-            Suffix::Call(_) => return Some(target),
-            #[allow(unreachable_patterns)]
-            _ => return None,
-        }
-    }
-    None
 }
 
 #[cfg(test)]

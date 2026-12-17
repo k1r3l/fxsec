@@ -20,8 +20,8 @@ mod state;
 mod syntax;
 use state::{Guards, SourcePlayer, ValueFact, join_branch_facts};
 use syntax::{
-    block_returns, call_arguments, call_target, numeric_for_runs, static_field_path, static_number,
-    static_truth, variable_root_name,
+    block_returns, call_or_method_arguments, call_or_method_target, numeric_for_runs,
+    static_field_path, static_number, static_truth, variable_root_name,
 };
 
 pub(super) fn analyze(model: &EventModel, policy: &Policy, resource_name: &str) -> Vec<Finding> {
@@ -195,14 +195,14 @@ impl<'a> FlowVisitor<'a> {
     }
 
     fn call_result_fact(&self, call: &FunctionCall) -> ValueFact {
-        let target = call_target(call).map(|target| self.canonical_target(target));
+        let target = call_or_method_target(call).map(|target| self.canonical_target(target));
         if target
             .as_deref()
             .is_some_and(|target| self.is_shadowed_root(target) || self.is_rebound_target(target))
         {
             return ValueFact::Unknown;
         }
-        let arguments = call_arguments(call);
+        let arguments = call_or_method_arguments(call);
         match target.as_deref() {
             Some("GetGameTimer") if arguments.is_empty() => ValueFact::ServerTimer,
             Some("tonumber") | Some("tostring") => arguments
@@ -614,11 +614,11 @@ impl FlowVisitor<'_> {
 
     fn record_purchase_binding(&mut self, name: &str, expression: &Expression) {
         if let Expression::FunctionCall(call) = expression
-            && let Some(lookup) = call_target(call)
+            && let Some(lookup) = call_or_method_target(call)
                 .map(|target| self.canonical_target(target))
                 .filter(|target| self.policy.is_player_lookup(target))
             && self.call_result_fact(call) == ValueFact::ServerPlayer
-            && call_arguments(call)
+            && call_or_method_arguments(call)
                 .first()
                 .is_some_and(|argument| self.fact(argument) == ValueFact::TrustedSource)
         {
@@ -1082,7 +1082,7 @@ impl FlowVisitor<'_> {
     }
 
     fn inspect_function_call(&mut self, call: &FunctionCall) {
-        let Some(target) = call_target(call) else {
+        let Some(target) = call_or_method_target(call) else {
             // Bracket-indexed targets such as `exports['oxmysql']:query` are
             // never helpers, but can still be configured sinks.
             self.inspect_sink(call);
@@ -1099,7 +1099,7 @@ impl FlowVisitor<'_> {
             return;
         }
 
-        let argument_facts = call_arguments(call)
+        let argument_facts = call_or_method_arguments(call)
             .iter()
             .map(|argument| self.fact(argument))
             .collect::<Vec<_>>();

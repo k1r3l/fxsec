@@ -9,7 +9,7 @@ use crate::policy::{SinkArguments, SinkKind};
 use super::super::RULE_ID;
 use super::{
     FlowVisitor, ValueFact,
-    syntax::{call_arguments, call_target, policy_call_target, static_number},
+    syntax::{call_or_method_arguments, call_or_method_target, policy_call_target, static_number},
 };
 
 const PRIVILEGED_REVIEW: &str = "A verified ACE or permission check guards this path; review manually that the permission is reserved for trusted staff and that this client input is intended.";
@@ -159,7 +159,7 @@ impl FlowVisitor<'_> {
         if self.is_definitely_rebound_target(&target) {
             return None;
         }
-        let arguments = call_arguments(call);
+        let arguments = call_or_method_arguments(call);
         if let Some(sink) = self.policy.sink(&target) {
             if self.is_shadowed_root(&target) {
                 return None;
@@ -239,7 +239,7 @@ impl FlowVisitor<'_> {
             self.guards.count_locals.clear();
             return;
         }
-        let arguments = call_arguments(call);
+        let arguments = call_or_method_arguments(call);
 
         if target == "DropPlayer" && !self.guards.authorization {
             let severity = if self.guards.client_controlled
@@ -558,7 +558,7 @@ impl FlowVisitor<'_> {
 /// The static target of a sink call. Static bracket keys are resolved, so
 /// `exports['oxmysql']:query(...)` matches `exports.oxmysql.query`.
 fn sink_target(call: &FunctionCall) -> Option<String> {
-    policy_call_target(call).or_else(|| call_target(call))
+    policy_call_target(call).or_else(|| call_or_method_target(call))
 }
 
 pub(super) fn is_single_item(expression: &Expression) -> bool {

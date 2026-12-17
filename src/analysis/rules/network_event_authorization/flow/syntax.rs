@@ -4,6 +4,7 @@ use full_moon::ast::{
 };
 
 use crate::analysis::lua::constant_string;
+pub(super) use crate::analysis::lua::{static_number, static_truth};
 
 pub(super) fn block_returns(block: &Block) -> bool {
     matches!(block.last_stmt(), Some(LastStmt::Return(_)))
@@ -122,21 +123,6 @@ pub(super) fn bound_rejection(expression: &Expression, name: &str, lower: bool) 
     static_number(rhs).filter(|value| value.is_finite())
 }
 
-pub(super) fn static_truth(expression: &Expression) -> Option<bool> {
-    match expression {
-        Expression::Number(_) | Expression::String(_) | Expression::TableConstructor(_) => {
-            Some(true)
-        }
-        Expression::Symbol(token) => match token.token().to_string().as_str() {
-            "true" => Some(true),
-            "false" | "nil" => Some(false),
-            _ => None,
-        },
-        Expression::Parentheses { expression, .. } => static_truth(expression),
-        _ => None,
-    }
-}
-
 pub(super) fn boolean_literal(expression: &Expression) -> Option<bool> {
     let Expression::Symbol(token) = expression else {
         return None;
@@ -144,18 +130,6 @@ pub(super) fn boolean_literal(expression: &Expression) -> Option<bool> {
     match token.token().to_string().as_str() {
         "true" => Some(true),
         "false" => Some(false),
-        _ => None,
-    }
-}
-
-pub(super) fn static_number(expression: &Expression) -> Option<f64> {
-    match expression {
-        Expression::Number(token) => token.token().to_string().parse().ok(),
-        Expression::Parentheses { expression, .. } => static_number(expression),
-        Expression::UnaryOperator {
-            unop: UnOp::Minus(_),
-            expression,
-        } => static_number(expression).map(|value| -value),
         _ => None,
     }
 }
@@ -187,7 +161,9 @@ pub(super) fn without_parentheses(mut expression: &Expression) -> &Expression {
     expression
 }
 
-pub(super) fn call_target(call: &FunctionCall) -> Option<String> {
+/// The dotted target of a call, where a method call `a:b()` reads as
+/// `a.b`.
+pub(super) fn call_or_method_target(call: &FunctionCall) -> Option<String> {
     let Prefix::Name(name) = call.prefix() else {
         return None;
     };
@@ -255,7 +231,9 @@ pub(super) fn policy_call_target(call: &FunctionCall) -> Option<String> {
     None
 }
 
-pub(super) fn call_arguments(call: &FunctionCall) -> Vec<&Expression> {
+/// The explicit arguments of a plain or method call; a method call's
+/// implicit receiver is not included.
+pub(super) fn call_or_method_arguments(call: &FunctionCall) -> Vec<&Expression> {
     call.suffixes()
         .find_map(|suffix| match suffix {
             Suffix::Call(Call::AnonymousCall(FunctionArgs::Parentheses { arguments, .. })) => {

@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::analysis::{
     Finding, Location, ManifestEntry, ManifestSection, Resource, Rule, RuleMetadata, Severity,
-    manifest_glob_matches,
+    is_external_manifest_path, manifest_glob_matches,
 };
 
 const RULE_ID: &str = "FXSEC002";
@@ -90,7 +90,7 @@ fn analyze_manifest(
     }
 
     for entry in model.ui_pages.iter().chain(model.data_files.iter()) {
-        if is_external_path(&entry.value) {
+        if is_external_manifest_path(&entry.value) {
             continue;
         }
         let referenced = expand_entry(resource, entry);
@@ -125,7 +125,7 @@ fn expand_entries<'a>(
         .iter()
         .map(|entry| {
             let paths = expand_entry(resource, entry);
-            if paths.is_empty() && !is_external_path(&entry.value) {
+            if paths.is_empty() && !is_external_manifest_path(&entry.value) {
                 findings.push(finding(
                     manifest,
                     entry,
@@ -142,7 +142,7 @@ fn expand_entries<'a>(
 }
 
 fn expand_entry(resource: &Resource, entry: &ManifestEntry) -> Vec<String> {
-    if is_external_path(&entry.value) {
+    if is_external_manifest_path(&entry.value) {
         return Vec::new();
     }
     resource
@@ -172,10 +172,6 @@ fn finding(
             end_column: Some(entry.end_column),
         },
     }
-}
-
-fn is_external_path(path: &str) -> bool {
-    path.starts_with('@') || path.contains("://")
 }
 
 fn section_name(section: ManifestSection) -> &'static str {

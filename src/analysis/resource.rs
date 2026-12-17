@@ -10,7 +10,7 @@ use full_moon::{
     visitors::Visitor,
 };
 
-use crate::analysis::lua::{constant_string, constant_string_token};
+use crate::analysis::lua::{constant_string, constant_string_token, first_call_arguments};
 
 #[derive(Debug)]
 pub struct Workspace {
@@ -279,6 +279,12 @@ pub struct ManifestModel {
     pub server_only: bool,
 }
 
+/// Whether a manifest entry names a file outside the resource: another
+/// resource (`@name/...`) or a URL.
+pub fn is_external_manifest_path(path: &str) -> bool {
+    path.starts_with('@') || path.contains("://")
+}
+
 pub fn normalize_manifest_path(path: &str) -> String {
     path.trim_start_matches("./").replace('\\', "/")
 }
@@ -467,14 +473,6 @@ fn static_call_name(call: &FunctionCall) -> Option<String> {
         }
     }
     saw_call.then(|| name.token().to_string())
-}
-
-fn first_call_arguments(call: &FunctionCall) -> Option<&FunctionArgs> {
-    call.suffixes().find_map(|suffix| match suffix {
-        Suffix::Call(Call::AnonymousCall(arguments)) => Some(arguments),
-        Suffix::Call(Call::MethodCall(_)) => None,
-        _ => None,
-    })
 }
 
 fn last_call_arguments(call: &FunctionCall) -> Option<&FunctionArgs> {

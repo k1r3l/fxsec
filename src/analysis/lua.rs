@@ -1,10 +1,10 @@
 use full_moon::{
-    ast::{BinOp, Call, Expression, FunctionArgs, FunctionCall, Prefix, Suffix},
+    ast::{BinOp, Call, Expression, FunctionArgs, FunctionCall, Prefix, Suffix, UnOp},
     tokenizer::{TokenReference, TokenType},
 };
 
 pub const MAX_CONSTANT_STRING_BYTES: usize = 256;
-const MAX_CONSTANT_EXPRESSION_DEPTH: usize = 64;
+pub const MAX_CONSTANT_EXPRESSION_DEPTH: usize = 64;
 
 /// Evaluates the small, side-effect-free subset of Lua strings that manifests
 /// and rules need. Unsupported expressions deliberately remain unresolved.
@@ -87,7 +87,8 @@ pub fn call_string_argument(call: &FunctionCall, index: usize) -> Option<String>
     }
 }
 
-fn first_call_arguments(call: &FunctionCall) -> Option<&FunctionArgs> {
+/// The arguments of the first plain call suffix, not of a method call.
+pub fn first_call_arguments(call: &FunctionCall) -> Option<&FunctionArgs> {
     call.suffixes().find_map(|suffix| match suffix {
         Suffix::Call(Call::AnonymousCall(arguments)) => Some(arguments),
         Suffix::Call(Call::MethodCall(_)) => None,
@@ -152,4 +153,79 @@ pub fn decode_lua_string(raw: &str) -> Option<String> {
     }
 
     Some(output)
+}
+
+/// Evaluates a numeric literal, possibly negated or parenthesized.
+pub fn static_number(expression: &Expression) -> Option<f64> {
+    match expression {
+        Expression::Number(token) => token.token().to_string().parse().ok(),
+        Expression::Parentheses { expression, .. } => static_number(expression),
+        Expression::UnaryOperator {
+            unop: UnOp::Minus(_),
+            expression,
+        } => static_number(expression).map(|value| -value),
+        _ => None,
+    }
+}
+
+/// The Lua truth of an expression whose value is known statically: `nil`
+/// and `false` are false; `true`, numbers (including zero), strings
+/// (including the empty string), tables and functions are true.
+pub fn static_truth(expression: &Expression) -> Option<bool> {
+    match expression {
+        Expression::Symbol(token) => match token.token().to_string().as_str() {
+            "true" => Some(true),
+            "false" | "nil" => Some(false),
+            _ => None,
+        },
+        Expression::Number(_)
+        | Expression::String(_)
+        | Expression::TableConstructor(_)
+        | Expression::Function(_) => Some(true),
+        Expression::Parentheses { expression, .. } => static_truth(expression),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use full_moon::ast::{LocalAssignment, Stmt};
+
+    use super::*;
+    use crate::frontend::lua::parse_source;
+
+    /// Parses `local value = <expression>` and passes the expression to `check`.
+    fn with_expression<T>(source: &str, check: impl FnOnce(&Expression) -> T) -> T {
+        let parsed = parse_source(&format!("local value = {source}")).expect("source should parse");
+        let Some(Stmt::LocalAssignment(assignment)) = parsed.ast.nodes().stmts().next() else {
+            panic!("expected a local assignment");
+        };
+        let assignment: &LocalAssignment = assignment;
+        check(assignment.expressions().iter().next().expect("one value"))
+    }
+
+    #[test]
+    fn static_number_reads_negated_and_parenthesized_literals() {
+        assert_eq!(with_expression("(-(2))", static_number), Some(-2.0));
+        assert_eq!(with_expression("1.5", static_number), Some(1.5));
+        assert_eq!(with_expression("amount", static_number), None);
+        assert_eq!(with_expression("1 + 1", static_number), None);
+    }
+
+    #[test]
+    fn static_truth_follows_lua_truthiness() {
+        for truthy in ["true", "0", "''", "{}", "function() end", "(1)"] {
+            assert_eq!(
+                with_expression(truthy, static_truth),
+                Some(true),
+                "{truthy}"
+            );
+        }
+        for falsy in ["false", "nil", "(nil)"] {
+            assert_eq!(with_expression(falsy, static_truth), Some(false), "{falsy}");
+        }
+        for unknown in ["value", "not value", "f()"] {
+            assert_eq!(with_expression(unknown, static_truth), None, "{unknown}");
+        }
+    }
 }
