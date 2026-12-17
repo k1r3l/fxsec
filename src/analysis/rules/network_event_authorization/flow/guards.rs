@@ -2,19 +2,29 @@
 //! framework permission), distance to a server position, and checks that
 //! depend on client data.
 
-use full_moon::ast::{BinOp, Expression, Suffix, UnOp, Var};
+use full_moon::ast::{BinOp, Expression, Index, Suffix, UnOp, Var};
 
 use super::{
     FlowVisitor, ValueFact,
     syntax::{
         bound_rejection, call_or_method_arguments, call_or_method_target, collect_or_terms,
-        comparison_proves_not_greater, condition_proves, is_type_rejection, without_parentheses,
+        comparison_proves_not_greater, condition_proves, is_type_rejection, static_field_path,
+        without_parentheses,
     },
 };
 
 impl FlowVisitor<'_> {
     pub(super) fn record_condition_guard(&mut self, condition: &Expression, truth: bool) {
-        self.guards.client_controlled |= self.condition_uses_client_data(condition);
+        let mut listed = Vec::new();
+        if self.client_data_in(condition, Some(&mut listed)) {
+            self.guards.client_controlled = true;
+        } else {
+            for key in listed {
+                if !self.guards.listed_keys.contains(&key) {
+                    self.guards.listed_keys.push(key);
+                }
+            }
+        }
         self.guards.authorization |= self.condition_is_authorization(condition, !truth);
         self.guards.ace_privilege |= self.condition_is_ace_privilege(condition, !truth);
         self.apply_transaction_guard(condition, truth);
@@ -25,23 +35,52 @@ impl FlowVisitor<'_> {
     }
 
     pub(super) fn condition_uses_client_data(&self, expression: &Expression) -> bool {
+        self.client_data_in(expression, None)
+    }
+
+    /// Whether `expression` reads client data. With `listed`, a client key
+    /// looked up in a server list, as in `Config.Items[item]`, is collected
+    /// there instead.
+    fn client_data_in(
+        &self,
+        expression: &Expression,
+        mut listed: Option<&mut Vec<String>>,
+    ) -> bool {
+        if let Some(keys) = listed.as_deref_mut()
+            && let Some(key) = self.server_listed_key(expression)
+        {
+            keys.push(key);
+            return false;
+        }
+        // Operators are read through their operands, so a listed key inside
+        // `not Config.Items[item] or flag` is still collected.
+        match expression {
+            Expression::BinaryOperator { lhs, rhs, .. } => {
+                let left = self.client_data_in(lhs, listed.as_deref_mut());
+                let right = self.client_data_in(rhs, listed.as_deref_mut());
+                return left || right || self.fact(expression).is_client_influenced();
+            }
+            Expression::Parentheses {
+                expression: inner, ..
+            }
+            | Expression::UnaryOperator {
+                expression: inner, ..
+            } => {
+                return self.client_data_in(inner, listed)
+                    || self.fact(expression).is_client_influenced();
+            }
+            _ => {}
+        }
         if self.fact(expression).is_client_influenced() {
             return true;
         }
         match expression {
             Expression::FunctionCall(call) => call_or_method_arguments(call)
                 .iter()
-                .any(|argument| self.condition_uses_client_data(argument)),
-            Expression::BinaryOperator { lhs, rhs, .. } => {
-                self.condition_uses_client_data(lhs) || self.condition_uses_client_data(rhs)
-            }
-            Expression::Parentheses { expression, .. }
-            | Expression::UnaryOperator { expression, .. } => {
-                self.condition_uses_client_data(expression)
-            }
+                .any(|argument| self.client_data_in(argument, listed.as_deref_mut())),
             Expression::Var(Var::Expression(variable)) => variable.suffixes().any(|suffix| {
-                matches!(suffix, Suffix::Index(full_moon::ast::Index::Brackets { expression, .. })
-                    if self.condition_uses_client_data(expression))
+                matches!(suffix, Suffix::Index(Index::Brackets { expression, .. })
+                    if self.client_data_in(expression, None))
             }),
             _ => false,
         }
@@ -183,5 +222,79 @@ impl FlowVisitor<'_> {
         for name in bounded {
             self.bind(name, ValueFact::Bounded);
         }
+    }
+
+    /// Narrows client values the condition proves to be keys of a
+    /// server-configured table, such as `item` after
+    /// `if not Config.AllowedItems[item] then return end`. The client still
+    /// picks the value, but only from the keys the server lists, so it is
+    /// bounded like a value checked against a static range.
+    pub(super) fn mark_server_listed_keys(&mut self, condition: &Expression, truth: bool) {
+        let mut keys = Vec::new();
+        self.client_data_in(condition, Some(&mut keys));
+        keys.retain(|key| {
+            condition_proves(condition, truth, &|atom, holds| {
+                holds
+                    && (self.server_listed_key(atom).as_deref() == Some(key.as_str())
+                        || matches!(
+                            without_parentheses(atom),
+                            Expression::BinaryOperator { lhs, binop: BinOp::TildeEqual(_), rhs }
+                                if is_nil(rhs)
+                                    && self.server_listed_key(lhs).as_deref() == Some(key.as_str())
+                        ))
+            })
+        });
+        for key in keys {
+            // A narrowing, not an assignment: the value is the same.
+            self.facts.insert(key, ValueFact::Bounded);
+        }
+    }
+
+    /// The client key of `Config.Items[key]`, a lookup in a
+    /// server-configured table through a static field path.
+    pub(super) fn server_listed_key(&self, lookup: &Expression) -> Option<String> {
+        let Expression::Var(Var::Expression(variable)) = without_parentheses(lookup) else {
+            return None;
+        };
+        let suffixes = variable.suffixes().collect::<Vec<_>>();
+        let (Suffix::Index(Index::Brackets { expression, .. }), table) = suffixes.split_last()?
+        else {
+            return None;
+        };
+        let key = expression_path(expression)?;
+        (table
+            .iter()
+            .all(|suffix| matches!(suffix, Suffix::Index(Index::Dot { .. })))
+            && self.fact(expression).is_client_influenced()
+            && self.fact(lookup) == ValueFact::ServerConfigured)
+            .then_some(key)
+    }
+
+    /// Whether a guard condition read on this path is client data, other
+    /// than a client key checked against a server list whose value is
+    /// one of `granted`: `if Config.Items[item] then AddItem(src, item)`
+    /// validates the item, while `if Config.Jobs[job] then` lets the
+    /// client claim a job.
+    pub(super) fn client_guard_for(&self, granted: &[Option<&Expression>]) -> bool {
+        self.guards.client_controlled
+            || self.guards.listed_keys.iter().any(|key| {
+                !granted
+                    .iter()
+                    .flatten()
+                    .any(|value| expression_path(value).as_deref() == Some(key.as_str()))
+            })
+    }
+}
+
+fn is_nil(expression: &Expression) -> bool {
+    matches!(without_parentheses(expression), Expression::Symbol(token) if token.token().to_string() == "nil")
+}
+
+/// The name or static field path an expression reads, such as `data.item`.
+fn expression_path(expression: &Expression) -> Option<String> {
+    match without_parentheses(expression) {
+        Expression::Var(Var::Name(name)) => Some(name.token().to_string()),
+        Expression::Var(Var::Expression(variable)) => static_field_path(variable),
+        _ => None,
     }
 }

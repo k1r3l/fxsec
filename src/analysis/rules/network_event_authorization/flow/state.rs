@@ -65,6 +65,9 @@ pub(super) struct Guards {
     pub(super) cooldown_table: Option<String>,
     pub(super) cooldown_written_table: Option<String>,
     pub(super) client_controlled: bool,
+    /// Client keys a guard condition checked against a server list, and no
+    /// other client data; see `FlowVisitor::client_guard_for`.
+    pub(super) listed_keys: Vec<String>,
     /// The name bound to the triggering client's player object.
     pub(super) source_player: Option<SourcePlayer>,
     /// Names bound to a part of a server-side player object on the path
@@ -149,6 +152,12 @@ impl Guards {
                 &other.cooldown_written_table,
             ),
             client_controlled: self.client_controlled && other.client_controlled,
+            listed_keys: self
+                .listed_keys
+                .iter()
+                .filter(|key| other.listed_keys.contains(key))
+                .cloned()
+                .collect(),
             source_player: same_option(&self.source_player, &other.source_player),
             player_views: self
                 .player_views

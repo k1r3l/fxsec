@@ -238,6 +238,57 @@ do
   end)
 end
 
+-- @case id=E1.17 class=1 expect=detect rule=unguarded-reward severity=MEDIUM
+-- A server list limits which item the client picks, but not how often.
+do
+  RegisterNetEvent('sast:E1.17:giveListedItem', function(item)
+    if not Config.allowedItems[item] then return end
+    exports.ox_inventory:AddItem(source, item, 1)
+  end)
+end
+
+-- @case id=E1.18 class=1 expect=clean rule=client-value-to-sink strict=yes
+-- A listed item behind a cooldown and a proximity check.
+do
+  local cd = {}
+  RegisterNetEvent('sast:E1.18:pickListedItem', function(data)
+    if (cd[source] or 0) > GetGameTimer() then return end
+    cd[source] = GetGameTimer() + 30000
+    if #(GetEntityCoords(GetPlayerPed(source)) - Config.zone) > 5 then return end
+    if Config.allowedItems[data.item] ~= nil then
+      exports.ox_inventory:AddItem(source, data.item, 1)
+    end
+  end)
+end
+
+-- @case id=E1.19 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- A table the handler file owns is not a server list: other code may fill it.
+do
+  local pending = {}
+  RegisterNetEvent('sast:E1.19:givePendingItem', function(item)
+    if not pending[item] then return end
+    exports.ox_inventory:AddItem(source, item, 1)
+  end)
+end
+
+-- @case id=E1.20 class=1 expect=detect rule=guard-on-client-data severity=HIGH
+-- A key the client claims from a server list does not authorize a grant.
+do
+  RegisterNetEvent('sast:E1.20:giveJobWeapon', function(data)
+    if not Config.jobs[data.job] then return end
+    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+  end)
+end
+
+-- @case id=E1.21 class=1 expect=detect rule=guard-on-client-data severity=HIGH
+-- A client flag beside the list check still guards the grant.
+do
+  RegisterNetEvent('sast:E1.21:giveListedFlag', function(item, isPolice)
+    if not Config.allowedItems[item] or not isPolice then return end
+    exports.ox_inventory:AddItem(source, item, 1)
+  end)
+end
+
 -- Class 2: client-controlled identity
 
 -- @case id=E2.01 class=2 expect=detect rule=client-identity severity=HIGH

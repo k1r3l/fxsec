@@ -246,7 +246,8 @@ impl FlowVisitor<'_> {
         let arguments = call_or_method_arguments(call);
 
         if target == "DropPlayer" && !self.guards.authorization {
-            let severity = if self.guards.client_controlled
+            let client_guard = self.client_guard_for(&[arguments.first().copied()]);
+            let severity = if client_guard
                 || arguments
                     .first()
                     .is_some_and(|argument| self.fact(argument).is_client_controlled())
@@ -255,7 +256,7 @@ impl FlowVisitor<'_> {
             } else {
                 Severity::Medium
             };
-            let category = if self.guards.client_controlled {
+            let category = if client_guard {
                 "guard-on-client-data"
             } else {
                 "missing-authorization"
@@ -453,7 +454,7 @@ impl FlowVisitor<'_> {
             self.guards.payment.paid_fixed_item = false;
             return;
         }
-        if self.guards.client_controlled && !self.guards.reward_is_protected() {
+        if self.client_guard_for(&[amount]) && !self.guards.reward_is_protected() {
             self.report(
                 call,
                 Severity::High,
@@ -493,7 +494,7 @@ impl FlowVisitor<'_> {
         let is_weapon = sink
             .item
             .is_some_and(|item| item.to_string().contains("weapon_"));
-        if self.guards.client_controlled
+        if self.client_guard_for(&[sink.item, sink.amount])
             && !self.guards.authorization
             && !self.paid_fixed_grant(sink)
         {
@@ -527,7 +528,10 @@ impl FlowVisitor<'_> {
     /// with a cooldown, as money rewards do.
     fn is_unguarded_item_reward(&self, sink: &SinkCall) -> bool {
         sink.item.is_some_and(|item| {
-            matches!(item, Expression::String(_)) || self.fact(item) == ValueFact::ServerConfigured
+            matches!(item, Expression::String(_))
+                || self.fact(item) == ValueFact::ServerConfigured
+                // A client choice among the items a server list allows.
+                || self.fact(item).is_bounded_client_value()
         }) && sink
             .amount
             .is_none_or(|amount| self.is_server_reward_amount(amount))

@@ -801,6 +801,7 @@ impl<'a> FlowVisitor<'a> {
             let truth = static_truth(condition);
             if truth != Some(false) {
                 self.record_condition_guard(condition, true);
+                self.mark_server_listed_keys(condition, true);
                 self.analyze_block(block);
                 if !self.terminated && !block_returns(block) {
                     outcomes.push((self.facts.clone(), self.guards.clone()));
@@ -838,6 +839,7 @@ impl<'a> FlowVisitor<'a> {
                 && static_truth(statement.condition()) != Some(false)
             {
                 self.mark_bounded_client_values(statement.condition());
+                self.mark_server_listed_keys(statement.condition(), false);
             }
             outcomes.push((self.facts.clone(), self.guards.clone()));
             rebound_outcomes.push(self.rebound_table_paths.clone());
