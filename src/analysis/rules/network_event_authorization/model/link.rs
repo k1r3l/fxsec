@@ -1,3 +1,5 @@
+use std::rc::Rc;
+
 use crate::analysis::Resource;
 use crate::policy::Policy;
 
@@ -20,6 +22,7 @@ impl EventModel {
             .into_iter()
             .map(|source| collector.collect_source(source))
             .collect::<Vec<_>>();
+        let globals = Rc::new(collector.global_functions());
 
         let registered_events = source_events
             .iter()
@@ -54,6 +57,7 @@ impl EventModel {
                         handler,
                         helpers,
                         core_aliases,
+                        local_names,
                         line,
                         column,
                         ..
@@ -63,13 +67,15 @@ impl EventModel {
                                 event_name,
                                 HandlerKind::NetworkEvent,
                                 handler,
-                                HandlerContext::new(
-                                    source.path.clone(),
+                                HandlerContext {
+                                    path: source.path.clone(),
                                     helpers,
                                     core_aliases,
+                                    local_names,
+                                    globals: Rc::clone(&globals),
                                     line,
                                     column,
-                                ),
+                                },
                             ));
                         }
                     }
@@ -79,6 +85,7 @@ impl EventModel {
                         handler,
                         helpers,
                         core_aliases,
+                        local_names,
                         line,
                         column,
                         ..
@@ -89,13 +96,15 @@ impl EventModel {
                                 HandlerKind::Callback,
                                 signature,
                                 handler,
-                                HandlerContext::new(
-                                    source.path.clone(),
+                                HandlerContext {
+                                    path: source.path.clone(),
                                     helpers,
                                     core_aliases,
+                                    local_names,
+                                    globals: Rc::clone(&globals),
                                     line,
                                     column,
-                                ),
+                                },
                             ));
                         }
                     }
@@ -104,6 +113,7 @@ impl EventModel {
                         handler,
                         helpers,
                         core_aliases,
+                        local_names,
                         path,
                         line,
                         column,
@@ -135,13 +145,15 @@ impl EventModel {
                             event_name,
                             HandlerKind::NetworkEvent,
                             handler,
-                            HandlerContext::new(
-                                source.path.clone(),
+                            HandlerContext {
+                                path: source.path.clone(),
                                 helpers,
                                 core_aliases,
+                                local_names,
+                                globals: Rc::clone(&globals),
                                 line,
                                 column,
-                            ),
+                            },
                         ));
                     }
                 }

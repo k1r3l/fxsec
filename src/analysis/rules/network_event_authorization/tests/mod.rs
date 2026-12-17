@@ -33,6 +33,33 @@ fn findings_for(source: &str) -> Vec<Finding> {
     InsecureNetworkEventRule.analyze(&resource)
 }
 
+/// Findings for server files loaded in the order given, as the manifest
+/// lists them.
+fn findings_for_server_files(files: &[(&str, &str)]) -> Vec<Finding> {
+    let root = PathBuf::from("fixture");
+    let scripts = files
+        .iter()
+        .map(|(path, _)| format!("'{path}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let manifest = ResourceManifest::new(
+        root.clone(),
+        root.join("fxmanifest.lua"),
+        parse_source(&format!("server_scripts {{ {scripts} }}"))
+            .expect("test manifest should parse")
+            .ast,
+    );
+    let resource = Resource::new(
+        root.clone(),
+        files
+            .iter()
+            .map(|(path, source)| source_file(&root, path, source))
+            .collect(),
+    )
+    .with_manifests(vec![manifest]);
+    InsecureNetworkEventRule.analyze(&resource)
+}
+
 fn handler_names(source: &str) -> Vec<String> {
     let resource = resource_with_source("server/events.lua", source, ExecutionSide::Server);
     super::model::EventModel::from_resource(&resource)

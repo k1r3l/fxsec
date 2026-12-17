@@ -161,7 +161,11 @@ impl Visitor for EventCollector {
         if target.contains('.') {
             self.mark_native_field_write(&target);
         } else {
-            self.assign(target, Binding::Unknown);
+            let is_global = self.scopes.iter().all(|scope| !scope.contains_key(&target));
+            self.assign(target.clone(), Binding::Unknown);
+            if is_global {
+                self.record_global_function(target, function.body());
+            }
         }
     }
 
@@ -269,6 +273,7 @@ impl Visitor for EventCollector {
                     handler: self.handler_argument(call, 1),
                     helpers,
                     core_aliases: self.visible_core_aliases(),
+                    local_names: self.local_names(),
                     path: self.branch_path.clone(),
                     line,
                     column,

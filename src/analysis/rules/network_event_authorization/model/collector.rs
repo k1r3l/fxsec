@@ -21,6 +21,7 @@ use super::registration::{
     HandlerSignature, NATIVE_FIELD_PATHS, NATIVE_ROOTS, NETWORK_REGISTRATION_TARGETS,
     RegistrationAlias, registration_alias_for_target,
 };
+use super::{GlobalFunction, GlobalFunctions};
 
 mod visitor;
 
@@ -45,6 +46,7 @@ pub(super) enum Registration {
         handler: Option<FunctionBody>,
         helpers: HashMap<String, FunctionBody>,
         core_aliases: HashMap<String, String>,
+        local_names: HashSet<String>,
         path: Vec<(usize, usize)>,
         line: usize,
         column: usize,
@@ -55,6 +57,7 @@ pub(super) enum Registration {
         handler: Option<FunctionBody>,
         helpers: HashMap<String, FunctionBody>,
         core_aliases: HashMap<String, String>,
+        local_names: HashSet<String>,
         line: usize,
         column: usize,
     },
@@ -63,6 +66,7 @@ pub(super) enum Registration {
         handler: Option<FunctionBody>,
         helpers: HashMap<String, FunctionBody>,
         core_aliases: HashMap<String, String>,
+        local_names: HashSet<String>,
         path: Vec<(usize, usize)>,
         line: usize,
         column: usize,
@@ -80,6 +84,11 @@ pub(super) struct EventCollector {
     scope_ids: Vec<usize>,
     next_scope_id: usize,
     globals: HashMap<String, Binding>,
+    /// Global functions declared at file level so far, by name; `None` once
+    /// the name is assigned anything else or declared where it may not run.
+    global_functions: HashMap<String, Option<GlobalFunction>>,
+    /// How many loop bodies enclose the statement being visited.
+    loop_depth: usize,
     invalidated_native_fields: HashSet<String>,
     execution_contexts: Vec<bool>,
     top_level_continues: bool,
@@ -249,6 +258,39 @@ impl EventCollector {
         }
     }
 
+    /// The global functions the collected files leave declared.
+    pub(super) fn global_functions(&self) -> GlobalFunctions {
+        self.global_functions
+            .iter()
+            .filter_map(|(name, function)| Some((name.clone(), function.clone()?)))
+            .collect()
+    }
+
+    /// Records `function name(...) ... end` for a name with no visible local.
+    /// Only a declaration at file level, outside any branch, loop or
+    /// function, is sure to have run before an event arrives.
+    pub(super) fn record_global_function(&mut self, name: String, body: &FunctionBody) {
+        let at_file_level = self.function_continues.is_empty()
+            && self.branch_path.is_empty()
+            && self.loop_depth == 0;
+        let function = at_file_level.then(|| GlobalFunction {
+            body: body.clone(),
+            helpers: self.visible_functions(),
+            core_aliases: self.visible_core_aliases(),
+            local_names: self.local_names(),
+            path: self.path.clone(),
+        });
+        self.global_functions.insert(name, function);
+    }
+
+    /// Every name bound in a visible local scope.
+    pub(super) fn local_names(&self) -> HashSet<String> {
+        self.scopes
+            .iter()
+            .flat_map(|scope| scope.keys().cloned())
+            .collect()
+    }
+
     pub(super) fn incomplete_path(&self) -> Option<&PathBuf> {
         self.incomplete_path.as_ref()
     }
@@ -278,6 +320,7 @@ impl EventCollector {
         may_skip: bool,
     ) {
         let baseline = self.branch_state();
+        self.loop_depth += 1;
         for _ in 0..iterations {
             if !self.is_executing() {
                 break;
@@ -299,6 +342,7 @@ impl EventCollector {
                 break;
             }
         }
+        self.loop_depth -= 1;
         let after_iteration = self.branch_state();
         self.merge_branch_states(if may_skip {
             vec![baseline, after_iteration]
@@ -585,6 +629,7 @@ impl EventCollector {
         } else {
             // A bare assignment without a visible local writes a Lua global.
             // Keep its value so subsequent calls cannot assume the original native.
+            self.global_functions.insert(name.clone(), None);
             self.globals.insert(name, binding);
         }
     }
@@ -863,6 +908,7 @@ impl EventCollector {
                 handler: self.handler_argument(call, 1),
                 helpers,
                 core_aliases: self.visible_core_aliases(),
+                local_names: self.local_names(),
                 path: self.branch_path.clone(),
                 line,
                 column,
@@ -885,6 +931,7 @@ impl EventCollector {
                 handler: self.handler_argument(call, 1),
                 helpers,
                 core_aliases: self.visible_core_aliases(),
+                local_names: self.local_names(),
                 line,
                 column,
             });

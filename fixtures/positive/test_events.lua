@@ -227,6 +227,17 @@ do
   end)
 end
 
+-- @case id=E1.16 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- The sink is inside a global helper, which any server file may declare.
+do
+  function SastE116GiveMoney(target, value)
+    exports.qbx_core:AddMoney(target, 'cash', value, 'pay')
+  end
+  RegisterNetEvent('sast:E1.16:payGlobalHelper', function(amount)
+    SastE116GiveMoney(source, amount)
+  end)
+end
+
 -- Class 2: client-controlled identity
 
 -- @case id=E2.01 class=2 expect=detect rule=client-identity severity=HIGH

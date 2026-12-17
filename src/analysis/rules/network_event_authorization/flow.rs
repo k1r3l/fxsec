@@ -14,7 +14,7 @@ use full_moon::ast::{
 
 use crate::analysis::Finding;
 
-use super::model::{EventModel, Handler, ParameterTrust};
+use super::model::{EventModel, GlobalFunctions, Handler, ParameterTrust};
 use crate::policy::{CooldownSpec, Policy};
 
 mod cooldowns;
@@ -59,6 +59,9 @@ struct FlowVisitor<'a> {
     definitely_rebound_paths: HashSet<String>,
     helpers: &'a HashMap<String, FunctionBody>,
     core_aliases: &'a HashMap<String, String>,
+    /// File locals that hide global functions of the same name.
+    local_names: &'a HashSet<String>,
+    globals: &'a GlobalFunctions,
     active_helpers: HashSet<String>,
     guards: Guards,
     terminated: bool,
@@ -106,6 +109,8 @@ impl<'a> FlowVisitor<'a> {
             definitely_rebound_paths: HashSet::new(),
             helpers: &handler.helpers,
             core_aliases: &handler.core_aliases,
+            local_names: &handler.local_names,
+            globals: &handler.globals,
             active_helpers: HashSet::new(),
             guards: Guards::default(),
             terminated: false,
@@ -848,7 +853,18 @@ impl FlowVisitor<'_> {
         if self.is_shadowed_root(&target) {
             return;
         }
-        let Some(helper) = self.helpers.get(&target).cloned() else {
+        // A same-file local function wins; otherwise a bare name not hidden
+        // by a file local may name a global function of any server file,
+        // which runs with the locals of its own file.
+        let global = (!self.helpers.contains_key(&target) && !self.local_names.contains(&target))
+            .then(|| self.globals.get(&target))
+            .flatten();
+        let Some(helper) = self
+            .helpers
+            .get(&target)
+            .or(global.map(|global| &global.body))
+            .cloned()
+        else {
             self.inspect_sink(call);
             return;
         };
@@ -881,7 +897,7 @@ impl FlowVisitor<'_> {
             }
         }
         let mut child = Self {
-            path: self.path,
+            path: global.map_or(self.path, |global| global.path.as_path()),
             policy: self.policy,
             cooldowns: self.cooldowns,
             resource_name: self.resource_name,
@@ -898,8 +914,10 @@ impl FlowVisitor<'_> {
             local_rebound_scopes: Vec::new(),
             rebound_table_paths: self.rebound_table_paths.clone(),
             definitely_rebound_paths: helper_rebounds,
-            helpers: self.helpers,
-            core_aliases: self.core_aliases,
+            helpers: global.map_or(self.helpers, |global| &global.helpers),
+            core_aliases: global.map_or(self.core_aliases, |global| &global.core_aliases),
+            local_names: global.map_or(self.local_names, |global| &global.local_names),
+            globals: self.globals,
             active_helpers: self.active_helpers.clone(),
             guards: self.guards.clone(),
             terminated: false,

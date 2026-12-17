@@ -1,6 +1,7 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
+    rc::Rc,
 };
 
 use full_moon::ast::{FunctionBody, Parameter};
@@ -43,9 +44,29 @@ pub(crate) struct Handler {
     /// File-level names bound to a framework table under another name when
     /// the handler was registered, mapped to the table's canonical path.
     pub core_aliases: HashMap<String, String>,
+    /// Names bound to file locals where the handler was registered. Such a
+    /// name hides a global function of the same name.
+    pub local_names: HashSet<String>,
+    /// Global functions of the resource's server files, by name.
+    pub globals: Rc<GlobalFunctions>,
     pub path: PathBuf,
     pub line: usize,
     pub column: usize,
+}
+
+/// The global functions the server files of a resource declare with
+/// `function Name(...) ... end` at file level, by name. A name assigned
+/// anything else, or declared in a branch, loop or function, is left out.
+pub(crate) type GlobalFunctions = HashMap<String, GlobalFunction>;
+
+/// A global function and what its body sees where it is declared.
+#[derive(Clone, Debug)]
+pub(crate) struct GlobalFunction {
+    pub body: FunctionBody,
+    pub helpers: HashMap<String, FunctionBody>,
+    pub core_aliases: HashMap<String, String>,
+    pub local_names: HashSet<String>,
+    pub path: PathBuf,
 }
 
 #[derive(Default)]
@@ -73,26 +94,10 @@ struct HandlerContext {
     path: PathBuf,
     helpers: HashMap<String, FunctionBody>,
     core_aliases: HashMap<String, String>,
+    local_names: HashSet<String>,
+    globals: Rc<GlobalFunctions>,
     line: usize,
     column: usize,
-}
-
-impl HandlerContext {
-    fn new(
-        path: PathBuf,
-        helpers: HashMap<String, FunctionBody>,
-        core_aliases: HashMap<String, String>,
-        line: usize,
-        column: usize,
-    ) -> Self {
-        Self {
-            path,
-            helpers,
-            core_aliases,
-            line,
-            column,
-        }
-    }
 }
 
 fn build_handler(
@@ -131,6 +136,8 @@ fn build_handler_with_signature(
         body,
         helpers: context.helpers,
         core_aliases: context.core_aliases,
+        local_names: context.local_names,
+        globals: context.globals,
         path: context.path,
         line: context.line,
         column: context.column,

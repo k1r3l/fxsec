@@ -726,3 +726,105 @@ fn a_handler_parameter_can_shadow_a_visible_helper() {
     assert_eq!(findings.len(), 1);
     assert!(findings[0].message.contains("[client-value-to-sink]"));
 }
+
+fn client_sink_findings(findings: &[Finding]) -> Vec<(String, usize)> {
+    findings
+        .iter()
+        .filter(|finding| finding.message.contains("Client-controlled value"))
+        .map(|finding| {
+            (
+                finding.location.path.to_string_lossy().replace('\\', "/"),
+                finding.location.line,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn follows_a_global_helper_declared_in_another_server_file() {
+    let findings = findings_for_server_files(&[
+        (
+            "server/events.lua",
+            "RegisterNetEvent('pay', function(amount)\n    GiveMoney(source, amount)\nend)",
+        ),
+        (
+            "server/helpers.lua",
+            "function GiveMoney(target, value)\n    exports.qbx_core:AddMoney(target, 'cash', value)\nend",
+        ),
+    ]);
+
+    assert_eq!(
+        client_sink_findings(&findings),
+        [("fixture/server/helpers.lua".to_owned(), 2)]
+    );
+}
+
+#[test]
+fn a_global_helper_returns_client_data_across_files() {
+    let findings = findings_for_server_files(&[
+        (
+            "server/helpers.lua",
+            "function Clean(value)\n    return value\nend",
+        ),
+        (
+            "server/events.lua",
+            "RegisterNetEvent('pay', function(amount)\n    exports.qbx_core:AddMoney(source, 'cash', Clean(amount))\nend)",
+        ),
+    ]);
+
+    assert_eq!(
+        client_sink_findings(&findings),
+        [("fixture/server/events.lua".to_owned(), 2)]
+    );
+}
+
+#[test]
+fn a_file_local_hides_a_global_helper_of_the_same_name() {
+    // The handler calls its own file's local, which does not pay; the global
+    // of the same name in the other file is never reached.
+    let findings = findings_for_server_files(&[
+        (
+            "server/helpers.lua",
+            "function GiveMoney(target, value)\n    exports.qbx_core:AddMoney(target, 'cash', value)\nend",
+        ),
+        (
+            "server/events.lua",
+            "local GiveMoney = print\nRegisterNetEvent('pay', function(amount)\n    GiveMoney(source, amount)\nend)",
+        ),
+    ]);
+
+    assert!(client_sink_findings(&findings).is_empty(), "{findings:#?}");
+}
+
+#[test]
+fn a_global_helper_reassigned_later_is_not_followed() {
+    let findings = findings_for_server_files(&[
+        (
+            "server/helpers.lua",
+            "function GiveMoney(target, value)\n    exports.qbx_core:AddMoney(target, 'cash', value)\nend",
+        ),
+        ("server/override.lua", "GiveMoney = print"),
+        (
+            "server/events.lua",
+            "RegisterNetEvent('pay', function(amount)\n    GiveMoney(source, amount)\nend)",
+        ),
+    ]);
+
+    assert!(client_sink_findings(&findings).is_empty(), "{findings:#?}");
+}
+
+#[test]
+fn a_global_helper_declared_in_a_branch_is_not_followed() {
+    let findings = findings_for_server_files(&[
+        (
+            "server/helpers.lua",
+            "if Config.Pay then\n    function GiveMoney(target, value)\n        exports.qbx_core:AddMoney(target, 'cash', value)\n    end\nend",
+        ),
+        (
+            "server/events.lua",
+            "RegisterNetEvent('pay', function(amount)\n    GiveMoney(source, amount)\nend)",
+        ),
+    ]);
+
+    assert!(client_sink_findings(&findings).is_empty(), "{findings:#?}");
+}
