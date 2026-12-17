@@ -650,7 +650,7 @@ impl EventCollector {
         }
         self.core_objects
             .iter()
-            .find(|core| core.factory.as_deref() == Some(target.as_str()))
+            .find(|core| core.source.factory() == Some(target.as_str()))
             .map(|core| core.root.clone())
     }
 
@@ -672,7 +672,7 @@ impl EventCollector {
         let Some(root) = self
             .core_objects
             .iter()
-            .find(|core| core.event.as_deref() == Some(event.as_str()))
+            .find(|core| core.source.event() == Some(event.as_str()))
             .map(|core| core.root.clone())
         else {
             return;

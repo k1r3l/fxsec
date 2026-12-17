@@ -1,7 +1,7 @@
 //! The contracts a policy declares, and the checks each one must pass
 //! before it joins a policy.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, num::NonZeroUsize};
 
 use anyhow::{Result, anyhow, bail};
 use serde::Deserialize;
@@ -73,22 +73,67 @@ pub struct PlayerMethodSpec {
 /// `root`, so `root`-based contracts such as callbacks stay recognized
 /// through that variable. Exactly one of `factory` and `event` is set.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawCoreObjectSpec")]
 pub struct CoreObjectSpec {
-    #[serde(default)]
-    pub factory: Option<String>,
-    #[serde(default)]
-    pub event: Option<String>,
+    pub source: CoreObjectSource,
     pub root: String,
 }
 
-impl CoreObjectSpec {
-    /// The factory target or event name that identifies this contract.
-    pub(super) fn key(&self) -> &str {
-        self.factory
-            .as_deref()
-            .or(self.event.as_deref())
-            .unwrap_or_default()
+/// How a core object is obtained: from a factory call or a local event.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CoreObjectSource {
+    Factory(String),
+    Event(String),
+}
+
+impl CoreObjectSource {
+    /// The factory target, for a factory source.
+    pub fn factory(&self) -> Option<&str> {
+        match self {
+            Self::Factory(factory) => Some(factory),
+            Self::Event(_) => None,
+        }
+    }
+
+    /// The event name, for an event source.
+    pub fn event(&self) -> Option<&str> {
+        match self {
+            Self::Event(event) => Some(event),
+            Self::Factory(_) => None,
+        }
+    }
+
+    /// The factory target or event name.
+    fn key(&self) -> &str {
+        match self {
+            Self::Factory(key) | Self::Event(key) => key,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCoreObjectSpec {
+    #[serde(default)]
+    factory: Option<String>,
+    #[serde(default)]
+    event: Option<String>,
+    root: String,
+}
+
+impl TryFrom<RawCoreObjectSpec> for CoreObjectSpec {
+    type Error = &'static str;
+
+    fn try_from(raw: RawCoreObjectSpec) -> Result<Self, Self::Error> {
+        let source = match (raw.factory, raw.event) {
+            (Some(factory), None) => CoreObjectSource::Factory(factory),
+            (None, Some(event)) => CoreObjectSource::Event(event),
+            _ => return Err("a core object declares exactly one of `factory` and `event`"),
+        };
+        Ok(Self {
+            source,
+            root: raw.root,
+        })
     }
 }
 
@@ -105,23 +150,22 @@ pub struct PermissionCheckSpec {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PermissionArguments {
-    identity: usize,
-    permission: usize,
+    identity: ArgPosition,
+    permission: ArgPosition,
 }
 
 impl PermissionArguments {
     /// Zero-based index of the checked player's identity.
     pub fn identity(&self) -> usize {
-        self.identity - 1
+        self.identity.index()
     }
     /// Zero-based index of the permission name.
     pub fn permission(&self) -> usize {
-        self.permission - 1
+        self.permission.index()
     }
     pub(super) fn is_valid(&self) -> bool {
-        let range = 1..=MAX_ARGUMENT_POSITION;
-        range.contains(&self.identity)
-            && range.contains(&self.permission)
+        self.identity.is_supported()
+            && self.permission.is_supported()
             && self.identity != self.permission
     }
 }
@@ -139,13 +183,55 @@ pub struct SqlQuerySpec {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SqlArguments {
-    query: usize,
+    query: ArgPosition,
 }
 
 impl SqlArguments {
     /// Zero-based index of the SQL text.
     pub fn query(&self) -> usize {
-        self.query - 1
+        self.query.index()
+    }
+}
+
+/// Where an inventory contract's call is found: a function `target`, whose
+/// arguments name the player, or a `method` on a player object returned by a
+/// configured player lookup, whose receiver is the player.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CallSite {
+    Target(String),
+    Method(String),
+}
+
+impl CallSite {
+    fn new(target: Option<String>, method: Option<String>) -> Result<Self, &'static str> {
+        match (target, method) {
+            (Some(target), None) => Ok(Self::Target(target)),
+            (None, Some(method)) => Ok(Self::Method(method)),
+            _ => Err("an inventory contract declares exactly one of `target` and `method`"),
+        }
+    }
+
+    /// The function target, for a function contract.
+    pub fn target(&self) -> Option<&str> {
+        match self {
+            Self::Target(target) => Some(target),
+            Self::Method(_) => None,
+        }
+    }
+
+    /// The method path, for a player method contract.
+    pub fn method(&self) -> Option<&str> {
+        match self {
+            Self::Method(method) => Some(method),
+            Self::Target(_) => None,
+        }
+    }
+
+    /// The function target or method path.
+    pub fn key(&self) -> &str {
+        match self {
+            Self::Target(key) | Self::Method(key) => key,
+        }
     }
 }
 
@@ -160,27 +246,63 @@ impl SqlArguments {
 /// the result is then a table that maps each lowercase name to its count, as
 /// in `Search(source, 'count', { 'iron', 'wood' }).iron`.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawInventoryCountSpec")]
 pub struct InventoryCountSpec {
-    #[serde(default)]
-    pub target: Option<String>,
-    #[serde(default)]
-    pub method: Option<String>,
+    pub site: CallSite,
     pub arguments: CountArguments,
-    #[serde(default)]
     pub field: Option<String>,
-    #[serde(default)]
     pub selector: Option<CountSelector>,
-    #[serde(default)]
     pub item_lists: bool,
 }
 
-impl InventoryCountSpec {
-    pub(super) fn key(&self) -> &str {
-        self.target
-            .as_deref()
-            .or(self.method.as_deref())
-            .unwrap_or_default()
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawInventoryCountSpec {
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    method: Option<String>,
+    arguments: CountArguments,
+    #[serde(default)]
+    field: Option<String>,
+    #[serde(default)]
+    selector: Option<CountSelector>,
+    #[serde(default)]
+    item_lists: bool,
+}
+
+impl TryFrom<RawInventoryCountSpec> for InventoryCountSpec {
+    type Error = &'static str;
+
+    fn try_from(raw: RawInventoryCountSpec) -> Result<Self, Self::Error> {
+        Ok(Self {
+            site: CallSite::new(raw.target, raw.method)?,
+            arguments: raw.arguments,
+            field: raw.field,
+            selector: raw.selector,
+            item_lists: raw.item_lists,
+        })
+    }
+}
+
+/// The highest argument position a contract may declare.
+const MAX_ARGUMENT_POSITION: usize = 16;
+
+/// A one-based Lua argument position, as policies declare it. Zero is
+/// rejected when the policy is read.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq)]
+#[serde(transparent)]
+pub struct ArgPosition(NonZeroUsize);
+
+impl ArgPosition {
+    /// Zero-based index into a call's argument list.
+    pub fn index(self) -> usize {
+        self.0.get() - 1
+    }
+
+    /// Whether the position is within the supported range.
+    fn is_supported(self) -> bool {
+        self.0.get() <= MAX_ARGUMENT_POSITION
     }
 }
 
@@ -189,18 +311,18 @@ impl InventoryCountSpec {
 #[serde(deny_unknown_fields)]
 pub struct CountArguments {
     #[serde(default)]
-    recipient: Option<usize>,
-    item: usize,
+    recipient: Option<ArgPosition>,
+    item: ArgPosition,
 }
 
 impl CountArguments {
     /// Zero-based index of the counted player's identity.
     pub fn recipient(&self) -> Option<usize> {
-        self.recipient.map(|position| position - 1)
+        self.recipient.map(ArgPosition::index)
     }
     /// Zero-based index of the item name.
     pub fn item(&self) -> usize {
-        self.item - 1
+        self.item.index()
     }
 }
 
@@ -221,25 +343,38 @@ impl CountArguments {
 /// declare different contracts for it. A contract with `lookups` takes
 /// precedence over one without for those players.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "RawInventoryCheckSpec")]
 pub struct InventoryCheckSpec {
-    #[serde(default)]
-    pub target: Option<String>,
-    #[serde(default)]
-    pub method: Option<String>,
+    pub site: CallSite,
     pub arguments: CheckArguments,
-    #[serde(default)]
     pub item_lists: bool,
-    #[serde(default)]
     pub lookups: Vec<String>,
 }
 
-impl InventoryCheckSpec {
-    pub(super) fn key(&self) -> &str {
-        self.target
-            .as_deref()
-            .or(self.method.as_deref())
-            .unwrap_or_default()
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawInventoryCheckSpec {
+    #[serde(default)]
+    target: Option<String>,
+    #[serde(default)]
+    method: Option<String>,
+    arguments: CheckArguments,
+    #[serde(default)]
+    item_lists: bool,
+    #[serde(default)]
+    lookups: Vec<String>,
+}
+
+impl TryFrom<RawInventoryCheckSpec> for InventoryCheckSpec {
+    type Error = &'static str;
+
+    fn try_from(raw: RawInventoryCheckSpec) -> Result<Self, Self::Error> {
+        Ok(Self {
+            site: CallSite::new(raw.target, raw.method)?,
+            arguments: raw.arguments,
+            item_lists: raw.item_lists,
+            lookups: raw.lookups,
+        })
     }
 }
 
@@ -249,24 +384,24 @@ impl InventoryCheckSpec {
 #[serde(deny_unknown_fields)]
 pub struct CheckArguments {
     #[serde(default)]
-    recipient: Option<usize>,
-    item: usize,
+    recipient: Option<ArgPosition>,
+    item: ArgPosition,
     #[serde(default)]
-    amount: Option<usize>,
+    amount: Option<ArgPosition>,
 }
 
 impl CheckArguments {
     /// Zero-based index of the checked player's identity.
     pub fn recipient(&self) -> Option<usize> {
-        self.recipient.map(|position| position - 1)
+        self.recipient.map(ArgPosition::index)
     }
     /// Zero-based index of the item name.
     pub fn item(&self) -> usize {
-        self.item - 1
+        self.item.index()
     }
     /// Zero-based index of the required amount.
     pub fn amount(&self) -> Option<usize> {
-        self.amount.map(|position| position - 1)
+        self.amount.map(ArgPosition::index)
     }
 }
 
@@ -274,14 +409,14 @@ impl CheckArguments {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct CountSelector {
-    position: usize,
+    position: ArgPosition,
     pub value: String,
 }
 
 impl CountSelector {
     /// Zero-based index of the selector argument.
     pub fn index(&self) -> usize {
-        self.position - 1
+        self.position.index()
     }
 }
 
@@ -289,30 +424,28 @@ impl CountSelector {
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SinkArguments {
-    recipient: Option<usize>,
-    account: Option<usize>,
-    amount: Option<usize>,
-    item: Option<usize>,
+    recipient: Option<ArgPosition>,
+    account: Option<ArgPosition>,
+    amount: Option<ArgPosition>,
+    item: Option<ArgPosition>,
 }
-
-pub(super) const MAX_ARGUMENT_POSITION: usize = 16;
 
 impl SinkArguments {
     /// Zero-based index of the affected player's identity.
     pub fn recipient(&self) -> Option<usize> {
-        self.recipient.map(|position| position - 1)
+        self.recipient.map(ArgPosition::index)
     }
     /// Zero-based index of the account or money type.
     pub fn account(&self) -> Option<usize> {
-        self.account.map(|position| position - 1)
+        self.account.map(ArgPosition::index)
     }
     /// Zero-based index of the money amount or item count.
     pub fn amount(&self) -> Option<usize> {
-        self.amount.map(|position| position - 1)
+        self.amount.map(ArgPosition::index)
     }
     /// Zero-based index of the item name.
     pub fn item(&self) -> Option<usize> {
-        self.item.map(|position| position - 1)
+        self.item.map(ArgPosition::index)
     }
 
     pub(super) fn validate(
@@ -324,10 +457,7 @@ impl SinkArguments {
             .into_iter()
             .flatten()
             .collect::<Vec<_>>();
-        if positions
-            .iter()
-            .any(|position| !(1..=MAX_ARGUMENT_POSITION).contains(position))
-        {
+        if positions.iter().any(|position| !position.is_supported()) {
             return Err("argument positions must be between 1 and 16");
         }
         if positions.iter().collect::<HashSet<_>>().len() != positions.len() {
@@ -451,24 +581,20 @@ impl Contract for PlayerMethodSpec {
 impl Contract for CoreObjectSpec {
     const KIND: &'static str = "core object";
     fn key(&self) -> &str {
-        CoreObjectSpec::key(self)
+        self.source.key()
     }
     fn validate(&self) -> Result<()> {
-        let source_is_valid = match (&self.factory, &self.event) {
-            (Some(factory), None) => valid_factory(factory),
-            (None, Some(event)) => valid_event_name(event),
-            _ => false,
+        let source_is_valid = match &self.source {
+            CoreObjectSource::Factory(factory) => valid_factory(factory),
+            CoreObjectSource::Event(event) => valid_event_name(event),
         };
         if !source_is_valid || !valid_method(&self.root) || self.root.contains('.') {
-            bail!(
-                "invalid core object contract `{}`",
-                CoreObjectSpec::key(self)
-            );
+            bail!("invalid core object contract `{}`", self.key());
         }
         Ok(())
     }
     fn same_slot(&self, other: &Self) -> bool {
-        self.factory == other.factory && self.event == other.event
+        self.source == other.source
     }
 }
 
@@ -491,9 +617,7 @@ impl Contract for SqlQuerySpec {
         &self.target
     }
     fn validate(&self) -> Result<()> {
-        if !valid_target(&self.target)
-            || !(1..=MAX_ARGUMENT_POSITION).contains(&self.arguments.query)
-        {
+        if !valid_target(&self.target) || !self.arguments.query.is_supported() {
             bail!("invalid SQL query contract `{}`", self.target);
         }
         Ok(())
@@ -503,22 +627,19 @@ impl Contract for SqlQuerySpec {
 impl Contract for InventoryCountSpec {
     const KIND: &'static str = "inventory count";
     fn key(&self) -> &str {
-        InventoryCountSpec::key(self)
+        self.site.key()
     }
     fn validate(&self) -> Result<()> {
-        let location_is_valid = match (&self.target, &self.method) {
-            (Some(target), None) => valid_target(target),
-            (None, Some(method)) => valid_method(method) && self.arguments.recipient.is_none(),
-            _ => false,
+        let location_is_valid = match &self.site {
+            CallSite::Target(target) => valid_target(target) && self.arguments.recipient.is_some(),
+            CallSite::Method(method) => valid_method(method) && self.arguments.recipient.is_none(),
         };
-        let range = 1..=MAX_ARGUMENT_POSITION;
         let mut positions = vec![self.arguments.item];
         positions.extend(self.arguments.recipient);
         positions.extend(self.selector.as_ref().map(|selector| selector.position));
         if !location_is_valid
-            || !positions.iter().all(|position| range.contains(position))
+            || !positions.iter().all(|position| position.is_supported())
             || positions.iter().collect::<HashSet<_>>().len() != positions.len()
-            || (self.target.is_some() && self.arguments.recipient.is_none())
             || self
                 .field
                 .as_deref()
@@ -529,56 +650,47 @@ impl Contract for InventoryCountSpec {
                 .is_some_and(|selector| selector.value.is_empty())
             || (self.item_lists && self.field.is_some())
         {
-            bail!(
-                "invalid inventory count contract `{}`",
-                InventoryCountSpec::key(self)
-            );
+            bail!("invalid inventory count contract `{}`", self.key());
         }
         Ok(())
     }
     fn same_slot(&self, other: &Self) -> bool {
-        self.target == other.target && self.method == other.method
+        self.site == other.site
     }
 }
 
 impl Contract for InventoryCheckSpec {
     const KIND: &'static str = "inventory check";
     fn key(&self) -> &str {
-        InventoryCheckSpec::key(self)
+        self.site.key()
     }
     fn validate(&self) -> Result<()> {
-        let location_is_valid = match (&self.target, &self.method) {
-            (Some(target), None) => {
+        let location_is_valid = match &self.site {
+            CallSite::Target(target) => {
                 valid_target(target)
                     && self.arguments.recipient.is_some()
                     && self.lookups.is_empty()
             }
-            (None, Some(method)) => valid_method(method) && self.arguments.recipient.is_none(),
-            _ => false,
+            CallSite::Method(method) => valid_method(method) && self.arguments.recipient.is_none(),
         };
-        let range = 1..=MAX_ARGUMENT_POSITION;
         let mut positions = vec![self.arguments.item];
         positions.extend(self.arguments.recipient);
         positions.extend(self.arguments.amount);
         if !location_is_valid
-            || !positions.iter().all(|position| range.contains(position))
+            || !positions.iter().all(|position| position.is_supported())
             || positions.iter().collect::<HashSet<_>>().len() != positions.len()
             || !self.lookups.iter().all(|lookup| valid_target(lookup))
             || self.lookups.iter().collect::<HashSet<_>>().len() != self.lookups.len()
         {
-            bail!(
-                "invalid inventory check contract `{}`",
-                InventoryCheckSpec::key(self)
-            );
+            bail!("invalid inventory check contract `{}`", self.key());
         }
         Ok(())
     }
-    /// Contracts for the same location coexist when they apply to different
+    /// Contracts for the same call coexist when they apply to different
     /// players: one without `lookups`, and scoped ones whose lookups do not
     /// overlap.
     fn same_slot(&self, other: &Self) -> bool {
-        self.target == other.target
-            && self.method == other.method
+        self.site == other.site
             && self.lookups.is_empty() == other.lookups.is_empty()
             && (self.lookups.is_empty()
                 || self

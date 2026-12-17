@@ -247,13 +247,13 @@ fn validates_core_object_sources() {
         policy
             .core_objects()
             .iter()
-            .any(|core| core.event.as_deref() == Some("my:getObject"))
+            .any(|core| core.source.event() == Some("my:getObject"))
     );
     assert!(
         Policy::default()
             .core_objects()
             .iter()
-            .any(|core| core.event.as_deref() == Some("esx:getSharedObject"))
+            .any(|core| core.source.event() == Some("esx:getSharedObject"))
     );
     for invalid in [
         r#"{"version":2,"frameworks":[{"id":"x","core_objects":[{"root":"MyCore"}]}]}"#,

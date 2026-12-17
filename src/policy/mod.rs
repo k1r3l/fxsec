@@ -390,12 +390,12 @@ impl Policy {
             .chain(
                 self.inventory_counts
                     .iter()
-                    .filter_map(|spec| spec.target.as_deref()),
+                    .filter_map(|spec| spec.site.target()),
             )
             .chain(
                 self.inventory_checks
                     .iter()
-                    .filter_map(|spec| spec.target.as_deref()),
+                    .filter_map(|spec| spec.site.target()),
             )
         {
             if !targets.insert(target) {
@@ -431,7 +431,7 @@ impl Policy {
     pub fn inventory_count(&self, target: &str) -> Option<&InventoryCountSpec> {
         self.inventory_counts
             .iter()
-            .find(|known| known.target.as_deref() == Some(target))
+            .find(|known| known.site.target() == Some(target))
     }
     /// Resolves a `receiver.method` count call on a player object, like
     /// `player_method`.
@@ -442,17 +442,17 @@ impl Policy {
         self.inventory_counts
             .iter()
             .filter_map(|known| {
-                let method = known.method.as_deref()?;
+                let method = known.site.method()?;
                 let receiver = target.strip_suffix(method)?.strip_suffix('.')?;
                 (!receiver.is_empty()).then_some((receiver, known))
             })
-            .max_by_key(|(_, known)| known.key().len())
+            .max_by_key(|(_, known)| known.site.key().len())
     }
     /// The check contract of a function target.
     pub fn inventory_check(&self, target: &str) -> Option<&InventoryCheckSpec> {
         self.inventory_checks
             .iter()
-            .find(|known| known.target.as_deref() == Some(target))
+            .find(|known| known.site.target() == Some(target))
     }
     /// Resolves a `receiver.method` check call on a player object, like
     /// `player_method`, for a player returned by `lookup`. Among methods of
@@ -471,11 +471,11 @@ impl Policy {
                         .is_some_and(|lookup| known.lookups.iter().any(|known| known == lookup))
             })
             .filter_map(|known| {
-                let method = known.method.as_deref()?;
+                let method = known.site.method()?;
                 let receiver = target.strip_suffix(method)?.strip_suffix('.')?;
                 (!receiver.is_empty()).then_some((receiver, known))
             })
-            .max_by_key(|(_, known)| (known.key().len(), !known.lookups.is_empty()))
+            .max_by_key(|(_, known)| (known.site.key().len(), !known.lookups.is_empty()))
     }
     pub fn sql_query(&self, target: &str) -> Option<&SqlQuerySpec> {
         self.sql_queries.iter().find(|known| known.target == target)
