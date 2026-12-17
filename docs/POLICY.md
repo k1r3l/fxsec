@@ -135,6 +135,8 @@ A job check on a server-side player, such as `if player.PlayerData.job.name ~= '
 }
 ```
 
+A field may also hold a job category that the framework copies from the job definition: the built-in QBCore and Qbox profiles declare `PlayerData.job.type`, so `player.PlayerData.job.type ~= 'leo'` is a job check too. A field that does not name a job, such as the grade or the duty flag, is not authorization on its own.
+
 A segment ending in `()` is a getter called with no arguments, so `"getJob().name"` matches ESX's `xPlayer.getJob().name`. Getters must be called with `.` and an empty argument list; `xPlayer:getJob()` or `xPlayer.getJob('police')` does not match.
 
 The player must come from a configured lookup for the triggering client, and the field must be compared with a string literal (`==` on the guarded path, or `~=` followed by a return). A field written by the handler, or a write to one of its parents, is not accepted. Because a getter can return any part of the player object, a path through a getter is not accepted after the handler writes any field of that player. A local or global bound to part of the path, such as `local job = xPlayer.getJob()`, `local data = player.PlayerData` or `local name = xPlayer.job.name`, still refers to the player's field: `job.name ~= 'police'` is accepted. A write through that variable, such as `job.name = 'police'`, counts as a write to the player. The binding is dropped when the variable is reassigned, leaves its scope, is bound in only one branch, or when the player variable is reassigned.

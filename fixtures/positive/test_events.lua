@@ -577,6 +577,26 @@ do
   end)
 end
 
+-- @case id=E3.19 class=3 expect=clean rule=missing-authorization
+-- A job type check, such as law enforcement, from server player data.
+do
+  RegisterNetEvent('sast:E3.19:giveWeaponJobType', function()
+    local player = exports.qbx_core:GetPlayer(source)
+    if not player or player.PlayerData.job.type ~= 'leo' then return end
+    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+  end)
+end
+
+-- @case id=E3.20 class=3 expect=detect rule=missing-authorization severity=MEDIUM
+-- A job grade alone names no job, so it authorizes nothing.
+do
+  RegisterNetEvent('sast:E3.20:giveWeaponGrade', function()
+    local player = exports.qbx_core:GetPlayer(source)
+    if not player or player.PlayerData.job.grade.level < 2 then return end
+    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+  end)
+end
+
 -- Class 4: unguarded rewards
 
 -- @case id=E4.01 class=4 expect=detect rule=unguarded-reward severity=MEDIUM

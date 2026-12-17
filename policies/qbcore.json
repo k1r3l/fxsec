@@ -10,7 +10,7 @@
       "callbacks": [
         { "target": "QBCore.Functions.CreateCallback", "signature": "source_reply_payload" }
       ],
-      "player_job_fields": ["PlayerData.job.name"],
+      "player_job_fields": ["PlayerData.job.name", "PlayerData.job.type"],
       "permission_checks": [
         { "target": "QBCore.Functions.HasPermission", "arguments": { "identity": 1, "permission": 2 } }
       ],
