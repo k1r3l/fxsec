@@ -86,13 +86,13 @@ impl FlowVisitor<'_> {
     }
 
     pub(super) fn apply_transaction_guard(&mut self, condition: &Expression, desired_truth: bool) {
-        if let Some((price, item)) = &self.guards.catalog_price
+        if let Some((price, item)) = &self.guards.payment.catalog_price
             && condition_proves(condition, desired_truth, &|atom, truth| {
                 truth
                     && matches!(atom, Expression::Var(Var::Name(name)) if name.token().to_string() == *price)
             })
         {
-            self.guards.validated_price = Some((price.clone(), item.clone()));
+            self.guards.payment.validated_price = Some((price.clone(), item.clone()));
         }
         if let Some(payment) = direct_checked_call(condition)
             && condition_proves(condition, desired_truth, &|atom, truth| {
@@ -101,8 +101,8 @@ impl FlowVisitor<'_> {
             && let Some(payment) = self.verified_payment(payment)
         {
             match payment {
-                Payment::CatalogItem(item) => self.guards.paid_item = Some(item),
-                Payment::FixedPrice => self.guards.paid_fixed_item = true,
+                Payment::CatalogItem(item) => self.guards.payment.paid_item = Some(item),
+                Payment::FixedPrice => self.guards.payment.paid_fixed_item = true,
             }
         }
         if let Some(removal) = direct_checked_call(condition)
@@ -111,7 +111,7 @@ impl FlowVisitor<'_> {
             })
             && self.verified_fixed_exchange(removal)
         {
-            self.guards.paid_fixed_item = true;
+            self.guards.payment.paid_fixed_item = true;
         }
         if let Some(removal) = direct_checked_call(condition)
             && condition_proves(condition, desired_truth, &|atom, truth| {
@@ -119,7 +119,7 @@ impl FlowVisitor<'_> {
             })
             && let Some(price) = self.verified_sale_removal(removal)
         {
-            self.guards.sold_price = Some(price);
+            self.guards.payment.sold_price = Some(price);
         }
         self.record_count_checks(condition, desired_truth);
     }
@@ -142,7 +142,7 @@ impl FlowVisitor<'_> {
         if static_number(price).is_some_and(|amount| amount.is_finite() && amount > 0.0) {
             return Some(Payment::FixedPrice);
         }
-        let (validated_price, item) = self.guards.validated_price.as_ref()?;
+        let (validated_price, item) = self.guards.payment.validated_price.as_ref()?;
         matches!(price, Expression::Var(Var::Name(name)) if name.token().to_string() == *validated_price)
             .then(|| Payment::CatalogItem(item.clone()))
     }
@@ -181,7 +181,7 @@ impl FlowVisitor<'_> {
         if removal.kind != SinkKind::InventoryRemove || !removal.verifies_sale_removal {
             return None;
         }
-        let (price, item) = self.guards.validated_price.as_ref()?;
+        let (price, item) = self.guards.payment.validated_price.as_ref()?;
         if !self.recipient_is_source(&removal.recipient)
             || !removal.item.is_some_and(|value| {
                 matches!(value, Expression::Var(Var::Name(name)) if name.token().to_string() == *item)

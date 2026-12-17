@@ -272,31 +272,33 @@ impl<'a> FlowVisitor<'a> {
     }
 
     fn invalidate_purchase_name(&mut self, name: &str) {
-        if self.guards.source_player() == Some(name) {
-            self.guards.shop_player = None;
+        if self.guards.source_player_name() == Some(name) {
+            self.guards.source_player = None;
         }
         if self
             .guards
+            .payment
             .catalog_price
             .as_ref()
             .is_some_and(|(price, item)| price == name || item == name)
         {
-            self.guards.catalog_price = None;
-            self.guards.validated_price = None;
+            self.guards.payment.catalog_price = None;
+            self.guards.payment.validated_price = None;
         }
         if self
             .guards
+            .payment
             .validated_price
             .as_ref()
             .is_some_and(|(price, item)| price == name || item == name)
         {
-            self.guards.validated_price = None;
+            self.guards.payment.validated_price = None;
         }
-        if self.guards.paid_item.as_deref() == Some(name) {
-            self.guards.paid_item = None;
+        if self.guards.payment.paid_item.as_deref() == Some(name) {
+            self.guards.payment.paid_item = None;
         }
-        if self.guards.sold_price.as_deref() == Some(name) {
-            self.guards.sold_price = None;
+        if self.guards.payment.sold_price.as_deref() == Some(name) {
+            self.guards.payment.sold_price = None;
         }
     }
 
@@ -622,13 +624,13 @@ impl FlowVisitor<'_> {
                 .first()
                 .is_some_and(|argument| self.fact(argument) == ValueFact::TrustedSource)
         {
-            self.guards.shop_player = Some(SourcePlayer {
+            self.guards.source_player = Some(SourcePlayer {
                 name: name.to_owned(),
                 lookup,
             });
         }
         if let Some(item) = self.catalog_item_lookup(expression) {
-            self.guards.catalog_price = Some((name.to_owned(), item));
+            self.guards.payment.catalog_price = Some((name.to_owned(), item));
         }
     }
 
@@ -769,8 +771,9 @@ impl FlowVisitor<'_> {
                     }
                 }
                 Var::Expression(expression) => {
-                    if variable_root_name(expression).as_deref() == self.guards.source_player() {
-                        self.guards.shop_player = None;
+                    if variable_root_name(expression).as_deref() == self.guards.source_player_name()
+                    {
+                        self.guards.source_player = None;
                     }
                     if let Some(path) = static_field_path(expression) {
                         self.record_field_rebound(&path, definitely_replaces_native);

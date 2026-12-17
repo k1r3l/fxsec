@@ -198,7 +198,7 @@ impl FlowVisitor<'_> {
     pub(super) fn recipient_is_source(&self, recipient: &Recipient) -> bool {
         match recipient {
             Recipient::Argument(expression) => self.fact(expression) == ValueFact::TrustedSource,
-            Recipient::Receiver(name) => self.guards.source_player() == Some(name.as_str()),
+            Recipient::Receiver(name) => self.guards.source_player_name() == Some(name.as_str()),
             Recipient::Unspecified => false,
         }
     }
@@ -235,8 +235,8 @@ impl FlowVisitor<'_> {
         }
         if matches!(target.as_str(), "Wait" | "Citizen.Wait") {
             // Other code may change the inventory while the handler waits.
-            self.guards.counted_items.clear();
-            self.guards.count_locals.clear();
+            self.guards.payment.counted_items.clear();
+            self.guards.payment.count_locals.clear();
             return;
         }
         let arguments = call_or_method_arguments(call);
@@ -407,9 +407,9 @@ impl FlowVisitor<'_> {
         }
         if sink.kind == SinkKind::InventoryAdd {
             if paid_catalog_item {
-                self.guards.paid_item = None;
+                self.guards.payment.paid_item = None;
             } else if self.paid_fixed_grant(sink) || self.paid_fixed_item_grant(sink) {
-                self.guards.paid_fixed_item = false;
+                self.guards.payment.paid_fixed_item = false;
             }
         }
     }
@@ -418,7 +418,7 @@ impl FlowVisitor<'_> {
     fn paid_catalog_grant(&self, sink: &SinkCall) -> bool {
         sink.item.is_some_and(|item| {
             matches!(item, Expression::Var(Var::Name(name))
-                if self.guards.paid_item.as_deref() == Some(name.token().to_string().as_str()))
+                if self.guards.payment.paid_item.as_deref() == Some(name.token().to_string().as_str()))
         }) && self.recipient_is_source(&sink.recipient)
             && sink.amount.is_some_and(is_single_item)
     }
@@ -431,22 +431,22 @@ impl FlowVisitor<'_> {
     ) {
         let sold_price_matches = amount.is_some_and(|amount| {
             matches!(amount, Expression::Var(Var::Name(name))
-                if self.guards.sold_price.as_deref() == Some(name.token().to_string().as_str()))
+                if self.guards.payment.sold_price.as_deref() == Some(name.token().to_string().as_str()))
         });
         let verified_sale = sold_price_matches && recipient_is_source;
         if sold_price_matches {
-            self.guards.sold_price = None;
+            self.guards.payment.sold_price = None;
         }
         if verified_sale {
             return;
         }
-        if self.guards.paid_fixed_item
+        if self.guards.payment.paid_fixed_item
             && recipient_is_source
             && amount.is_some_and(|amount| self.is_server_reward_amount(amount))
         {
             // A fixed amount paid for by a checked fixed payment, such as
             // items sold to the server at a fixed price.
-            self.guards.paid_fixed_item = false;
+            self.guards.payment.paid_fixed_item = false;
             return;
         }
         if self.guards.client_controlled && !self.guards.reward_is_protected() {
@@ -535,7 +535,7 @@ impl FlowVisitor<'_> {
     /// A grant of a server-fixed item to the client after a checked fixed
     /// payment in money or items, which the grant consumes.
     fn paid_fixed_item_grant(&self, sink: &SinkCall) -> bool {
-        self.guards.paid_fixed_item
+        self.guards.payment.paid_fixed_item
             && self.recipient_is_source(&sink.recipient)
             && sink.item.is_some_and(|item| {
                 matches!(item, Expression::String(_))
@@ -546,7 +546,7 @@ impl FlowVisitor<'_> {
     /// A single unit of a fixed item granted to the client after a checked
     /// payment of a fixed price.
     fn paid_fixed_grant(&self, sink: &SinkCall) -> bool {
-        self.guards.paid_fixed_item
+        self.guards.payment.paid_fixed_item
             && sink
                 .item
                 .is_some_and(|item| matches!(item, Expression::String(_)))

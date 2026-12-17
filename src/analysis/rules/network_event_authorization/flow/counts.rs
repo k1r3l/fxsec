@@ -43,7 +43,10 @@ impl FlowVisitor<'_> {
     /// The name bound to an inventory read that an expression reads, as in
     /// `count` or `counts.iron`.
     fn count_local(&self, expression: &Expression) -> Option<&CountLocal> {
-        self.guards.count_locals.get(&local_read_path(expression)?)
+        self.guards
+            .payment
+            .count_locals
+            .get(&local_read_path(expression)?)
     }
 
     /// Whether a configured function contract applies to a call whose
@@ -61,14 +64,14 @@ impl FlowVisitor<'_> {
     /// Whether a configured method contract applies to the triggering
     /// client's player object.
     fn player_contract_applies(&self, receiver: &str) -> bool {
-        self.is_player_receiver(receiver) && self.guards.source_player() == Some(receiver)
+        self.is_player_receiver(receiver) && self.guards.source_player_name() == Some(receiver)
     }
 
     /// The player lookup that returned the triggering client's player
     /// object, which selects the method contracts scoped to it.
     fn source_player_lookup(&self) -> Option<&str> {
         self.guards
-            .shop_player
+            .source_player
             .as_ref()
             .map(|player| player.lookup.as_str())
     }
@@ -308,7 +311,7 @@ impl FlowVisitor<'_> {
                     continue;
                 }
                 for (item, bound) in bounds {
-                    let known = self.guards.counted_items.entry(item).or_insert(0.0);
+                    let known = self.guards.payment.counted_items.entry(item).or_insert(0.0);
                     *known = known.max(bound);
                 }
             }
@@ -320,15 +323,17 @@ impl FlowVisitor<'_> {
     pub(super) fn record_count_local(&mut self, name: &str, expression: &Expression) {
         if let Some(item) = self.count_read(expression) {
             self.guards
+                .payment
                 .count_locals
                 .insert(name.to_owned(), CountLocal::Count(item));
         } else if let Some(items) = self.check_read(expression) {
             self.guards
+                .payment
                 .count_locals
                 .insert(name.to_owned(), CountLocal::Holds(items));
         } else if let Some(items) = self.count_table_read(expression) {
             for item in items {
-                self.guards.count_locals.insert(
+                self.guards.payment.count_locals.insert(
                     format!("{name}.{item}"),
                     CountLocal::Count(format!("'{item}")),
                 );
@@ -341,6 +346,7 @@ impl FlowVisitor<'_> {
     pub(super) fn invalidate_count_local(&mut self, path: &str) {
         let prefix = format!("{path}.");
         self.guards
+            .payment
             .count_locals
             .retain(|name, _| name != path && !name.starts_with(&prefix));
     }
@@ -352,22 +358,25 @@ impl FlowVisitor<'_> {
     /// fixed may consume any counted item.
     pub(super) fn observe_counted_removal(&mut self, sink: &SinkCall) {
         let Some(item) = sink.item.and_then(|item| self.fixed_item_key(item)) else {
-            self.guards.counted_items.clear();
-            self.guards.count_locals.clear();
+            self.guards.payment.counted_items.clear();
+            self.guards.payment.count_locals.clear();
             return;
         };
-        self.guards.count_locals.retain(|_, local| match local {
-            CountLocal::Count(counted) => counted != &item,
-            CountLocal::Holds(items) => items.iter().all(|(counted, _)| counted != &item),
-        });
-        let Some(bound) = self.guards.counted_items.remove(&item) else {
+        self.guards
+            .payment
+            .count_locals
+            .retain(|_, local| match local {
+                CountLocal::Count(counted) => counted != &item,
+                CountLocal::Holds(items) => items.iter().all(|(counted, _)| counted != &item),
+            });
+        let Some(bound) = self.guards.payment.counted_items.remove(&item) else {
             return;
         };
         let amount = sink.amount.and_then(static_number);
         if self.recipient_is_source(&sink.recipient)
             && amount.is_some_and(|amount| amount.is_finite() && amount >= 1.0 && amount <= bound)
         {
-            self.guards.paid_fixed_item = true;
+            self.guards.payment.paid_fixed_item = true;
         }
     }
 }

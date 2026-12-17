@@ -53,6 +53,8 @@ impl ValueFact {
     }
 }
 
+/// What the current path through a handler has proven. Branches are
+/// analyzed on copies, which are joined where the paths meet.
 #[derive(Clone, Default)]
 pub(super) struct Guards {
     pub(super) authorization: bool,
@@ -62,16 +64,29 @@ pub(super) struct Guards {
     pub(super) cooldown_written_table: Option<String>,
     pub(super) client_controlled: bool,
     /// The name bound to the triggering client's player object.
-    pub(super) shop_player: Option<SourcePlayer>,
-    pub(super) catalog_price: Option<(String, String)>,
-    pub(super) validated_price: Option<(String, String)>,
-    pub(super) paid_item: Option<String>,
-    pub(super) paid_fixed_item: bool,
-    pub(super) sold_price: Option<String>,
+    pub(super) source_player: Option<SourcePlayer>,
     /// Names bound to a part of a server-side player object on the path
     /// to a configured job or group field, such as `job` after
     /// `local job = xPlayer.getJob()`.
     pub(super) player_views: HashMap<String, PlayerView>,
+    pub(super) payment: PaymentState,
+}
+
+/// What the current path has proven about payment for a grant: a catalog
+/// price and its validation, a checked payment or sale, and item counts.
+#[derive(Clone, Default)]
+pub(super) struct PaymentState {
+    /// A local bound to a catalog price, and the item local that indexes it.
+    pub(super) catalog_price: Option<(String, String)>,
+    /// A catalog price local, and its item, after a check that the price
+    /// exists.
+    pub(super) validated_price: Option<(String, String)>,
+    /// The catalog item that a checked payment paid for.
+    pub(super) paid_item: Option<String>,
+    /// Whether a checked fixed payment or exchange pays for one fixed grant.
+    pub(super) paid_fixed_item: bool,
+    /// The price local of a catalog item that a checked removal sold.
+    pub(super) sold_price: Option<String>,
     /// Lower bounds on how many units of a server-fixed item the
     /// triggering client holds, proven by a count check, keyed by item.
     pub(super) counted_items: HashMap<String, f64>,
@@ -108,8 +123,10 @@ pub(super) struct PlayerView {
 
 impl Guards {
     /// The name bound to the triggering client's player object.
-    pub(super) fn source_player(&self) -> Option<&str> {
-        self.shop_player.as_ref().map(|player| player.name.as_str())
+    pub(super) fn source_player_name(&self) -> Option<&str> {
+        self.source_player
+            .as_ref()
+            .map(|player| player.name.as_str())
     }
 
     pub(super) fn reward_is_protected(&self) -> bool {
@@ -124,25 +141,32 @@ impl Guards {
             authorization: self.authorization && other.authorization,
             ace_privilege: self.ace_privilege && other.ace_privilege,
             distance: self.distance && other.distance,
-            cooldown_table: (self.cooldown_table == other.cooldown_table)
-                .then(|| self.cooldown_table.clone())
-                .flatten(),
-            cooldown_written_table: (self.cooldown_written_table == other.cooldown_written_table)
-                .then(|| self.cooldown_written_table.clone())
-                .flatten(),
+            cooldown_table: same_option(&self.cooldown_table, &other.cooldown_table),
+            cooldown_written_table: same_option(
+                &self.cooldown_written_table,
+                &other.cooldown_written_table,
+            ),
             client_controlled: self.client_controlled && other.client_controlled,
-            shop_player: same_option(&self.shop_player, &other.shop_player),
-            catalog_price: same_option(&self.catalog_price, &other.catalog_price),
-            validated_price: same_option(&self.validated_price, &other.validated_price),
-            paid_item: same_option(&self.paid_item, &other.paid_item),
-            paid_fixed_item: self.paid_fixed_item && other.paid_fixed_item,
-            sold_price: same_option(&self.sold_price, &other.sold_price),
+            source_player: same_option(&self.source_player, &other.source_player),
             player_views: self
                 .player_views
                 .iter()
                 .filter(|(name, view)| other.player_views.get(*name) == Some(*view))
                 .map(|(name, view)| (name.clone(), view.clone()))
                 .collect(),
+            payment: self.payment.join(&other.payment),
+        }
+    }
+}
+
+impl PaymentState {
+    fn join(&self, other: &Self) -> Self {
+        Self {
+            catalog_price: same_option(&self.catalog_price, &other.catalog_price),
+            validated_price: same_option(&self.validated_price, &other.validated_price),
+            paid_item: same_option(&self.paid_item, &other.paid_item),
+            paid_fixed_item: self.paid_fixed_item && other.paid_fixed_item,
+            sold_price: same_option(&self.sold_price, &other.sold_price),
             counted_items: self
                 .counted_items
                 .iter()
