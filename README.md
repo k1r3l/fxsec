@@ -108,7 +108,7 @@ See [Custom Policy Files](docs/POLICY.md) for the JSON format, supported contrac
 
 ## Scope and Limitations
 
-FXSEC004 is a bounded static analysis, not a proof of security. It follows direct data flows inside each handler and the same-file helpers it calls, including the values those helpers return. A call it does not model, such as `math.floor(amount)`, keeps client data client-controlled. It recognizes the guards and framework APIs described by its policies. Dynamic event names, indirect calls, cross-resource state, and APIs without a policy contract are not modeled.
+FXSEC004 is a bounded static analysis, not a proof of security. It follows direct data flows inside each handler and the same-file helpers it calls, including the values those helpers return. A call it does not model, such as `math.floor(amount)`, keeps client data client-controlled. It recognizes the guards and framework APIs described by its policies. Event names built at runtime are not evaluated, but inline handlers registered under them are analyzed. Indirect calls, cross-resource state, and APIs without a policy contract are not modeled.
 
 A scan without findings means that FXSEC found none of the patterns it models; it does not mean that a resource is safe. When the analyzer reaches an internal limit it reports an `[analysis-incomplete]` finding instead of treating the unanalyzed code as clean. Review business decisions, such as whether a price is fair or a permission is reserved for administrators, manually.
 

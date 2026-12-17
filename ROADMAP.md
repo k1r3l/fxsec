@@ -10,7 +10,7 @@ This file tracks known gaps and planned work. FXSEC004 is a bounded analysis; th
 
 ### Analysis model
 
-- Dynamic event names, indirect calls, and handlers selected at runtime are not resolved.
+- Event names built at runtime are not evaluated: a handler registered inline under such a name is analyzed, and `AddEventHandler` links to `RegisterNetEvent` only when both spell the name with the same expression. Indirect calls and handlers selected at runtime are not resolved.
 - Same-file helper calls, and the values they return, are followed up to a fixed depth; helpers in other files are not.
 - State shared across events, resources, or restarts (cooldowns, business workflows) is not proved.
 

@@ -864,6 +864,35 @@ do
   end)
 end
 
+-- @case id=E7.07 class=7 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- An event name built at runtime still exposes an inline handler.
+do
+  local resourceName = GetCurrentResourceName()
+  RegisterNetEvent(resourceName .. ':E7.07:pay', function(amount)
+    exports.qbx_core:AddMoney(source, 'cash', amount, 'pay')
+  end)
+end
+
+-- @case id=E7.08 class=7 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- A split registration that spells the same runtime name in both calls.
+do
+  local resourceName = GetCurrentResourceName()
+  RegisterNetEvent(resourceName .. ':E7.08:pay')
+  AddEventHandler(resourceName .. ':E7.08:pay', function(amount)
+    exports.qbx_core:AddMoney(source, 'cash', amount, 'pay')
+  end)
+end
+
+-- @case id=E7.09 class=7 expect=ambiguous rule=event-reachability max=LOW
+-- AddEventHandler with a runtime name and no network registration stays
+-- local-only.
+do
+  local resourceName = GetCurrentResourceName()
+  AddEventHandler(resourceName .. ':E7.09:internal', function(amount)
+    exports.qbx_core:AddMoney(source, 'cash', amount, 'internal')
+  end)
+end
+
 -- Class 8: client and server event graph
 
 -- @case id=E8.01 class=8 expect=detect rule=client-value-to-sink severity=CRITICAL

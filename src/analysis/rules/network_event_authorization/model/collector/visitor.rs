@@ -263,7 +263,7 @@ impl Visitor for EventCollector {
         if matches!(alias, Some(RegistrationAlias::Handler))
             || (native_target.as_deref() == Some("AddEventHandler") && direct_native)
         {
-            if let Some(event_name) = self.event_name(call) {
+            if let Some(event_name) = self.registration_event(call) {
                 self.registrations.push(Registration::Handler {
                     event_name,
                     handler: self.handler_argument(call, 1),

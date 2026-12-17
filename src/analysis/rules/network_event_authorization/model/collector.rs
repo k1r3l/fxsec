@@ -819,6 +819,23 @@ impl EventCollector {
         })
     }
 
+    /// The event a registration names: its static name, or, for a name
+    /// built at runtime such as `resourceName .. ':pay'`, a key made from
+    /// the expression's text. A dynamic key never equals a static name, and
+    /// registrations spelled with the same expression share it, so
+    /// `AddEventHandler(name, fn)` still links to `RegisterNetEvent(name)`.
+    pub(super) fn registration_event(&self, call: &FunctionCall) -> Option<String> {
+        self.event_name(call).or_else(|| {
+            let expression = call_arguments(call).into_iter().next()?;
+            let text = expression
+                .to_string()
+                .chars()
+                .filter(|character| !character.is_whitespace())
+                .collect::<String>();
+            Some(format!("<dynamic {text}>"))
+        })
+    }
+
     fn handler_argument(&self, call: &FunctionCall, index: usize) -> Option<FunctionBody> {
         match call_arguments(call).get(index)? {
             Expression::Function(body) => Some(body.body().clone()),
@@ -840,7 +857,7 @@ impl EventCollector {
         line: usize,
         column: usize,
     ) {
-        if let Some(event_name) = self.event_name(call) {
+        if let Some(event_name) = self.registration_event(call) {
             self.registrations.push(Registration::Network {
                 event_name,
                 handler: self.handler_argument(call, 1),
@@ -861,7 +878,7 @@ impl EventCollector {
         line: usize,
         column: usize,
     ) {
-        if let Some(event_name) = self.event_name(call) {
+        if let Some(event_name) = self.registration_event(call) {
             self.registrations.push(Registration::Callback {
                 event_name,
                 signature,
