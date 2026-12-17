@@ -473,6 +473,57 @@ do
   end)
 end
 
+-- @case id=E3.15 class=3 expect=clean rule=missing-authorization
+-- An ACE guard wrapped in a same-file helper.
+do
+  local function canGiveWeapons(src)
+    return IsPlayerAceAllowed(src, 'sast.giveweapon')
+  end
+  RegisterNetEvent('sast:E3.15:giveWeaponAceHelper', function()
+    if not canGiveWeapons(source) then return end
+    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+  end)
+end
+
+-- @case id=E3.16 class=3 expect=clean rule=missing-authorization
+-- A job guard wrapped in a helper that looks the player up first.
+do
+  local function isPolice(src)
+    local player = exports.qbx_core:GetPlayer(src)
+    if not player then return false end
+    return player.PlayerData.job.name == 'police'
+  end
+  RegisterNetEvent('sast:E3.16:giveWeaponJobHelper', function()
+    if not isPolice(source) then return end
+    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+  end)
+end
+
+-- @case id=E3.17 class=3 expect=detect rule=missing-authorization severity=MEDIUM
+-- The helper can return true without checking anything.
+do
+  local function canGiveWeapons(src)
+    if Config.openArmory then return true end
+    return IsPlayerAceAllowed(src, 'sast.giveweapon')
+  end
+  RegisterNetEvent('sast:E3.17:giveWeaponOpenHelper', function()
+    if not canGiveWeapons(source) then return end
+    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+  end)
+end
+
+-- @case id=E3.18 class=3 expect=detect rule=guard-on-client-data severity=HIGH
+-- The helper checks a player the client names, not the caller.
+do
+  local function canGiveWeapons(src)
+    return IsPlayerAceAllowed(src, 'sast.giveweapon')
+  end
+  RegisterNetEvent('sast:E3.18:giveWeaponClientId', function(playerId)
+    if not canGiveWeapons(playerId) then return end
+    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+  end)
+end
+
 -- Class 4: unguarded rewards
 
 -- @case id=E4.01 class=4 expect=detect rule=unguarded-reward severity=MEDIUM
@@ -716,6 +767,48 @@ do
     if (coords and 0) > 5 then return end
     if (cd[source] or 0) > GetGameTimer() then return end
     cd[source] = GetGameTimer() + 30000
+    exports.qbx_core:AddMoney(source, 'cash', Config.reward, 'delivery')
+  end)
+end
+
+-- @case id=E4.22 class=4 expect=clean rule=unguarded-reward
+-- A cooldown and a proximity check wrapped in a helper limit a fixed reward.
+do
+  local cd = {}
+  local function isNearZone(src)
+    return #(GetEntityCoords(GetPlayerPed(src)) - Config.zone) <= 5
+  end
+  RegisterNetEvent('sast:E4.22:deliveryNearHelper', function()
+    if (cd[source] or 0) > GetGameTimer() then return end
+    cd[source] = GetGameTimer() + 30000
+    if not isNearZone(source) then return end
+    exports.qbx_core:AddMoney(source, 'cash', Config.reward, 'delivery')
+  end)
+end
+
+-- @case id=E4.23 class=4 expect=clean rule=unguarded-reward
+-- Inclusive comparisons bound the distance and the cooldown too.
+do
+  local cd = {}
+  RegisterNetEvent('sast:E4.23:deliveryInclusive', function()
+    if (cd[source] or 0) >= GetGameTimer() then return end
+    cd[source] = GetGameTimer() + 30000
+    if not (#(GetEntityCoords(GetPlayerPed(source)) - Config.zone) <= 5) then return end
+    exports.qbx_core:AddMoney(source, 'cash', Config.reward, 'delivery')
+  end)
+end
+
+-- @case id=E4.24 class=4 expect=detect rule=unguarded-reward severity=MEDIUM
+-- A helper that tests the distance the wrong way round proves nothing.
+do
+  local cd = {}
+  local function isFarFromZone(src)
+    return #(GetEntityCoords(GetPlayerPed(src)) - Config.zone) >= 5
+  end
+  RegisterNetEvent('sast:E4.24:deliveryFarHelper', function()
+    if (cd[source] or 0) > GetGameTimer() then return end
+    cd[source] = GetGameTimer() + 30000
+    if not isFarFromZone(source) then return end
     exports.qbx_core:AddMoney(source, 'cash', Config.reward, 'delivery')
   end)
 end

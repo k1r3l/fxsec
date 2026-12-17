@@ -14,7 +14,7 @@ use full_moon::ast::{
 
 use crate::analysis::Finding;
 
-use super::model::{EventModel, GlobalFunctions, Handler, ParameterTrust};
+use super::model::{EventModel, GlobalFunction, GlobalFunctions, Handler, ParameterTrust};
 use crate::policy::{CooldownSpec, Policy};
 
 mod cooldowns;
@@ -72,6 +72,9 @@ struct FlowVisitor<'a> {
     /// The value returned by each followed same-file helper call, keyed by
     /// the address of the call node.
     helper_results: HashMap<usize, ValueFact>,
+    /// When a helper is analyzed as a predicate, the returns whose value
+    /// may be truthy.
+    truthy_returns: Option<Vec<ReturnPoint>>,
 }
 
 impl<'a> FlowVisitor<'a> {
@@ -117,6 +120,7 @@ impl<'a> FlowVisitor<'a> {
             findings: Vec::new(),
             return_fact: None,
             helper_results: HashMap::new(),
+            truthy_returns: None,
         }
     }
 
@@ -401,7 +405,7 @@ impl<'a> FlowVisitor<'a> {
     }
 }
 
-impl FlowVisitor<'_> {
+impl<'a> FlowVisitor<'a> {
     fn analyze_block(&mut self, block: &Block) {
         self.local_scopes.push(HashMap::new());
         self.local_rebound_scopes.push(HashMap::new());
@@ -497,6 +501,20 @@ impl FlowVisitor<'_> {
                 .next()
                 .map_or(ValueFact::ServerDerived, |expression| self.fact(expression));
             self.return_fact = Some(self.return_fact.map_or(fact, |known| known.join(fact)));
+            if let Some(value) = statement.returns().iter().next()
+                && static_truth(value) != Some(false)
+                && let Some(points) = &mut self.truthy_returns
+            {
+                let point = ReturnPoint {
+                    value: value.clone(),
+                    facts: self.facts.clone(),
+                    guards: self.guards.clone(),
+                    local_scopes: self.local_scopes.clone(),
+                    rebound_table_paths: self.rebound_table_paths.clone(),
+                    definitely_rebound_paths: self.definitely_rebound_paths.clone(),
+                };
+                points.push(point);
+            }
             self.terminated = true;
         }
         self.exit_scope();
@@ -853,35 +871,87 @@ impl FlowVisitor<'_> {
         if self.is_shadowed_root(&target) {
             return;
         }
-        // A same-file local function wins; otherwise a bare name not hidden
-        // by a file local may name a global function of any server file,
-        // which runs with the locals of its own file.
-        let global = (!self.helpers.contains_key(&target) && !self.local_names.contains(&target))
-            .then(|| self.globals.get(&target))
-            .flatten();
-        let Some(helper) = self
-            .helpers
-            .get(&target)
-            .or(global.map(|global| &global.body))
-            .cloned()
-        else {
+        let Some((helper, global)) = self.resolve_helper(&target) else {
             self.inspect_sink(call);
             return;
         };
-        if self.active_helpers.len() >= 8 || !self.active_helpers.insert(target.clone()) {
+        if self.active_helpers.len() >= MAX_HELPER_DEPTH
+            || !self.active_helpers.insert(target.clone())
+        {
             return;
         }
 
-        let argument_facts = call_or_method_arguments(call)
-            .iter()
-            .map(|argument| self.fact(argument))
-            .collect::<Vec<_>>();
         let local_rebounds = self
             .definitely_rebound_paths
             .iter()
             .filter(|path| self.is_local_path(path))
             .cloned()
             .collect::<HashSet<_>>();
+        let mut child = self.helper_visitor(helper, global, call, self.active_helpers.clone());
+        child.analyze_block(helper.block());
+        self.rebound_table_paths = child.rebound_table_paths;
+        let mut helper_rebounds = child.definitely_rebound_paths;
+        let mut restored_roots = HashSet::new();
+        for scope in &mut self.local_rebound_scopes {
+            for (root, saved) in scope {
+                if restored_roots.insert(root.clone()) {
+                    let prefix = format!("{root}.");
+                    *saved = helper_rebounds
+                        .iter()
+                        .filter(|path| *path == root || path.starts_with(&prefix))
+                        .cloned()
+                        .collect();
+                    helper_rebounds.retain(|path| path != root && !path.starts_with(&prefix));
+                }
+            }
+        }
+        self.definitely_rebound_paths = helper_rebounds;
+        self.definitely_rebound_paths.extend(local_rebounds);
+        self.findings.extend(child.findings);
+        // Falling off the end of the helper returns nil.
+        let returned = if child.terminated {
+            child.return_fact
+        } else {
+            Some(child.return_fact.map_or(ValueFact::ServerDerived, |fact| {
+                fact.join(ValueFact::ServerDerived)
+            }))
+        };
+        if let Some(fact) = returned {
+            self.helper_results.insert(call_key(call), fact);
+        }
+        self.active_helpers.remove(&target);
+    }
+
+    /// The function a call target names: a same-file local function, or
+    /// else, for a bare name no file local hides, a global function of any
+    /// server file, which runs with the locals of its own file.
+    fn resolve_helper(
+        &self,
+        target: &str,
+    ) -> Option<(&'a FunctionBody, Option<&'a GlobalFunction>)> {
+        if let Some(helper) = self.helpers.get(target) {
+            return Some((helper, None));
+        }
+        if self.local_names.contains(target) {
+            return None;
+        }
+        let global = self.globals.get(target)?;
+        Some((&global.body, Some(global)))
+    }
+
+    /// A visitor for the body of `helper` called by `call`, with its
+    /// parameters bound to the facts of the call's arguments.
+    fn helper_visitor(
+        &self,
+        helper: &FunctionBody,
+        global: Option<&'a GlobalFunction>,
+        call: &FunctionCall,
+        active_helpers: HashSet<String>,
+    ) -> Self {
+        let argument_facts = call_or_method_arguments(call)
+            .iter()
+            .map(|argument| self.fact(argument))
+            .collect::<Vec<_>>();
         let mut helper_rebounds = self
             .definitely_rebound_paths
             .iter()
@@ -918,51 +988,80 @@ impl FlowVisitor<'_> {
             core_aliases: global.map_or(self.core_aliases, |global| &global.core_aliases),
             local_names: global.map_or(self.local_names, |global| &global.local_names),
             globals: self.globals,
-            active_helpers: self.active_helpers.clone(),
+            active_helpers,
             guards: self.guards.clone(),
             terminated: false,
             findings: Vec::new(),
             return_fact: None,
             helper_results: HashMap::new(),
+            truthy_returns: None,
         };
         for (parameter, fact) in helper.parameters().iter().zip(argument_facts) {
             if let full_moon::ast::Parameter::Name(name) = parameter {
                 child.bind(name.token().to_string(), fact);
             }
         }
-        child.analyze_block(helper.block());
-        self.rebound_table_paths = child.rebound_table_paths;
-        let mut helper_rebounds = child.definitely_rebound_paths;
-        let mut restored_roots = HashSet::new();
-        for scope in &mut self.local_rebound_scopes {
-            for (root, saved) in scope {
-                if restored_roots.insert(root.clone()) {
-                    let prefix = format!("{root}.");
-                    *saved = helper_rebounds
-                        .iter()
-                        .filter(|path| *path == root || path.starts_with(&prefix))
-                        .cloned()
-                        .collect();
-                    helper_rebounds.retain(|path| path != root && !path.starts_with(&prefix));
-                }
-            }
-        }
-        self.definitely_rebound_paths = helper_rebounds;
-        self.definitely_rebound_paths.extend(local_rebounds);
-        self.findings.extend(child.findings);
-        // Falling off the end of the helper returns nil.
-        let returned = if child.terminated {
-            child.return_fact
-        } else {
-            Some(child.return_fact.map_or(ValueFact::ServerDerived, |fact| {
-                fact.join(ValueFact::ServerDerived)
-            }))
-        };
-        if let Some(fact) = returned {
-            self.helper_results.insert(call_key(call), fact);
-        }
-        self.active_helpers.remove(&target);
+        child
     }
+
+    /// Whether `atom`, known to be truthy, is a call to a helper every
+    /// truthy return of which satisfies `prove`, as in
+    /// `if not IsAdmin(source) then return end` with
+    /// `function IsAdmin(src) return IsPlayerAceAllowed(src, 'admin') end`.
+    /// A helper that may return a truthy value `prove` rejects, or returns
+    /// none, proves nothing.
+    pub(super) fn helper_call_proves(
+        &self,
+        atom: &Expression,
+        truth: bool,
+        prove: &dyn Fn(&Self, &Expression) -> bool,
+    ) -> bool {
+        let Expression::FunctionCall(call) = without_parentheses(atom) else {
+            return false;
+        };
+        let Some(target) = call_or_method_target(call) else {
+            return false;
+        };
+        if !truth
+            || self.is_shadowed_root(&target)
+            || self.active_helpers.len() >= MAX_HELPER_DEPTH
+            || self.active_helpers.contains(&target)
+        {
+            return false;
+        }
+        let Some((helper, global)) = self.resolve_helper(&target) else {
+            return false;
+        };
+        let mut active_helpers = self.active_helpers.clone();
+        active_helpers.insert(target);
+        let mut child = self.helper_visitor(helper, global, call, active_helpers);
+        child.truthy_returns = Some(Vec::new());
+        child.analyze_block(helper.block());
+        let returns = child.truthy_returns.take().unwrap_or_default();
+        !returns.is_empty()
+            && returns.into_iter().all(|point| {
+                child.facts = point.facts;
+                child.guards = point.guards;
+                child.local_scopes = point.local_scopes;
+                child.rebound_table_paths = point.rebound_table_paths;
+                child.definitely_rebound_paths = point.definitely_rebound_paths;
+                prove(&child, &point.value)
+            })
+    }
+}
+
+/// How many helper calls the flow follows inside one another.
+const MAX_HELPER_DEPTH: usize = 8;
+
+/// A `return` of a helper whose value may be truthy, with the state the
+/// value is read in.
+struct ReturnPoint {
+    value: Expression,
+    facts: HashMap<String, ValueFact>,
+    guards: Guards,
+    local_scopes: Vec<HashMap<String, Option<ValueFact>>>,
+    rebound_table_paths: HashSet<String>,
+    definitely_rebound_paths: HashSet<String>,
 }
 
 /// Identifies a call node for the duration of one handler analysis.

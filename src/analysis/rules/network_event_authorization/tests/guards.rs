@@ -662,3 +662,41 @@ fn mentioning_server_coords_does_not_prove_a_distance_check() {
             .all(|finding| finding.message.contains("[unguarded-reward]"))
     );
 }
+
+#[test]
+fn an_ace_guard_in_a_global_helper_of_another_file_is_a_privilege_check() {
+    let guarded = findings_for_server_files(&[
+        (
+            "server/permissions.lua",
+            "function IsAdmin(src)\n    return IsPlayerAceAllowed(src, 'command')\nend",
+        ),
+        (
+            "server/events.lua",
+            "RegisterNetEvent('admin:pay', function(target, amount)\n    if not IsAdmin(source) then return end\n    exports.qbx_core:AddMoney(target, 'cash', amount)\nend)",
+        ),
+    ]);
+    let unguarded = findings_for_server_files(&[
+        (
+            "server/permissions.lua",
+            "function IsAdmin(src)\n    return true\nend",
+        ),
+        (
+            "server/events.lua",
+            "RegisterNetEvent('admin:pay', function(target, amount)\n    if not IsAdmin(source) then return end\n    exports.qbx_core:AddMoney(target, 'cash', amount)\nend)",
+        ),
+    ]);
+
+    assert!(!guarded.is_empty());
+    assert!(
+        guarded
+            .iter()
+            .all(|finding| finding.severity == Severity::Low),
+        "{guarded:#?}"
+    );
+    assert!(
+        unguarded
+            .iter()
+            .any(|finding| finding.severity == Severity::Critical),
+        "{unguarded:#?}"
+    );
+}

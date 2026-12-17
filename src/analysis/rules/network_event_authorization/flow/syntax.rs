@@ -58,12 +58,14 @@ pub(super) fn comparison_proves_not_greater(
     if measured_on_left {
         matches!(
             (binop, truth),
-            (BinOp::GreaterThan(_), false) | (BinOp::LessThan(_), true)
+            (BinOp::GreaterThan(_) | BinOp::GreaterThanEqual(_), false)
+                | (BinOp::LessThan(_) | BinOp::LessThanEqual(_), true)
         )
     } else {
         matches!(
             (binop, truth),
-            (BinOp::LessThan(_), false) | (BinOp::GreaterThan(_), true)
+            (BinOp::LessThan(_) | BinOp::LessThanEqual(_), false)
+                | (BinOp::GreaterThan(_) | BinOp::GreaterThanEqual(_), true)
         )
     }
 }

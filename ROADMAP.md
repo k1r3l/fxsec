@@ -11,7 +11,7 @@ This file tracks known gaps and planned work. FXSEC004 is a bounded analysis; th
 ### Analysis model
 
 - Event names built at runtime are not evaluated: a handler registered inline under such a name is analyzed, and `AddEventHandler` links to `RegisterNetEvent` only when both spell the name with the same expression. Indirect calls and handlers selected at runtime are not resolved.
-- Helper calls, and the values they return, are followed up to a fixed depth: same-file local functions, and global functions any server file declares at file level. A global declared in a branch, loop or function is not followed.
+- Helper calls, and the values they return, are followed up to a fixed depth: same-file local functions, and global functions any server file declares at file level. A global declared in a branch, loop or function is not followed. A helper used as a condition proves an authorization, ACE or distance guard when every return of a possibly truthy value proves it; cooldowns checked inside helpers are not recognized.
 - State shared across events, resources, or restarts (cooldowns, business workflows) is not proved.
 
 ## Planned work
