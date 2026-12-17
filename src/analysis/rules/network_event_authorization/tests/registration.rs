@@ -1,4 +1,5 @@
-//! The event model: which handlers are registered for network events, through aliases, local functions, loops, branches and files.
+//! The event model: which handlers are registered for network events, through
+//! aliases, local functions, loops, branches and files.
 
 use super::*;
 

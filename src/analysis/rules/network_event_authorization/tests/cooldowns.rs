@@ -1,4 +1,5 @@
-//! Cooldowns: configured check and arm calls, and cooldown tables indexed by the triggering client.
+//! Cooldowns: configured check and arm calls, and cooldown tables indexed by
+//! the triggering client.
 
 use super::*;
 

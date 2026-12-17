@@ -1,3 +1,5 @@
+//! The facts tracked for values and the state proven on the current path.
+
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -1,4 +1,5 @@
-//! Client data reaching sinks, and sink provenance when natives or framework methods are shadowed or replaced.
+//! Client data reaching sinks, and sink provenance when natives or framework
+//! methods are shadowed or replaced.
 
 use super::*;
 

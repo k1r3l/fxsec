@@ -1,4 +1,5 @@
-//! Payments that entitle a grant: shop purchases, sales, fixed rewards, item exchanges, count checks and item checks.
+//! Payments that entitle a grant: shop purchases, sales, fixed rewards, item
+//! exchanges, count checks and item checks.
 
 use super::*;
 

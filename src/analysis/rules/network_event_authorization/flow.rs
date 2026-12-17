@@ -1,10 +1,14 @@
+//! Path-sensitive analysis of each network event handler: tracks which
+//! values the client controls and what the current path has proven, and
+//! reports client data or unguarded grants that reach a sink.
+
 use std::{
     collections::{HashMap, HashSet},
     path::Path,
 };
 
 use full_moon::ast::{
-    Assignment, BinOp, Block, Call, Expression, Field, FunctionArgs, FunctionBody, FunctionCall,
+    Assignment, Block, Call, Expression, Field, FunctionArgs, FunctionBody, FunctionCall,
     FunctionDeclaration, If, LastStmt, LocalAssignment, Prefix, Stmt, Suffix, Var,
 };
 
@@ -13,15 +17,18 @@ use crate::analysis::Finding;
 use super::model::{EventModel, Handler, ParameterTrust};
 use crate::policy::{CooldownSpec, Policy};
 
+mod cooldowns;
 mod counts;
 mod guards;
+mod payment;
+mod player_views;
 mod sinks;
 mod state;
 mod syntax;
-use state::{Guards, SourcePlayer, ValueFact, join_branch_facts};
+use state::{Guards, ValueFact, join_branch_facts};
 use syntax::{
     block_returns, call_or_method_arguments, call_or_method_target, numeric_for_runs,
-    static_field_path, static_number, static_truth, variable_root_name,
+    static_field_path, static_truth, variable_root_name,
 };
 
 pub(super) fn analyze(model: &EventModel, policy: &Policy, resource_name: &str) -> Vec<Finding> {
@@ -269,50 +276,6 @@ impl<'a> FlowVisitor<'a> {
             self.facts.retain(|key, _| !key.starts_with(&prefix));
         }
         self.facts.insert(name, fact);
-    }
-
-    fn invalidate_purchase_name(&mut self, name: &str) {
-        if self.guards.source_player_name() == Some(name) {
-            self.guards.source_player = None;
-        }
-        if self
-            .guards
-            .payment
-            .catalog_price
-            .as_ref()
-            .is_some_and(|(price, item)| price == name || item == name)
-        {
-            self.guards.payment.catalog_price = None;
-            self.guards.payment.validated_price = None;
-        }
-        if self
-            .guards
-            .payment
-            .validated_price
-            .as_ref()
-            .is_some_and(|(price, item)| price == name || item == name)
-        {
-            self.guards.payment.validated_price = None;
-        }
-        if self.guards.payment.paid_item.as_deref() == Some(name) {
-            self.guards.payment.paid_item = None;
-        }
-        if self.guards.payment.sold_price.as_deref() == Some(name) {
-            self.guards.payment.sold_price = None;
-        }
-    }
-
-    fn invalidate_cooldown_path(&mut self, path: &str) {
-        let invalidates = |slot: &Option<String>| {
-            slot.as_ref()
-                .is_some_and(|slot| slot == path || slot.starts_with(&format!("{path}.")))
-        };
-        if invalidates(&self.guards.cooldown_table) {
-            self.guards.cooldown_table = None;
-        }
-        if invalidates(&self.guards.cooldown_written_table) {
-            self.guards.cooldown_written_table = None;
-        }
     }
 
     fn bind_local(&mut self, name: String, fact: ValueFact) {
@@ -614,82 +577,6 @@ impl FlowVisitor<'_> {
         }
     }
 
-    fn record_purchase_binding(&mut self, name: &str, expression: &Expression) {
-        if let Expression::FunctionCall(call) = expression
-            && let Some(lookup) = call_or_method_target(call)
-                .map(|target| self.canonical_target(target))
-                .filter(|target| self.policy.is_player_lookup(target))
-            && self.call_result_fact(call) == ValueFact::ServerPlayer
-            && call_or_method_arguments(call)
-                .first()
-                .is_some_and(|argument| self.fact(argument) == ValueFact::TrustedSource)
-        {
-            self.guards.source_player = Some(SourcePlayer {
-                name: name.to_owned(),
-                lookup,
-            });
-        }
-        if let Some(item) = self.catalog_item_lookup(expression) {
-            self.guards.payment.catalog_price = Some((name.to_owned(), item));
-        }
-    }
-
-    fn catalog_item_lookup(&self, expression: &Expression) -> Option<String> {
-        let Expression::Var(Var::Expression(variable)) = expression else {
-            return None;
-        };
-        let Prefix::Name(root) = variable.prefix() else {
-            return None;
-        };
-        let root = root.token().to_string();
-        if !self.is_server_config_root(&root)
-            || !matches!(
-                self.fact(expression),
-                ValueFact::ServerDerived | ValueFact::ServerConfigured
-            )
-        {
-            return None;
-        }
-        // `<config root>.<table>[item]`, with one or more static fields naming
-        // a server configuration table that the handler has not rebound.
-        let suffixes = variable.suffixes().collect::<Vec<_>>();
-        let (
-            Some(Suffix::Index(full_moon::ast::Index::Brackets {
-                expression: item, ..
-            })),
-            fields,
-        ) = (
-            suffixes.last(),
-            &suffixes[..suffixes.len().saturating_sub(1)],
-        )
-        else {
-            return None;
-        };
-        let mut table = root;
-        for field in fields {
-            let Suffix::Index(full_moon::ast::Index::Dot { name, .. }) = field else {
-                return None;
-            };
-            table.push('.');
-            table.push_str(&name.token().to_string());
-            if self
-                .facts
-                .get(&table)
-                .is_some_and(|fact| *fact != ValueFact::ServerDerived)
-            {
-                return None;
-            }
-        }
-        if fields.is_empty() {
-            return None;
-        }
-        let Expression::Var(Var::Name(item)) = item else {
-            return None;
-        };
-        let item = item.token().to_string();
-        (self.facts.get(&item) == Some(&ValueFact::ClientControlled)).then_some(item)
-    }
-
     fn analyze_optional_loop(&mut self, block: &Block) {
         let entry_facts = self.facts.clone();
         let entry_guards = self.guards.clone();
@@ -894,32 +781,6 @@ impl FlowVisitor<'_> {
         self.definitely_rebound_paths.retain(|known| {
             known != path && !known.starts_with(&prefix) && !path.starts_with(&format!("{known}."))
         });
-    }
-
-    fn is_future_timer_write(&self, value: &Expression) -> bool {
-        match value {
-            Expression::Parentheses { expression, .. } => self.is_future_timer_write(expression),
-            Expression::BinaryOperator {
-                lhs,
-                binop: BinOp::Plus(_),
-                rhs,
-            } => {
-                (self.is_timer_value(lhs)
-                    && static_number(rhs).is_some_and(|delay| delay.is_finite() && delay > 0.0))
-                    || (self.is_timer_value(rhs)
-                        && static_number(lhs).is_some_and(|delay| delay.is_finite() && delay > 0.0))
-            }
-            _ => false,
-        }
-    }
-
-    fn is_timer_value(&self, expression: &Expression) -> bool {
-        match expression {
-            Expression::Parentheses { expression, .. } => self.is_timer_value(expression),
-            Expression::FunctionCall(call) => self.call_result_fact(call) == ValueFact::ServerTimer,
-            Expression::Var(Var::Name(_)) => self.fact(expression) == ValueFact::ServerTimer,
-            _ => false,
-        }
     }
 
     fn inspect_expression_calls(&mut self, expression: &Expression) {

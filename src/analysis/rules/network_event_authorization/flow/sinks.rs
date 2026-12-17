@@ -1,3 +1,7 @@
+//! Sinks: calls that move money or items, run SQL, commands or HTTP
+//! requests, or write files, and the findings reported when client data or
+//! an unguarded grant reaches them.
+
 use full_moon::{
     ast::{BinOp, Expression, FunctionCall, UnOp, Var},
     node::Node,

@@ -1,3 +1,6 @@
+//! Syntax helpers for the flow: call targets and arguments, condition
+//! structure, and static values.
+
 use full_moon::ast::{
     BinOp, Block, Call, Expression, FunctionArgs, FunctionCall, LastStmt, NumericFor, Prefix,
     Suffix, UnOp, Var,

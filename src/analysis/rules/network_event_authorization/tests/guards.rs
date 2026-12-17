@@ -1,4 +1,5 @@
-//! Authorization, ACE privilege and distance guards, and how branches and conditions prove or fail to prove them.
+//! Authorization, ACE privilege and distance guards, and how branches and
+//! conditions prove or fail to prove them.
 
 use super::*;
 

@@ -1,4 +1,5 @@
-//! Framework idioms: ESX getters, groups and balance setters, player views, and core objects.
+//! Framework idioms: ESX getters, groups and balance setters, player views, and
+//! core objects.
 
 use super::*;
 

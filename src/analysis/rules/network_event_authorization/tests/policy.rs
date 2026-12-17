@@ -1,4 +1,5 @@
-//! Contracts declared in custom policies: callbacks, core objects, sinks, player methods, SQL queries and server configuration roots.
+//! Contracts declared in custom policies: callbacks, core objects, sinks,
+//! player methods, SQL queries and server configuration roots.
 
 use super::*;
 
