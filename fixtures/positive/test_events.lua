@@ -419,6 +419,40 @@ do
   end)
 end
 
+-- @case id=E1.32 class=1 expect=clean rule=client-value-to-sink
+-- Arguments reach the local handler by position: only server values here.
+do
+  AddEventHandler('sast:E1.32:internalPay', function(target, value)
+    exports.qbx_core:AddMoney(target, 'cash', value)
+  end)
+  RegisterNetEvent('sast:E1.32:fixedPay', function(amount)
+    TriggerEvent('sast:E1.32:internalPay', source, 500)
+  end)
+end
+
+-- @case id=E1.33 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- An export of a local function of this resource is followed.
+do
+  local function payOut(target, value)
+    exports.qbx_core:AddMoney(target, 'cash', value)
+  end
+  exports('SastPayOut', payOut)
+  RegisterNetEvent('sast:E1.33:localExport', function(amount)
+    exports[GetCurrentResourceName()]:SastPayOut(source, amount)
+  end)
+end
+
+-- @case id=E1.34 class=1 expect=clean rule=client-value-to-sink
+-- An export of the same name on another resource is not this resource's.
+do
+  exports('SastOtherPay', function(target, value)
+    exports.qbx_core:AddMoney(target, 'cash', value)
+  end)
+  RegisterNetEvent('sast:E1.34:otherResource', function(amount)
+    exports.other_resource:SastOtherPay(source, amount)
+  end)
+end
+
 -- Class 2: client-controlled identity
 
 -- @case id=E2.01 class=2 expect=detect rule=client-identity severity=HIGH
@@ -572,6 +606,29 @@ do
   RegisterNetEvent('sast:E3.24:moduleGuard', function()
     if not Perms:isAdmin(source) then return end
     exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+  end)
+end
+
+-- @case id=E3.25 class=3 expect=clean rule=missing-authorization
+-- An ACE check before TriggerEvent guards the local handler it runs.
+do
+  AddEventHandler('sast:E3.25:grant', function(target)
+    exports.ox_inventory:AddItem(target, 'weapon_pistol', 1)
+  end)
+  RegisterNetEvent('sast:E3.25:aceThenTrigger', function()
+    if not IsPlayerAceAllowed(source, 'sast.giveweapon') then return end
+    TriggerEvent('sast:E3.25:grant', source)
+  end)
+end
+
+-- @case id=E3.26 class=3 expect=detect rule=missing-authorization severity=MEDIUM
+-- Without a check, the grant in the local handler is unauthorized.
+do
+  AddEventHandler('sast:E3.26:grant', function(target)
+    exports.ox_inventory:AddItem(target, 'weapon_pistol', 1)
+  end)
+  RegisterNetEvent('sast:E3.26:trigger', function()
+    TriggerEvent('sast:E3.26:grant', source)
   end)
 end
 
@@ -2318,7 +2375,7 @@ do
   end)
 end
 
--- @case id=G1.06 class=7 expect=detect rule=client-value-to-sink severity=CRITICAL gap=1.3
+-- @case id=G1.06 class=7 expect=detect rule=client-value-to-sink severity=CRITICAL
 -- client data forwarded to a local server event that pays.
 do
   AddEventHandler('gap13:internalPay', function(src, amount)
@@ -2329,7 +2386,7 @@ do
   end)
 end
 
--- @case id=G1.07 class=7 expect=detect rule=client-value-to-sink severity=CRITICAL gap=1.3
+-- @case id=G1.07 class=7 expect=detect rule=client-value-to-sink severity=CRITICAL
 -- client data passed to an export of the same resource.
 do
   exports('GapPay', function(src, amount)

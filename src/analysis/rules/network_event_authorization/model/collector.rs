@@ -355,6 +355,43 @@ impl EventCollector {
         self.global_functions.insert(key, function);
     }
 
+    /// Records `exports('Name', function ... end)`, or an export of a local
+    /// function, while `exports` is FiveM's. Only an export declared at file
+    /// level is sure to exist when an event arrives; a second declaration
+    /// of the same name replaces the first.
+    fn record_own_export(&mut self, call: &FunctionCall) {
+        if self.resolve("exports").is_some() {
+            return;
+        }
+        let arguments = call_arguments(call);
+        let (Some(name), Some(value)) = (
+            arguments.first().and_then(|name| constant_string(name)),
+            arguments.get(1),
+        ) else {
+            return;
+        };
+        let body = match value {
+            Expression::Function(function) => Some(function.body().clone()),
+            Expression::Var(Var::Name(local)) => match self.resolve(&local.token().to_string()) {
+                Some(Binding::Function(function)) => Some(function.body.as_ref().clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let at_file_level = self.function_continues.is_empty()
+            && self.branch_path.is_empty()
+            && self.loop_depth == 0;
+        let function = body.filter(|_| at_file_level).map(|body| GlobalFunction {
+            body,
+            helpers: self.visible_functions(),
+            core_aliases: self.visible_core_aliases(),
+            local_names: self.local_names(),
+            path: self.path.clone(),
+        });
+        self.global_functions
+            .insert(own_export_key(&name), function);
+    }
+
     /// Notes a write to `root[key]` with a key that is not static.
     fn invalidate_module_table(&mut self, root: &str) {
         let prefix = self.module_prefix(root);
@@ -1230,6 +1267,12 @@ fn event_call_target(
         }
     }
     None
+}
+
+/// The key under which an export of the resource is kept among its global
+/// functions; no Lua name can take it.
+pub(crate) fn own_export_key(name: &str) -> String {
+    format!("\u{0}export {name}")
 }
 
 /// The module prefix of the file-local table `root` of `path`.

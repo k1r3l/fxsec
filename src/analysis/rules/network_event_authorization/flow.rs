@@ -12,10 +12,11 @@ use full_moon::ast::{
     FunctionDeclaration, If, LastStmt, LocalAssignment, Prefix, Stmt, Suffix, Var,
 };
 
-use crate::analysis::Finding;
+use crate::analysis::{Finding, lua::constant_string};
 
 use super::model::{
     EventModel, GlobalFunction, GlobalFunctions, Handler, ParameterTrust, module_local_prefix,
+    own_export_key,
 };
 use crate::policy::{CooldownSpec, Policy};
 
@@ -36,15 +37,34 @@ use syntax::{
 };
 
 pub(super) fn analyze(model: &EventModel, policy: &Policy, resource_name: &str) -> Vec<Finding> {
+    // A local-only handler runs as a function of whoever triggers its event.
+    let mut local_events = HashMap::<String, Vec<GlobalFunction>>::new();
+    for handler in model.local_handlers() {
+        local_events
+            .entry(handler.event_name.clone())
+            .or_default()
+            .push(GlobalFunction {
+                body: handler.body.clone(),
+                helpers: handler.helpers.clone(),
+                core_aliases: handler.core_aliases.clone(),
+                local_names: handler.local_names.clone(),
+                path: handler.path.clone(),
+            });
+    }
     model
         .handlers()
         .iter()
-        .flat_map(|handler| analyze_handler(handler, policy, resource_name))
+        .flat_map(|handler| analyze_handler(handler, policy, resource_name, &local_events))
         .collect()
 }
 
-fn analyze_handler(handler: &Handler, policy: &Policy, resource_name: &str) -> Vec<Finding> {
-    let mut visitor = FlowVisitor::new(&handler.path, handler, policy, resource_name);
+fn analyze_handler(
+    handler: &Handler,
+    policy: &Policy,
+    resource_name: &str,
+    local_events: &HashMap<String, Vec<GlobalFunction>>,
+) -> Vec<Finding> {
+    let mut visitor = FlowVisitor::new(&handler.path, handler, policy, resource_name, local_events);
     visitor.analyze_block(handler.body.block());
     visitor.findings
 }
@@ -65,6 +85,8 @@ struct FlowVisitor<'a> {
     /// File locals that hide global functions of the same name.
     local_names: &'a HashSet<String>,
     globals: &'a GlobalFunctions,
+    /// The local-only handlers of the resource, by event name.
+    local_events: &'a HashMap<String, Vec<GlobalFunction>>,
     active_helpers: HashSet<String>,
     guards: Guards,
     terminated: bool,
@@ -89,6 +111,7 @@ impl<'a> FlowVisitor<'a> {
         handler: &'a Handler,
         policy: &'a Policy,
         resource_name: &'a str,
+        local_events: &'a HashMap<String, Vec<GlobalFunction>>,
     ) -> Self {
         let mut facts = HashMap::from([(String::from("source"), ValueFact::TrustedSource)]);
         for parameter in &handler.parameters {
@@ -120,6 +143,7 @@ impl<'a> FlowVisitor<'a> {
             core_aliases: &handler.core_aliases,
             local_names: &handler.local_names,
             globals: &handler.globals,
+            local_events,
             active_helpers: HashSet::new(),
             guards: Guards::default(),
             terminated: false,
@@ -770,6 +794,7 @@ impl<'a> FlowVisitor<'a> {
             core_aliases: self.core_aliases,
             local_names: self.local_names,
             globals: self.globals,
+            local_events: self.local_events,
             active_helpers: self.active_helpers.clone(),
             guards: self.guards.clone(),
             terminated: false,
@@ -978,19 +1003,112 @@ impl<'a> FlowVisitor<'a> {
     }
 
     fn inspect_function_call(&mut self, call: &FunctionCall) {
+        let arguments = call_or_method_arguments(call)
+            .iter()
+            .map(|argument| self.fact(argument))
+            .collect::<Vec<_>>();
         let Some(target) = call_or_method_target(call) else {
             // Bracket-indexed targets such as `exports['oxmysql']:query` are
-            // never helpers, but can still be configured sinks.
+            // never helpers, but can still be configured sinks, or an export
+            // of this resource.
+            if let Some(name) = self.own_export_name(call)
+                && let Some(export) = self.globals.get(&own_export_key(&name))
+            {
+                self.follow_function(call, format!("export {name}"), export, arguments, false);
+                return;
+            }
             self.inspect_sink(call);
             return;
         };
         if self.is_shadowed_root(&target) {
             return;
         }
+        if target == "TriggerEvent"
+            && let Some(name) = call_or_method_arguments(call)
+                .first()
+                .and_then(|name| constant_string(name))
+            && let Some(handlers) = self.local_events.get(&name)
+        {
+            for handler in handlers {
+                let arguments = arguments.iter().skip(1).copied().collect();
+                self.follow_function(call, format!("event {name}"), handler, arguments, true);
+            }
+            return;
+        }
         let Some((helper, global)) = self.resolve_helper(&target, call) else {
             self.inspect_sink(call);
             return;
         };
+        self.follow_helper(call, target, helper, global, arguments, false);
+    }
+
+    /// The export `name` that `call` invokes on this resource, as
+    /// `exports[GetCurrentResourceName()]:name(...)` or
+    /// `exports.<this resource>:name(...)`, while `exports` is FiveM's.
+    fn own_export_name(&self, call: &FunctionCall) -> Option<String> {
+        let Prefix::Name(root) = call.prefix() else {
+            return None;
+        };
+        if root.token().to_string() != "exports"
+            || self.is_shadowed_root("exports")
+            || self.local_names.contains("exports")
+        {
+            return None;
+        }
+        let suffixes = call.suffixes().collect::<Vec<_>>();
+        let [Suffix::Index(index), Suffix::Call(Call::MethodCall(method))] = suffixes.as_slice()
+        else {
+            return None;
+        };
+        let names_this_resource = match index {
+            full_moon::ast::Index::Dot { name, .. } => {
+                name.token().to_string() == self.resource_name
+            }
+            full_moon::ast::Index::Brackets { expression, .. } => {
+                constant_string(expression).is_some_and(|name| name == self.resource_name)
+                    || matches!(
+                        without_parentheses(expression),
+                        Expression::FunctionCall(inner)
+                            if call_or_method_target(inner).as_deref() == Some("GetCurrentResourceName")
+                                && call_or_method_arguments(inner).is_empty()
+                                && !self.is_shadowed_root("GetCurrentResourceName")
+                    )
+            }
+            _ => false,
+        };
+        names_this_resource.then(|| method.name().token().to_string())
+    }
+
+    /// Follows a call into `function`: an export of this resource, or the
+    /// local handler of an event triggered on the server, which runs at once
+    /// with `source` naming no client.
+    fn follow_function(
+        &mut self,
+        call: &FunctionCall,
+        key: String,
+        function: &'a GlobalFunction,
+        arguments: Vec<ValueFact>,
+        local_event: bool,
+    ) {
+        self.follow_helper(
+            call,
+            key,
+            &function.body,
+            Some(function),
+            arguments,
+            local_event,
+        );
+    }
+
+    fn follow_helper(
+        &mut self,
+        call: &FunctionCall,
+        target: String,
+        helper: &'a FunctionBody,
+        global: Option<&'a GlobalFunction>,
+        arguments: Vec<ValueFact>,
+        local_event: bool,
+    ) {
         if self.active_helpers.len() >= MAX_HELPER_DEPTH
             || !self.active_helpers.insert(target.clone())
         {
@@ -1003,7 +1121,12 @@ impl<'a> FlowVisitor<'a> {
             .filter(|path| self.is_local_path(path))
             .cloned()
             .collect::<HashSet<_>>();
-        let mut child = self.helper_visitor(helper, global, call, self.active_helpers.clone());
+        let mut child = self.helper_visitor(helper, global, arguments, self.active_helpers.clone());
+        if local_event && !child.parameter_names.contains("source") {
+            child
+                .facts
+                .insert(String::from("source"), ValueFact::ServerDerived);
+        }
         child.analyze_block(helper.block());
         self.rebound_table_paths = child.rebound_table_paths;
         let mut helper_rebounds = child.definitely_rebound_paths;
@@ -1073,13 +1196,9 @@ impl<'a> FlowVisitor<'a> {
         &self,
         helper: &FunctionBody,
         global: Option<&'a GlobalFunction>,
-        call: &FunctionCall,
+        argument_facts: Vec<ValueFact>,
         active_helpers: HashSet<String>,
     ) -> Self {
-        let argument_facts = call_or_method_arguments(call)
-            .iter()
-            .map(|argument| self.fact(argument))
-            .collect::<Vec<_>>();
         let mut helper_rebounds = self
             .definitely_rebound_paths
             .iter()
@@ -1116,6 +1235,7 @@ impl<'a> FlowVisitor<'a> {
             core_aliases: global.map_or(self.core_aliases, |global| &global.core_aliases),
             local_names: global.map_or(self.local_names, |global| &global.local_names),
             globals: self.globals,
+            local_events: self.local_events,
             active_helpers,
             guards: self.guards.clone(),
             terminated: false,
@@ -1159,7 +1279,11 @@ impl<'a> FlowVisitor<'a> {
         let (helper, global) = self.resolve_helper(&target, call)?;
         let mut active_helpers = self.active_helpers.clone();
         active_helpers.insert(target);
-        let mut child = self.helper_visitor(helper, global, call, active_helpers);
+        let arguments = call_or_method_arguments(call)
+            .iter()
+            .map(|argument| self.fact(argument))
+            .collect();
+        let mut child = self.helper_visitor(helper, global, arguments, active_helpers);
         child.helper_returns = Some(Vec::new());
         child.analyze_block(helper.block());
         let mut returns = child.helper_returns.take().unwrap_or_default();

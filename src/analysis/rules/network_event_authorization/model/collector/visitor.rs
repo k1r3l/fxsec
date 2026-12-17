@@ -279,6 +279,9 @@ impl Visitor for EventCollector {
         else {
             return;
         };
+        if target == "exports" {
+            self.record_own_export(call);
+        }
         if !target.contains('.')
             && let Some(Binding::Function(function)) = self.resolve(&target).cloned()
         {
