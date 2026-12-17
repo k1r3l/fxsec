@@ -42,6 +42,14 @@ fn player_field_was_written(
     })
 }
 
+/// What a checked money removal from the paying client pays for.
+pub(super) enum Payment {
+    /// A fixed positive price, which pays for one server-fixed grant.
+    FixedPrice,
+    /// The price of the validated catalog item with this name.
+    CatalogItem(String),
+}
+
 impl FlowVisitor<'_> {
     pub(super) fn record_condition_guard(&mut self, condition: &Expression, truth: bool) {
         self.guards.client_controlled |= self.condition_uses_client_data(condition);
@@ -90,11 +98,11 @@ impl FlowVisitor<'_> {
             && condition_proves(condition, desired_truth, &|atom, truth| {
                 truth && self.verified_payment(atom).is_some()
             })
-            && let Some(purchased_item) = self.verified_payment(payment)
+            && let Some(payment) = self.verified_payment(payment)
         {
-            match purchased_item {
-                Some(item) => self.guards.paid_item = Some(item),
-                None => self.guards.paid_fixed_item = true,
+            match payment {
+                Payment::CatalogItem(item) => self.guards.paid_item = Some(item),
+                Payment::FixedPrice => self.guards.paid_fixed_item = true,
             }
         }
         if let Some(removal) = direct_checked_call(condition)
@@ -116,9 +124,8 @@ impl FlowVisitor<'_> {
         self.record_count_checks(condition, desired_truth);
     }
 
-    /// A checked money removal from the paying client. Returns the validated
-    /// catalog item it pays for, or `None` for a fixed positive price.
-    pub(super) fn verified_payment(&self, expression: &Expression) -> Option<Option<String>> {
+    /// A checked money removal from the paying client, and what it pays for.
+    pub(super) fn verified_payment(&self, expression: &Expression) -> Option<Payment> {
         let Expression::FunctionCall(call) = expression else {
             return None;
         };
@@ -133,11 +140,11 @@ impl FlowVisitor<'_> {
         }
         let price = payment.amount?;
         if static_number(price).is_some_and(|amount| amount.is_finite() && amount > 0.0) {
-            return Some(None);
+            return Some(Payment::FixedPrice);
         }
         let (validated_price, item) = self.guards.validated_price.as_ref()?;
         matches!(price, Expression::Var(Var::Name(name)) if name.token().to_string() == *validated_price)
-            .then(|| Some(item.clone()))
+            .then(|| Payment::CatalogItem(item.clone()))
     }
 
     /// A checked removal of a server-fixed, positive amount of a
