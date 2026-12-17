@@ -362,7 +362,20 @@ fn custom_lookup_and_inventory_sink_use_existing_flow_contracts() {
             .count(),
         1
     );
-    assert!(InsecureNetworkEventRule.analyze(&grant).is_empty());
+    // A table the policy describes is not an unresolved call.
+    assert!(
+        !findings
+            .iter()
+            .any(|finding| finding.message.contains("[unresolved-call]")),
+        "{findings:?}"
+    );
+    // Without the contract nothing is a sink, but both calls are noted as
+    // unresolved.
+    let undescribed = InsecureNetworkEventRule.analyze(&grant);
+    assert_eq!(undescribed.len(), 2, "{undescribed:?}");
+    assert!(undescribed.iter().all(|finding| {
+        finding.severity == Severity::Info && finding.message.contains("[unresolved-call]")
+    }));
 }
 
 #[test]

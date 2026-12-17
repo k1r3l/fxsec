@@ -33,7 +33,7 @@ All sections are optional.
 
 The `frameworks` section describes APIs that FXSEC should recognize during analysis.
 
-An API without a contract is not a sink, so a handler that pays through it produces no finding. To make that gap visible, FXSEC reports an `[unmodeled-export]` note at INFO severity when client data reaches an export of a resource, `exports.<resource>:<name>(...)`, and no contract of any kind names an export of that resource. Once one contract names an export of the resource, its other exports are taken as described.
+An API without a contract is not a sink, so a handler that pays through it produces no finding. To make that gap visible, FXSEC reports an `[unmodeled-export]` note at INFO severity when client data reaches an export of a resource, `exports.<resource>:<name>(...)`, and no contract of any kind names an export of that resource. Once one contract names an export of the resource, its other exports are taken as described. Likewise, client data passed to a call through a table, such as `MyCore.Pay(source, amount)`, is reported as an `[unresolved-call]` note when no contract names a target below that table and FXSEC cannot follow the call. Lua's standard tables, `Citizen`, `json`, configuration roots, player objects, and handler locals are not noted, and neither is a bare global function: resources do not share globals, so one the resource does not define is a native.
 
 Each entry has an `id` and can contain these types of contracts:
 

@@ -499,7 +499,16 @@ impl Policy {
     /// Whether a contract names one of a resource's exports, a target
     /// `exports.<resource>.<name>`.
     pub fn describes_export_resource(&self, resource: &str) -> bool {
-        let prefix = format!("exports.{resource}.");
+        self.describes_prefix(&format!("exports.{resource}."))
+    }
+
+    /// Whether a contract names a target below a table, such as
+    /// `QBCore.Functions.GetPlayer` below `QBCore`.
+    pub fn describes_table(&self, root: &str) -> bool {
+        self.describes_prefix(&format!("{root}."))
+    }
+
+    fn describes_prefix(&self, prefix: &str) -> bool {
         self.sinks
             .iter()
             .map(|known| known.target.as_str())
@@ -531,7 +540,7 @@ impl Policy {
                     .iter()
                     .flat_map(|known| [known.check.as_str(), known.arm.as_str()]),
             )
-            .any(|target| target.starts_with(&prefix))
+            .any(|target| target.starts_with(prefix))
     }
     pub fn is_player_lookup(&self, target: &str) -> bool {
         self.player_lookups.iter().any(|known| known == target)

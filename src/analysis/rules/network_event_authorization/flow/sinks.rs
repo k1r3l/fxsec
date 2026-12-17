@@ -373,8 +373,62 @@ impl FlowVisitor<'_> {
                     "Client-controlled content reaches a server file write.",
                 );
             }
-            _ => {}
+            _ => self.note_unresolved_call(call, &target, &arguments),
         }
+    }
+
+    /// Notes client data passed to a call through a table FXSEC cannot
+    /// resolve, such as a module table of the resource or a framework
+    /// without a contract, so a handler that pays through it is not
+    /// reported as clean. A bare global is left out: resources do not share
+    /// globals, so one the resource does not define is a native. Lua's
+    /// standard tables, FiveM's `Citizen` and `json`, configuration roots,
+    /// tables some contract describes, player objects, and handler locals
+    /// are left out too.
+    fn note_unresolved_call(
+        &mut self,
+        call: &FunctionCall,
+        target: &str,
+        arguments: &[&Expression],
+    ) {
+        let Some((root, _)) = target.split_once('.') else {
+            return;
+        };
+        if matches!(
+            root,
+            "string"
+                | "table"
+                | "math"
+                | "os"
+                | "io"
+                | "utf8"
+                | "coroutine"
+                | "debug"
+                | "Citizen"
+                | "json"
+                | "exports"
+        ) || self.is_server_config_root(root)
+            || self.policy.describes_table(root)
+            || self.is_player_receiver(root)
+            || self.parameter_names.contains(root)
+            || self
+                .local_scopes
+                .iter()
+                .any(|scope| scope.contains_key(root))
+            || !arguments
+                .iter()
+                .any(|argument| self.fact(argument).is_client_influenced())
+        {
+            return;
+        }
+        self.report(
+            call,
+            Severity::Info,
+            "unresolved-call",
+            &format!(
+                "Client data reaches `{target}`, which FXSEC cannot resolve to a helper or a policy contract; a money, item, or permission change inside it is not reported."
+            ),
+        );
     }
 
     /// Reports client data reaching a money operation. A balance set to a

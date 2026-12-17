@@ -1448,8 +1448,10 @@ do
   end)
 end
 
--- @case id=E10.12 class=10 expect=clean rule=client-value-to-sink strict=yes
+-- @case id=E10.12 class=10 expect=clean rule=client-value-to-sink
 -- A method name shared with ESX on a value that is not a looked-up player.
+-- Not strict: `Bank` is a table no policy describes, so the client amount
+-- passed to it is noted as an unresolved call.
 do
   RegisterNetEvent('sast:E10.12:unrelatedMethod', function(amount)
     local ledger = Ledger.Open(source)
@@ -2065,12 +2067,24 @@ end
 -- on it is an ordinary regression. A gap category not implemented yet,
 -- such as stale-source, is the intended name and may change with the fix.
 
--- @case id=G0.01 class=1 expect=detect rule=unresolved-call severity=INFO gap=0
--- client data passed to a call FXSEC cannot resolve is reported as
--- clean. Expected: an INFO note at the call.
+-- @case id=G0.01 class=1 expect=detect rule=unresolved-call severity=INFO
+-- Client data passed to a framework table no policy describes is noted,
+-- since a payment inside it would otherwise read as clean.
 do
   RegisterNetEvent('gap0:pay', function(amount)
-    SomeFrameworkPay(source, amount)
+    SastFramework.Economy.Pay(source, amount)
+  end)
+end
+
+-- @case id=G0.02 class=1 expect=clean rule=unresolved-call
+-- A bare global the resource does not define is a native, since resources do
+-- not share globals; standard tables and handler locals are not noted either.
+do
+  RegisterNetEvent('gap0:native', function(name, data)
+    SetPlayerName(source, name)
+    print(string.upper(name))
+    local view = { name = name }
+    view.render(data)
   end)
 end
 

@@ -401,7 +401,7 @@ impl<'a> FlowVisitor<'a> {
 
     /// A configured server configuration root that no handler local or
     /// parameter shadows.
-    fn is_server_config_root(&self, name: &str) -> bool {
+    pub(super) fn is_server_config_root(&self, name: &str) -> bool {
         self.policy.is_server_config_root(name, self.resource_name) && !self.is_shadowed_root(name)
     }
 }
