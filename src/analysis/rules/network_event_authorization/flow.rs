@@ -145,7 +145,13 @@ impl<'a> FlowVisitor<'a> {
             globals: &handler.globals,
             local_events,
             active_helpers: HashSet::new(),
-            guards: Guards::default(),
+            guards: Guards {
+                // `restricted` makes FiveM check the ACE `command.<name>`
+                // before the handler runs.
+                authorization: handler.restricted_command,
+                ace_privilege: handler.restricted_command,
+                ..Guards::default()
+            },
             terminated: false,
             findings: Vec::new(),
             return_fact: None,

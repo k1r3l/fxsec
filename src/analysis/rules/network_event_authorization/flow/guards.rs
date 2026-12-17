@@ -9,7 +9,7 @@ use super::{
     syntax::{
         bound_rejection, call_or_method_arguments, call_or_method_target, collect_or_terms,
         comparison_proves_not_greater, condition_proves, is_type_rejection, static_field_path,
-        variable_root_name, without_parentheses,
+        static_number, variable_root_name, without_parentheses,
     },
 };
 
@@ -93,6 +93,7 @@ impl FlowVisitor<'_> {
     ) -> bool {
         condition_proves(condition, !after_return, &|atom, truth| {
             self.trusted_ace_atom(atom, truth)
+                || self.console_atom(atom, truth)
                 || self.player_field_equals_literal(atom, truth, self.policy.player_job_fields())
                 || self.player_field_equals_literal(atom, truth, self.policy.player_group_fields())
                 || self.helper_call_proves(atom, truth, &|helper, returned| {
@@ -111,6 +112,7 @@ impl FlowVisitor<'_> {
     ) -> bool {
         condition_proves(condition, !after_return, &|atom, truth| {
             self.trusted_ace_atom(atom, truth)
+                || self.console_atom(atom, truth)
                 || self.player_field_equals_literal(atom, truth, self.policy.player_group_fields())
                 || self.helper_call_proves(atom, truth, &|helper, returned| {
                     helper.guards.ace_privilege
@@ -119,6 +121,24 @@ impl FlowVisitor<'_> {
                         })
                 })
         })
+    }
+
+    /// `source == 0` holding, or `source ~= 0` failing: the server console
+    /// runs the code, not a player. Only a server command can be run from
+    /// the console; for a network event the check never holds.
+    pub(super) fn console_atom(&self, atom: &Expression, truth: bool) -> bool {
+        let Expression::BinaryOperator { lhs, binop, rhs } = atom else {
+            return false;
+        };
+        let holds = match binop {
+            BinOp::TwoEqual(_) => truth,
+            BinOp::TildeEqual(_) => !truth,
+            _ => return false,
+        };
+        let is_zero = |expression: &Expression| static_number(expression) == Some(0.0);
+        holds
+            && ((self.fact(lhs) == ValueFact::TrustedSource && is_zero(rhs))
+                || (is_zero(lhs) && self.fact(rhs) == ValueFact::TrustedSource))
     }
 
     pub(super) fn trusted_ace_atom(&self, atom: &Expression, truth: bool) -> bool {

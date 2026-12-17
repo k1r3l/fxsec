@@ -453,6 +453,41 @@ do
   end)
 end
 
+-- @case id=E1.35 class=1 expect=ambiguous rule=client-value-to-sink max=LOW
+-- A restricted command runs only for players allowed its ACE: an admin
+-- tool to review, not an open payout.
+do
+  RegisterCommand('sastrestrictedpay', function(source, args)
+    exports.qbx_core:AddMoney(tonumber(args[1]), 'cash', tonumber(args[2]))
+  end, true)
+end
+
+-- @case id=E1.36 class=1 expect=ambiguous rule=client-value-to-sink max=LOW
+-- Returning for every player leaves the command to the server console.
+do
+  RegisterCommand('sastconsolepay', function(source, args)
+    if source ~= 0 then return end
+    exports.qbx_core:AddMoney(tonumber(args[1]), 'cash', tonumber(args[2]))
+  end, false)
+end
+
+-- @case id=E1.37 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- Only the literal `true` restricts a command; a configurable flag may not.
+do
+  RegisterCommand('sastconfigpay', function(source, args)
+    exports.qbx_core:AddMoney(tonumber(args[1]), 'cash', tonumber(args[2]))
+  end, Config.restrictCommands)
+end
+
+-- @case id=E1.38 class=1 expect=clean rule=client-value-to-sink strict=yes
+-- A local function named RegisterCommand is not FiveM's.
+do
+  local function RegisterCommand(name, handler, restricted) end
+  RegisterCommand('sastshadowedpay', function(source, args)
+    exports.qbx_core:AddMoney(tonumber(args[1]), 'cash', tonumber(args[2]))
+  end, false)
+end
+
 -- Class 2: client-controlled identity
 
 -- @case id=E2.01 class=2 expect=detect rule=client-identity severity=HIGH
@@ -630,6 +665,24 @@ do
   RegisterNetEvent('sast:E3.26:trigger', function()
     TriggerEvent('sast:E3.26:grant', source)
   end)
+end
+
+-- @case id=E3.27 class=3 expect=detect rule=missing-authorization severity=MEDIUM
+-- Any player may run an unrestricted command.
+do
+  RegisterCommand('sastgun', function(source)
+    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+  end, false)
+end
+
+-- @case id=E3.28 class=3 expect=clean rule=missing-authorization
+-- Code inside a console branch runs only for the server console.
+do
+  RegisterCommand('sastconsolegun', function(source)
+    if source == 0 then
+      exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+    end
+  end, false)
 end
 
 -- @case id=E3.04 class=3 expect=detect rule=guard-on-client-data severity=HIGH
@@ -2397,7 +2450,7 @@ do
   end)
 end
 
--- @case id=G1.08 class=7 expect=detect rule=client-value-to-sink severity=CRITICAL gap=1.4
+-- @case id=G1.08 class=7 expect=detect rule=client-value-to-sink severity=CRITICAL
 -- an unrestricted server command paying from its arguments.
 do
   RegisterCommand('gapgivecash', function(source, args)
@@ -2405,7 +2458,7 @@ do
   end, false)
 end
 
--- @case id=G1.09 class=7 expect=detect rule=client-value-to-sink severity=CRITICAL gap=1.4
+-- @case id=G1.09 class=7 expect=detect rule=client-value-to-sink severity=CRITICAL
 -- A console branch without a return does not guard the code after it.
 do
   RegisterCommand('gapconsolepay', function(source, args)

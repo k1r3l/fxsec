@@ -53,6 +53,9 @@ pub(crate) struct Handler {
     pub path: PathBuf,
     pub line: usize,
     pub column: usize,
+    /// A server command registered as restricted, which only players
+    /// allowed its ACE may run.
+    pub restricted_command: bool,
 }
 
 /// The global functions the server files of a resource declare with
@@ -142,16 +145,19 @@ fn build_handler_with_signature(
         path: context.path,
         line: context.line,
         column: context.column,
+        restricted_command: signature == HandlerSignature::Command { restricted: true },
     }
 }
 
 fn parameter_trust(signature: HandlerSignature, index: usize) -> ParameterTrust {
     match (signature, index) {
         (HandlerSignature::SourcePayloadCallback, 0)
-        | (HandlerSignature::SourceReplyPayloadCallback, 0) => ParameterTrust::TrustedSource,
+        | (HandlerSignature::SourceReplyPayloadCallback, 0)
+        | (HandlerSignature::Command { .. }, 0) => ParameterTrust::TrustedSource,
         (HandlerSignature::SourceReplyPayloadCallback, 1) => ParameterTrust::Callback,
         (HandlerSignature::Network, _)
         | (HandlerSignature::SourcePayloadCallback, _)
-        | (HandlerSignature::SourceReplyPayloadCallback, _) => ParameterTrust::ClientControlled,
+        | (HandlerSignature::SourceReplyPayloadCallback, _)
+        | (HandlerSignature::Command { .. }, _) => ParameterTrust::ClientControlled,
     }
 }

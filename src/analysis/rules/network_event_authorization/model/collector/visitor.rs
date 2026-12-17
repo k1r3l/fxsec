@@ -7,10 +7,12 @@ use full_moon::{
     visitors::{Visit, Visitor},
 };
 
-use super::super::registration::{RegistrationAlias, registration_alias_for_target};
+use super::super::registration::{
+    HandlerSignature, RegistrationAlias, registration_alias_for_target,
+};
 use super::{
     Binding, BreakScanner, EventCollector, FunctionBinding, MAX_MODEL_WORK, PendingAssignment,
-    Registration, event_call_target, numeric_for_iteration_count, static_truth,
+    Registration, call_arguments, event_call_target, numeric_for_iteration_count, static_truth,
     variable_write_target,
 };
 
@@ -302,6 +304,21 @@ impl Visitor for EventCollector {
         let column = position.character();
         let helpers = self.visible_functions();
 
+        if target == "RegisterCommand" && self.resolve(&target).is_none() {
+            // Only the literal `true` restricts the command; anything else
+            // may leave it open to every player.
+            let restricted = call_arguments(call).get(2).is_some_and(|flag| {
+                static_truth(flag) == Some(true) && matches!(flag, Expression::Symbol(_))
+            });
+            self.record_callback(
+                call,
+                HandlerSignature::Command { restricted },
+                helpers,
+                line,
+                column,
+            );
+            return;
+        }
         let native_target = self.canonical_native_target(&target);
         let direct_native = native_target
             .as_ref()

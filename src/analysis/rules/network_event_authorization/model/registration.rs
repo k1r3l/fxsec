@@ -5,6 +5,12 @@ pub(super) enum HandlerSignature {
     Network,
     SourcePayloadCallback,
     SourceReplyPayloadCallback,
+    /// `RegisterCommand(name, function(source, args, rawCommand), restricted)`:
+    /// any player may run it unless `restricted`, when only players allowed
+    /// the ACE `command.<name>` may.
+    Command {
+        restricted: bool,
+    },
 }
 
 pub(super) const NETWORK_REGISTRATION_TARGETS: [&str; 2] =
