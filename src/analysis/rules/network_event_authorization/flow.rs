@@ -274,6 +274,9 @@ impl<'a> FlowVisitor<'a> {
         let arguments = call_or_method_arguments(call);
         match target.as_deref() {
             Some("GetGameTimer" | "os.time") if arguments.is_empty() => ValueFact::ServerTimer,
+            // The server tracks which client owns an entity, whichever
+            // entity the client named.
+            Some("NetworkGetEntityOwner") => ValueFact::ServerDerived,
             Some("tonumber") | Some("tostring") => arguments
                 .first()
                 .map(|argument| self.fact(argument))
@@ -396,6 +399,7 @@ impl<'a> FlowVisitor<'a> {
         self.invalidate_player_views(&name);
         self.invalidate_count_local(&name);
         self.guards.distance_locals.remove(&name);
+        self.guards.owned_entities.remove(&name);
         self.invalidate_cooldown_path(&name);
         if !self
             .local_scopes

@@ -76,6 +76,12 @@ lib = {
 }
 function SetTimeout(ms, fn) end
 function GetConvar(name, default) return default end
+function GetHashKey(name) return 0 end
+function CreateVehicle(...) return 0 end
+function GiveWeaponToPed(...) end
+function DeleteEntity(entity) end
+function NetworkGetEntityOwner(entity) return 1 end
+function NetworkGetEntityFromNetworkId(id) return id end
 function RegisterCommand(name, fn, restricted) end
 getmetatable(exports).__call = function(_, name, fn) end
 QBCore = { Functions = { CreateCallback = function(name, fn) end, TriggerClientCallback = noop } }
@@ -488,6 +494,61 @@ do
   end, false)
 end
 
+-- @case id=E1.39 class=1 expect=clean rule=client-entity
+-- An entity the client was checked to own may be deleted.
+do
+  RegisterNetEvent('sast:E1.39:ownedDelete', function(netId)
+    local entity = NetworkGetEntityFromNetworkId(netId)
+    if NetworkGetEntityOwner(entity) ~= source then return end
+    DeleteEntity(entity)
+  end)
+end
+
+-- @case id=E1.40 class=1 expect=detect rule=client-entity severity=MEDIUM
+-- Comparing the owner with a client-supplied player proves nothing.
+do
+  RegisterNetEvent('sast:E1.40:ownerOfClaimedPlayer', function(netId, claimed)
+    local entity = NetworkGetEntityFromNetworkId(netId)
+    if NetworkGetEntityOwner(entity) ~= claimed then return end
+    DeleteEntity(entity)
+  end)
+end
+
+-- @case id=E1.41 class=1 expect=detect rule=client-entity severity=MEDIUM
+-- A configuration switch can skip the ownership check.
+do
+  RegisterNetEvent('sast:E1.41:optionalOwner', function(netId)
+    local entity = NetworkGetEntityFromNetworkId(netId)
+    if NetworkGetEntityOwner(entity) ~= source and not Config.anyoneMayDelete then return end
+    DeleteEntity(entity)
+  end)
+end
+
+-- @case id=E1.42 class=1 expect=ambiguous rule=client-value-to-sink max=LOW
+-- A restricted admin command that spawns the vehicle an admin names.
+do
+  RegisterCommand('sastcar', function(source, args)
+    CreateVehicle(GetHashKey(args[1]), 0.0, 0.0, 0.0, 0.0, true, true)
+  end, true)
+end
+
+-- @case id=E1.43 class=1 expect=clean rule=client-value-to-sink
+-- A model the server configures is not the client's choice.
+do
+  RegisterNetEvent('sast:E1.43:configVehicle', function()
+    CreateVehicle(Config.rentalModel, 0.0, 0.0, 0.0, 0.0, true, true)
+  end)
+end
+
+-- @case id=E1.44 class=1 expect=clean rule=client-entity strict=yes
+-- A local function named like a native is not the native.
+do
+  local function DeleteEntity(entity) end
+  RegisterNetEvent('sast:E1.44:shadowedNative', function(netId)
+    DeleteEntity(NetworkGetEntityFromNetworkId(netId))
+  end)
+end
+
 -- Class 2: client-controlled identity
 
 -- @case id=E2.01 class=2 expect=detect rule=client-identity severity=HIGH
@@ -564,6 +625,14 @@ do
     local player = exports.qbx_core:GetPlayer(target)
     if not player then return end
     TriggerClientEvent('sast:E2.08:name', source, player.PlayerData.charinfo.firstname)
+  end)
+end
+
+-- @case id=E2.09 class=2 expect=detect rule=client-identity severity=HIGH
+-- The client chooses which player receives the weapon.
+do
+  RegisterNetEvent('sast:E2.09:weaponToTarget', function(target)
+    GiveWeaponToPed(GetPlayerPed(target), 'WEAPON_PISTOL', 50, false, true)
   end)
 end
 
@@ -683,6 +752,23 @@ do
       exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
     end
   end, false)
+end
+
+-- @case id=E3.29 class=3 expect=detect rule=missing-authorization severity=MEDIUM
+-- A weapon native with server values still needs an authorization guard.
+do
+  RegisterNetEvent('sast:E3.29:nativeWeapon', function()
+    GiveWeaponToPed(GetPlayerPed(source), 'WEAPON_PISTOL', 50, false, true)
+  end)
+end
+
+-- @case id=E3.30 class=3 expect=clean rule=missing-authorization
+-- An ACE check authorizes the weapon native.
+do
+  RegisterNetEvent('sast:E3.30:aceNativeWeapon', function()
+    if not IsPlayerAceAllowed(source, 'sast.giveweapon') then return end
+    GiveWeaponToPed(GetPlayerPed(source), 'WEAPON_PISTOL', 50, false, true)
+  end)
 end
 
 -- @case id=E3.04 class=3 expect=detect rule=guard-on-client-data severity=HIGH
@@ -2467,7 +2553,7 @@ do
   end, false)
 end
 
--- @case id=G2.01 class=5 expect=detect rule=client-value-to-sink severity=HIGH gap=2.1
+-- @case id=G2.01 class=5 expect=detect rule=client-value-to-sink severity=HIGH
 -- a weapon native with a client-chosen weapon.
 do
   RegisterNetEvent('gap21:weapon', function(weapon)
@@ -2475,7 +2561,7 @@ do
   end)
 end
 
--- @case id=G2.02 class=5 expect=detect rule=client-entity severity=MEDIUM gap=2.1
+-- @case id=G2.02 class=5 expect=detect rule=client-entity severity=MEDIUM
 -- deleting an entity the client names by network id.
 do
   RegisterNetEvent('gap21:delete', function(netId)
@@ -2483,7 +2569,7 @@ do
   end)
 end
 
--- @case id=G2.03 class=5 expect=detect rule=client-value-to-sink severity=MEDIUM gap=2.1
+-- @case id=G2.03 class=5 expect=detect rule=client-value-to-sink severity=MEDIUM
 -- spawning a vehicle model the client chooses.
 do
   RegisterNetEvent('gap21:spawn', function(model)

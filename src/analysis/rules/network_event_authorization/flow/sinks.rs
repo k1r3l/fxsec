@@ -16,6 +16,153 @@ use super::{
     syntax::{call_or_method_arguments, call_or_method_target, policy_call_target, static_number},
 };
 
+/// What a FiveM server native changes.
+#[derive(Clone, Copy, PartialEq)]
+enum NativeEffect {
+    /// Gives a ped weapons or ammunition.
+    Weapon,
+    /// Sets a ped's health or armour.
+    PedState,
+    /// Moves, freezes, locks or deletes an entity.
+    Entity,
+    /// Creates an entity from a model.
+    Spawn,
+    /// Moves a player to another routing bucket.
+    PlayerBucket,
+}
+
+/// A server native and the zero-based positions of the ped, entity or
+/// player it changes and of the values it applies.
+struct NativeSink {
+    name: &'static str,
+    effect: NativeEffect,
+    target: Option<usize>,
+    values: &'static [usize],
+}
+
+const NATIVE_SINKS: &[NativeSink] = &[
+    NativeSink {
+        name: "GiveWeaponToPed",
+        effect: NativeEffect::Weapon,
+        target: Some(0),
+        values: &[1, 2],
+    },
+    NativeSink {
+        name: "GiveWeaponComponentToPed",
+        effect: NativeEffect::Weapon,
+        target: Some(0),
+        values: &[1, 2],
+    },
+    NativeSink {
+        name: "AddAmmoToPed",
+        effect: NativeEffect::Weapon,
+        target: Some(0),
+        values: &[1, 2],
+    },
+    NativeSink {
+        name: "SetPedAmmo",
+        effect: NativeEffect::Weapon,
+        target: Some(0),
+        values: &[1, 2],
+    },
+    NativeSink {
+        name: "SetPedArmour",
+        effect: NativeEffect::PedState,
+        target: Some(0),
+        values: &[1],
+    },
+    NativeSink {
+        name: "SetEntityHealth",
+        effect: NativeEffect::PedState,
+        target: Some(0),
+        values: &[1],
+    },
+    NativeSink {
+        name: "DeleteEntity",
+        effect: NativeEffect::Entity,
+        target: Some(0),
+        values: &[],
+    },
+    NativeSink {
+        name: "SetEntityCoords",
+        effect: NativeEffect::Entity,
+        target: Some(0),
+        values: &[],
+    },
+    NativeSink {
+        name: "SetEntityRotation",
+        effect: NativeEffect::Entity,
+        target: Some(0),
+        values: &[],
+    },
+    NativeSink {
+        name: "SetEntityHeading",
+        effect: NativeEffect::Entity,
+        target: Some(0),
+        values: &[],
+    },
+    NativeSink {
+        name: "SetEntityVelocity",
+        effect: NativeEffect::Entity,
+        target: Some(0),
+        values: &[],
+    },
+    NativeSink {
+        name: "FreezeEntityPosition",
+        effect: NativeEffect::Entity,
+        target: Some(0),
+        values: &[],
+    },
+    NativeSink {
+        name: "SetEntityRoutingBucket",
+        effect: NativeEffect::Entity,
+        target: Some(0),
+        values: &[],
+    },
+    NativeSink {
+        name: "SetVehicleDoorsLocked",
+        effect: NativeEffect::Entity,
+        target: Some(0),
+        values: &[],
+    },
+    NativeSink {
+        name: "CreateVehicle",
+        effect: NativeEffect::Spawn,
+        target: None,
+        values: &[0],
+    },
+    NativeSink {
+        name: "CreateVehicleServerSetter",
+        effect: NativeEffect::Spawn,
+        target: None,
+        values: &[0],
+    },
+    NativeSink {
+        name: "CreatePed",
+        effect: NativeEffect::Spawn,
+        target: None,
+        values: &[1],
+    },
+    NativeSink {
+        name: "CreateObject",
+        effect: NativeEffect::Spawn,
+        target: None,
+        values: &[0],
+    },
+    NativeSink {
+        name: "CreateObjectNoOffset",
+        effect: NativeEffect::Spawn,
+        target: None,
+        values: &[0],
+    },
+    NativeSink {
+        name: "SetPlayerRoutingBucket",
+        effect: NativeEffect::PlayerBucket,
+        target: Some(0),
+        values: &[1],
+    },
+];
+
 const PRIVILEGED_REVIEW: &str = "A verified ACE or permission check guards this path; review manually that the permission is reserved for trusted staff and that this client input is intended.";
 
 /// The player affected by a recognized money or inventory operation.
@@ -338,6 +485,11 @@ impl FlowVisitor<'_> {
             return;
         }
 
+        if let Some(native) = NATIVE_SINKS.iter().find(|native| native.name == target) {
+            self.inspect_native_sink(call, native, &arguments);
+            return;
+        }
+
         match target.as_str() {
             "ExecuteCommand" => self.report_client_argument(
                 call,
@@ -374,6 +526,89 @@ impl FlowVisitor<'_> {
                 );
             }
             _ => self.note_unresolved_call(call, &target, &arguments),
+        }
+    }
+
+    /// Reports a server native that applies client data, or changes a ped,
+    /// entity or player the client chose. An entity the client was checked
+    /// to own may be changed. Behind a verified ACE check the finding is an
+    /// admin tool to review, kept at Low severity.
+    fn inspect_native_sink(
+        &mut self,
+        call: &FunctionCall,
+        native: &NativeSink,
+        arguments: &[&Expression],
+    ) {
+        let name = native.name;
+        let target = native
+            .target
+            .and_then(|index| arguments.get(index).copied());
+        let client_target = target.is_some_and(|target| {
+            self.fact(target).is_client_controlled()
+                && !matches!(
+                    target,
+                    Expression::Var(Var::Name(entity))
+                        if self.guards.owned_entities.contains(&entity.token().to_string())
+                )
+        });
+        let client_value = native
+            .values
+            .iter()
+            .filter_map(|index| arguments.get(*index))
+            .any(|value| self.fact(value).is_client_controlled());
+        let (severity, target_category, value_detail, target_detail) = match native.effect {
+            NativeEffect::Weapon => (
+                Severity::High,
+                "client-identity",
+                format!("Client-controlled weapon or ammunition reaches `{name}`."),
+                format!("A client-chosen ped receives a weapon through `{name}`."),
+            ),
+            NativeEffect::PedState => (
+                Severity::Medium,
+                "client-entity",
+                format!("Client-controlled health or armour reaches `{name}`."),
+                format!("A client-chosen ped or entity reaches `{name}`."),
+            ),
+            NativeEffect::Entity => (
+                Severity::Medium,
+                "client-entity",
+                String::new(),
+                format!(
+                    "A client-chosen entity reaches `{name}` without a check that the client owns it, such as `NetworkGetEntityOwner(entity) == source`."
+                ),
+            ),
+            NativeEffect::Spawn => (
+                Severity::Medium,
+                "client-entity",
+                format!(
+                    "A client-chosen model reaches `{name}`, so the client decides what the server spawns."
+                ),
+                String::new(),
+            ),
+            NativeEffect::PlayerBucket => (
+                Severity::Medium,
+                "client-identity",
+                format!("A client-chosen routing bucket reaches `{name}`."),
+                format!("A client-chosen player is moved to another routing bucket by `{name}`."),
+            ),
+        };
+        if client_value {
+            self.report_asset(call, severity, "client-value-to-sink", &value_detail);
+        }
+        if client_target {
+            self.report_asset(call, severity, target_category, &target_detail);
+        }
+        if native.effect == NativeEffect::Weapon
+            && !client_value
+            && !client_target
+            && !self.guards.authorization
+        {
+            self.report(
+                call,
+                Severity::Medium,
+                "missing-authorization",
+                &format!("`{name}` grants a weapon without a server-side authorization guard."),
+            );
         }
     }
 

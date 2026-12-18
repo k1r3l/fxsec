@@ -71,6 +71,10 @@ pub(super) struct Guards {
     /// Locals bound to the distance between the triggering player and a
     /// server position, as `dist` after `local dist = #(coords - zone)`.
     pub(super) distance_locals: HashSet<String>,
+    /// Locals holding an entity the triggering client was checked to own,
+    /// as `entity` after `if NetworkGetEntityOwner(entity) ~= source then
+    /// return end`.
+    pub(super) owned_entities: HashSet<String>,
     /// The name bound to the triggering client's player object.
     pub(super) source_player: Option<SourcePlayer>,
     /// Names bound to a part of a server-side player object on the path
@@ -158,6 +162,11 @@ impl Guards {
             distance_locals: self
                 .distance_locals
                 .intersection(&other.distance_locals)
+                .cloned()
+                .collect(),
+            owned_entities: self
+                .owned_entities
+                .intersection(&other.owned_entities)
                 .cloned()
                 .collect(),
             listed_keys: self

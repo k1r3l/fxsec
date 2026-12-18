@@ -29,6 +29,28 @@ impl FlowVisitor<'_> {
         self.guards.ace_privilege |= self.condition_is_ace_privilege(condition, !truth);
         self.apply_transaction_guard(condition, truth);
         self.guards.distance |= self.condition_is_distance(condition, !truth);
+        // Every entity some ownership check names, then those the condition
+        // proves owned when it has `truth`.
+        let candidates = std::cell::RefCell::new(Vec::new());
+        condition_proves(condition, truth, &|atom, _| {
+            if let Some(entity) = self
+                .owned_entity_atom(atom, true)
+                .or_else(|| self.owned_entity_atom(atom, false))
+            {
+                candidates.borrow_mut().push(entity);
+            }
+            false
+        });
+        let owned = candidates
+            .into_inner()
+            .into_iter()
+            .filter(|entity| {
+                condition_proves(condition, truth, &|atom, holds| {
+                    self.owned_entity_atom(atom, holds).as_ref() == Some(entity)
+                })
+            })
+            .collect::<Vec<_>>();
+        self.guards.owned_entities.extend(owned);
         if let Some(table) = self.condition_cooldown_table(condition, !truth) {
             self.guards.cooldown_table = Some(table);
         }
@@ -121,6 +143,40 @@ impl FlowVisitor<'_> {
                         })
                 })
         })
+    }
+
+    /// The local an atom proves the triggering client owns:
+    /// `NetworkGetEntityOwner(entity) == source` holding, or `~=` failing,
+    /// either way round.
+    fn owned_entity_atom(&self, atom: &Expression, truth: bool) -> Option<String> {
+        let Expression::BinaryOperator { lhs, binop, rhs } = without_parentheses(atom) else {
+            return None;
+        };
+        let holds = match binop {
+            BinOp::TwoEqual(_) => truth,
+            BinOp::TildeEqual(_) => !truth,
+            _ => return None,
+        };
+        let owner_of = |expression: &Expression| {
+            let Expression::FunctionCall(call) = without_parentheses(expression) else {
+                return None;
+            };
+            if call_or_method_target(call).as_deref() != Some("NetworkGetEntityOwner")
+                || self.is_shadowed_root("NetworkGetEntityOwner")
+            {
+                return None;
+            }
+            match call_or_method_arguments(call).as_slice() {
+                [Expression::Var(Var::Name(name))] => Some(name.token().to_string()),
+                _ => None,
+            }
+        };
+        let entity = match (owner_of(lhs), owner_of(rhs)) {
+            (Some(entity), None) if self.fact(rhs) == ValueFact::TrustedSource => entity,
+            (None, Some(entity)) if self.fact(lhs) == ValueFact::TrustedSource => entity,
+            _ => return None,
+        };
+        holds.then_some(entity)
     }
 
     /// `source == 0` holding, or `source ~= 0` failing: the server console
