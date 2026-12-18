@@ -814,11 +814,32 @@ fn a_global_helper_reassigned_later_is_not_followed() {
 }
 
 #[test]
-fn a_global_helper_declared_in_a_branch_is_not_followed() {
+fn a_global_helper_declared_in_a_branch_is_followed_when_it_is_the_only_definition() {
+    // If the branch did not run, `GiveMoney` is nil and the call fails, so
+    // the branch's definition is the only one that can pay.
     let findings = findings_for_server_files(&[
         (
             "server/helpers.lua",
             "if Config.Pay then\n    function GiveMoney(target, value)\n        exports.qbx_core:AddMoney(target, 'cash', value)\n    end\nend",
+        ),
+        (
+            "server/events.lua",
+            "RegisterNetEvent('pay', function(amount)\n    GiveMoney(source, amount)\nend)",
+        ),
+    ]);
+
+    assert_eq!(
+        client_sink_findings(&findings),
+        [("fixture/server/helpers.lua".to_owned(), 3)]
+    );
+}
+
+#[test]
+fn a_global_helper_defined_in_two_branches_is_not_followed() {
+    let findings = findings_for_server_files(&[
+        (
+            "server/helpers.lua",
+            "if Config.Pay then\n    function GiveMoney(target, value)\n        exports.qbx_core:AddMoney(target, 'cash', value)\n    end\nelse\n    function GiveMoney(target, value) end\nend",
         ),
         (
             "server/events.lua",
