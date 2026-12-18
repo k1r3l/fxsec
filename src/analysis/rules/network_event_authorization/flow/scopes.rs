@@ -59,9 +59,15 @@ impl FlowVisitor<'_> {
             }
             self.invalidate_purchase_name(&name);
             self.guards.state_entry_locals.remove(&name);
+            self.guards.state_bag_locals.remove(&name);
+            self.guards.number_locals.remove(&name);
+            // A function declared in the block is out of scope; the name now
+            // holds what it held before, which the flow does not follow.
+            self.local_functions.remove(&name);
             self.invalidate_player_views(&name);
             self.invalidate_count_local(&name);
             self.guards.distance_locals.remove(&name);
+            self.forget_entity_local(&name);
             self.invalidate_cooldown_path(&name);
             if let Some(previous) = previous {
                 self.facts.insert(name, previous);

@@ -49,6 +49,11 @@ pub(super) fn valid_player_field(value: &str) -> bool {
         .all(|part| valid_method(part.strip_suffix("()").unwrap_or(part)))
 }
 
+/// A state bag key: 1 to 64 visible ASCII characters.
+pub(super) fn valid_state_key(value: &str) -> bool {
+    (1..=64).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
 pub(super) fn valid_exclusion(value: &str) -> Result<PathBuf> {
     if value.is_empty()
         || value

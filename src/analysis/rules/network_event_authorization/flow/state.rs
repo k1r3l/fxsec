@@ -73,8 +73,16 @@ pub(super) struct Guards {
     pub(super) distance_locals: HashSet<String>,
     /// Locals holding an entity the triggering client was checked to own,
     /// as `entity` after `if NetworkGetEntityOwner(entity) ~= source then
-    /// return end`.
+    /// return end`, or to stand by, as after `if #(GetEntityCoords(entity) -
+    /// GetEntityCoords(GetPlayerPed(source))) > 5.0 then return end`.
     pub(super) owned_entities: HashSet<String>,
+    /// Locals holding an entity whose type or model a check limited, as
+    /// `entity` after `if GetEntityType(entity) ~= 2 then return end`: the
+    /// kind of entity is the server's choice, but not which one.
+    pub(super) kind_checked_entities: HashSet<String>,
+    /// Locals bound to the position of a client-chosen entity, or to its
+    /// distance from the triggering player, by name.
+    pub(super) entity_locals: HashMap<String, EntityLocal>,
     /// Where the handler may first have yielded, as Wait or an await do, as
     /// a line and column in the code being analyzed; `Some((0, 0))` for code
     /// that runs only after a yield, such as a deferred callback. Another
@@ -101,6 +109,13 @@ pub(super) struct Guards {
     /// by their index in `SharedState`; each is credited only if the path
     /// clears the entry before it ends, yields or raises an error.
     pub(super) state_awaiting: std::collections::BTreeSet<usize>,
+    /// Locals bound to a state bag, as `state` after `local state =
+    /// Player(src).state`, by name.
+    pub(super) state_bag_locals: HashMap<String, super::state_bags::StateBagLocal>,
+    /// Client values a check proved to be numbers, as `amount` after `if
+    /// type(amount) ~= 'number' then return end`, so that a later range
+    /// check bounds them.
+    pub(super) number_locals: HashSet<String>,
 }
 
 /// What the current path has proven about payment for a grant: a catalog
@@ -124,6 +139,15 @@ pub(super) struct PaymentState {
     /// Names, and static paths below a name bound to a table of counts,
     /// bound to an inventory read.
     pub(super) count_locals: HashMap<String, CountLocal>,
+}
+
+/// What a local says about a client-chosen entity local.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum EntityLocal {
+    /// The entity's position, as `GetEntityCoords(entity)`.
+    Coords(String),
+    /// The distance between the entity and the triggering player.
+    Distance(String),
 }
 
 /// A name bound to the triggering client's player object, and the player
@@ -195,6 +219,17 @@ impl Guards {
                 .intersection(&other.owned_entities)
                 .cloned()
                 .collect(),
+            kind_checked_entities: self
+                .kind_checked_entities
+                .intersection(&other.kind_checked_entities)
+                .cloned()
+                .collect(),
+            entity_locals: self
+                .entity_locals
+                .iter()
+                .filter(|(name, local)| other.entity_locals.get(*name) == Some(*local))
+                .map(|(name, local)| (name.clone(), local.clone()))
+                .collect(),
             // A path that may have yielded makes `source` stale after the
             // paths meet.
             yielded_at: match (self.yielded_at, other.yielded_at) {
@@ -227,6 +262,17 @@ impl Guards {
                 .state_awaiting
                 .union(&other.state_awaiting)
                 .copied()
+                .collect(),
+            number_locals: self
+                .number_locals
+                .intersection(&other.number_locals)
+                .cloned()
+                .collect(),
+            state_bag_locals: self
+                .state_bag_locals
+                .iter()
+                .filter(|(name, local)| other.state_bag_locals.get(*name) == Some(*local))
+                .map(|(name, local)| (name.clone(), *local))
                 .collect(),
         }
     }

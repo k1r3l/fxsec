@@ -128,6 +128,8 @@ struct PendingAssignment {
 #[derive(Clone, PartialEq)]
 enum Binding {
     Constant(String),
+    /// `true` or `false`, as a restricted flag held in a local.
+    Boolean(bool),
     Function(FunctionBinding),
     RegistrationAlias(RegistrationAlias),
     TableAlias(String),
@@ -593,6 +595,13 @@ impl EventCollector {
         if let Some(value) = constant_string(expression) {
             return Binding::Constant(value);
         }
+        if let Expression::Symbol(token) = expression {
+            match token.token().to_string().as_str() {
+                "true" => return Binding::Boolean(true),
+                "false" => return Binding::Boolean(false),
+                _ => {}
+            }
+        }
         if let Expression::Function(body) = expression {
             return Binding::Function(FunctionBinding {
                 body: Box::new(body.body().clone()),
@@ -615,6 +624,9 @@ impl EventCollector {
         };
         if let Some(Binding::Constant(value)) = self.resolve(&target) {
             return Binding::Constant(value.clone());
+        }
+        if let Some(Binding::Boolean(value)) = self.resolve(&target) {
+            return Binding::Boolean(*value);
         }
         if let Some(Binding::RegistrationAlias(alias)) = self.resolve(&target) {
             return Binding::RegistrationAlias(*alias);
@@ -1060,6 +1072,7 @@ impl EventCollector {
                         functions.insert(name.clone(), function.body.as_ref().clone());
                     }
                     Binding::Constant(_)
+                    | Binding::Boolean(_)
                     | Binding::RegistrationAlias(_)
                     | Binding::TableAlias(_)
                     | Binding::Table(_)
@@ -1101,7 +1114,8 @@ impl EventCollector {
             };
             match self.resolve(&name.token().to_string())? {
                 Binding::Constant(value) => Some(value.clone()),
-                Binding::Function(_)
+                Binding::Boolean(_)
+                | Binding::Function(_)
                 | Binding::RegistrationAlias(_)
                 | Binding::TableAlias(_)
                 | Binding::Table(_)
@@ -1133,6 +1147,7 @@ impl EventCollector {
             Expression::Var(Var::Name(name)) => match self.resolve(&name.token().to_string())? {
                 Binding::Function(function) => Some(function.body.as_ref().clone()),
                 Binding::Constant(_)
+                | Binding::Boolean(_)
                 | Binding::RegistrationAlias(_)
                 | Binding::TableAlias(_)
                 | Binding::Table(_)

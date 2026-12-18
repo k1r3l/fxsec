@@ -4,10 +4,11 @@
     {
       "id": "qbox",
       "sensitive_columns": [
-        { "table": "players", "columns": ["money", "job", "gang", "metadata", "inventory"] },
-        { "table": "player_groups", "columns": ["group", "type", "grade"] }
+        { "table": "players", "columns": ["money", "job", "gang", "metadata", "inventory"], "owner_columns": ["citizenid", "license"] },
+        { "table": "player_groups", "columns": ["group", "type", "grade"], "owner_columns": ["citizenid"] }
       ],
       "player_job_fields": ["PlayerData.job.name", "PlayerData.job.type"],
+      "sensitive_state_keys": ["isLoggedIn"],
       "player_lookups": ["exports.qbx_core.GetPlayer", "exports.qbx_core.GetPlayerByCitizenId"],
       "sinks": [
         {

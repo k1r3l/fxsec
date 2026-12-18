@@ -700,3 +700,63 @@ fn an_ace_guard_in_a_global_helper_of_another_file_is_a_privilege_check() {
         "{unguarded:#?}"
     );
 }
+
+#[test]
+fn an_entity_type_or_model_check_keeps_the_finding_at_low_severity() {
+    for check in [
+        "if GetEntityType(entity) ~= 2 then return end",
+        "if not Config.models[GetEntityModel(entity)] then return end",
+        "if GetEntityModel(entity) ~= `adder` then return end",
+    ] {
+        let findings = findings_for(&format!(
+            "RegisterNetEvent('lock', function(netId)
+    local entity = NetworkGetEntityFromNetworkId(netId)
+    {check}
+    SetVehicleDoorsLocked(entity, 2)
+end)"
+        ));
+        let entity = findings
+            .iter()
+            .filter(|finding| finding.message.contains("[client-entity]"))
+            .collect::<Vec<_>>();
+        assert_eq!(entity.len(), 1, "{check}: {findings:#?}");
+        assert_eq!(entity[0].severity, Severity::Low, "{check}");
+    }
+}
+
+#[test]
+fn an_entity_kind_compared_with_client_data_proves_nothing() {
+    let findings = findings_for(
+        "RegisterNetEvent('lock', function(netId, model)
+    local entity = NetworkGetEntityFromNetworkId(netId)
+    if GetEntityModel(entity) ~= model then return end
+    SetVehicleDoorsLocked(entity, 2)
+end)",
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding.severity == Severity::Medium
+                && finding.message.contains("[client-entity]")),
+        "{findings:#?}"
+    );
+}
+
+#[test]
+fn a_distance_check_on_a_replaced_entity_proves_nothing_about_the_new_one() {
+    let findings = findings_for(
+        "RegisterNetEvent('delete', function(netId, otherId)
+    local entity = NetworkGetEntityFromNetworkId(netId)
+    local distance = #(GetEntityCoords(entity) - GetEntityCoords(GetPlayerPed(source)))
+    entity = NetworkGetEntityFromNetworkId(otherId)
+    if distance > 5.0 then return end
+    DeleteEntity(entity)
+end)",
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding.message.contains("[client-entity]")),
+        "{findings:#?}"
+    );
+}

@@ -429,3 +429,58 @@ fn notes_sink_calls_that_do_not_reach_a_contract_argument() {
     // A last call or `...` argument may expand to the missing values.
     assert!(notes(policy(4), "MyCore.GrantCash(source, unpack(amount))").is_empty());
 }
+
+#[test]
+fn custom_deferred_callbacks_and_yielding_calls_make_source_stale() {
+    let policy = Policy::parse(r#"{"version":2,"frameworks":[{"id":"mi_core","deferred_callbacks":[{"target":"MyCore.Later","callback":2}],"yielding_calls":["MyCore.WaitReady"]}]}"#).unwrap();
+    for body in [
+        "MyCore.Later(1000, function() DropPlayer(source, 'bye') end)",
+        "MyCore.WaitReady() DropPlayer(source, 'bye')",
+    ] {
+        let resource = resource_with_source(
+            "server/events.lua",
+            &format!("RegisterNetEvent('later', function() {body} end)"),
+            ExecutionSide::Server,
+        );
+        let stale = |findings: Vec<Finding>| {
+            findings
+                .iter()
+                .any(|finding| finding.message.contains("[stale-source]"))
+        };
+        assert!(
+            stale(ConfiguredNetworkEventRule(policy.clone()).analyze(&resource)),
+            "{body}"
+        );
+        assert!(
+            !stale(InsecureNetworkEventRule.analyze(&resource)),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn custom_sensitive_state_keys_raise_the_severity_of_client_writes() {
+    let policy = Policy::parse(
+        r#"{"version":2,"frameworks":[{"id":"mi_core","sensitive_state_keys":["isAdmin"]}]}"#,
+    )
+    .unwrap();
+    let resource = resource_with_source(
+        "server/events.lua",
+        "RegisterNetEvent('state', function(value) Player(source).state.isAdmin = value end)",
+        ExecutionSide::Server,
+    );
+    let severity = |findings: Vec<Finding>| {
+        findings
+            .iter()
+            .find(|finding| finding.message.contains("[client-value-to-sink]"))
+            .map(|finding| finding.severity)
+    };
+    assert_eq!(
+        severity(ConfiguredNetworkEventRule(policy).analyze(&resource)),
+        Some(Severity::High)
+    );
+    assert_eq!(
+        severity(InsecureNetworkEventRule.analyze(&resource)),
+        Some(Severity::Medium)
+    );
+}

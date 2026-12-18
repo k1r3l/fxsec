@@ -8,23 +8,31 @@ use full_moon::{
     node::Node,
 };
 
-use crate::analysis::Severity;
+use crate::analysis::{Severity, lua::constant_string};
 
-use super::FlowVisitor;
+use super::{FlowVisitor, syntax::without_parentheses};
 
 /// Whose state bag a write changes.
-#[derive(Clone, Copy, PartialEq)]
-enum StateBag {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum StateBag {
     Player,
     Entity,
     Global,
 }
 
-/// A state bag access: whose bag, the expression naming its owner, and the
-/// suffixes after `.state` (or after `GlobalState`).
+/// A local bound to a state bag, as `state` after `local state =
+/// Player(src).state`: whose bag, and whether the client chose its owner.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct StateBagLocal {
+    pub(super) bag: StateBag,
+    pub(super) client_owner: bool,
+}
+
+/// A state bag access: whose bag, whether the client chose its owner, and
+/// the suffixes after `.state` (or after `GlobalState`, or the local).
 struct StateBagAccess<'e> {
     bag: StateBag,
-    owner: Option<&'e Expression>,
+    client_owner: bool,
     rest: Vec<&'e Suffix>,
 }
 
@@ -38,6 +46,13 @@ impl FlowVisitor<'_> {
             return None;
         };
         let root = name.token().to_string();
+        if let Some(local) = self.guards.state_bag_locals.get(&root) {
+            return Some(StateBagAccess {
+                bag: local.bag,
+                client_owner: local.client_owner,
+                rest: suffixes,
+            });
+        }
         if self.is_shadowed_root(&root)
             || self.local_names.contains(&root)
             || self.is_definitely_rebound_target(&root)
@@ -47,7 +62,7 @@ impl FlowVisitor<'_> {
         match root.as_str() {
             "GlobalState" => Some(StateBagAccess {
                 bag: StateBag::Global,
-                owner: None,
+                client_owner: false,
                 rest: suffixes,
             }),
             "Player" | "Entity" => {
@@ -70,11 +85,52 @@ impl FlowVisitor<'_> {
                     } else {
                         StateBag::Entity
                     },
-                    owner: Some(arguments.iter().next()?),
+                    client_owner: self.is_client_owner(arguments.iter().next()?),
                     rest: rest.to_vec(),
                 })
             }
             _ => None,
+        }
+    }
+
+    /// Whether the client chose the owner of a state bag: a client value,
+    /// other than an entity the client was checked to own or stand by.
+    fn is_client_owner(&self, owner: &Expression) -> bool {
+        let checked = matches!(
+            owner,
+            Expression::Var(Var::Name(name))
+                if self.guards.owned_entities.contains(&name.token().to_string())
+        );
+        self.fact(owner).is_client_controlled() && !checked
+    }
+
+    /// Records `local state = Player(src).state`, or `GlobalState`, so
+    /// writes through the local are writes to the state bag.
+    pub(super) fn record_state_bag_local(&mut self, name: &str, value: &Expression) {
+        let local_of = |access: Option<StateBagAccess>| {
+            access
+                .filter(|access| access.rest.is_empty())
+                .map(|access| StateBagLocal {
+                    bag: access.bag,
+                    client_owner: access.client_owner,
+                })
+        };
+        let local = match without_parentheses(value) {
+            Expression::Var(Var::Name(root)) => {
+                local_of(self.state_bag_access(&Prefix::Name(root.clone()), Vec::new()))
+            }
+            Expression::Var(Var::Expression(variable)) => {
+                local_of(self.state_bag_access(variable.prefix(), variable.suffixes().collect()))
+            }
+            _ => None,
+        };
+        match local {
+            Some(local) => {
+                self.guards.state_bag_locals.insert(name.to_owned(), local);
+            }
+            None => {
+                self.guards.state_bag_locals.remove(name);
+            }
         }
     }
 
@@ -93,8 +149,9 @@ impl FlowVisitor<'_> {
         let FunctionArgs::Parentheses { arguments, .. } = method.args() else {
             return true;
         };
+        let key = arguments.iter().next().map(StateKey::Expression);
         let value = arguments.iter().nth(1);
-        self.report_state_bag_write(call, access.bag, access.owner, value);
+        self.report_state_bag_write(call, &access, key, value);
         true
     }
 
@@ -111,44 +168,61 @@ impl FlowVisitor<'_> {
         else {
             return;
         };
-        if !matches!(access.rest.as_slice(), [Suffix::Index(_)]) {
-            return;
+        let key = match access.rest.as_slice() {
+            [Suffix::Index(Index::Dot { name, .. })] => StateKey::Name(name.token().to_string()),
+            [Suffix::Index(Index::Brackets { expression, .. })] => StateKey::Expression(expression),
+            _ => return,
+        };
+        self.report_state_bag_write(variable, &access, Some(key), value);
+    }
+
+    /// Whether a write to state bag key `key` is sensitive: the client
+    /// chooses the key, so it may write any key, or a policy declares that
+    /// other scripts trust the key as server state.
+    fn is_sensitive_state_write(&self, key: Option<StateKey>) -> bool {
+        match key {
+            Some(StateKey::Name(name)) => self.policy.is_sensitive_state_key(&name),
+            Some(StateKey::Expression(expression)) => {
+                self.fact(expression).is_client_influenced()
+                    || constant_string(expression)
+                        .is_some_and(|key| self.policy.is_sensitive_state_key(&key))
+            }
+            None => false,
         }
-        self.report_state_bag_write(variable, access.bag, access.owner, value);
     }
 
     fn report_state_bag_write(
         &mut self,
         node: &impl Node,
-        bag: StateBag,
-        owner: Option<&Expression>,
+        access: &StateBagAccess,
+        key: Option<StateKey>,
         value: Option<&Expression>,
     ) {
-        let bag_name = match bag {
+        let bag_name = match access.bag {
             StateBag::Player => "a player's state bag",
             StateBag::Entity => "an entity's state bag",
             StateBag::Global => "`GlobalState`",
         };
         if value.is_some_and(|value| self.fact(value).is_client_controlled()) {
-            self.report_asset(
-                node,
-                Severity::Medium,
-                "client-value-to-sink",
-                &format!(
-                    "Client-controlled value is written to {bag_name}, which other scripts trust as server state."
-                ),
-            );
+            let (severity, detail) = if self.is_sensitive_state_write(key) {
+                (
+                    Severity::High,
+                    format!(
+                        "Client-controlled value is written to {bag_name} under a key the client chooses or that other scripts trust as server state."
+                    ),
+                )
+            } else {
+                (
+                    Severity::Medium,
+                    format!(
+                        "Client-controlled value is written to {bag_name}, which other scripts trust as server state."
+                    ),
+                )
+            };
+            self.report_asset(node, severity, "client-value-to-sink", &detail);
         }
-        let Some(owner) = owner else {
-            return;
-        };
-        let owned = matches!(
-            owner,
-            Expression::Var(Var::Name(name))
-                if self.guards.owned_entities.contains(&name.token().to_string())
-        );
-        if self.fact(owner).is_client_controlled() && !owned {
-            let (category, detail) = match bag {
+        if access.client_owner {
+            let (category, detail) = match access.bag {
                 StateBag::Player => (
                     "client-identity",
                     "A client-chosen player's state bag is written.",
@@ -161,4 +235,12 @@ impl FlowVisitor<'_> {
             self.report_asset(node, Severity::Medium, category, detail);
         }
     }
+}
+
+/// The key of a state bag write: a field name, or the expression of a
+/// `set` key or a bracket index.
+#[derive(Clone)]
+enum StateKey<'e> {
+    Name(String),
+    Expression(&'e Expression),
 }

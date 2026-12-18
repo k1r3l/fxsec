@@ -3,6 +3,24 @@
   "frameworks": [
     {
       "id": "oxmysql",
+      "yielding_calls": [
+        "MySQL.Sync.fetchAll",
+        "MySQL.Sync.fetchScalar",
+        "MySQL.Sync.fetchSingle",
+        "MySQL.Sync.execute",
+        "MySQL.Sync.insert",
+        "MySQL.Sync.prepare",
+        "MySQL.Sync.transaction",
+        "exports.oxmysql.query_async",
+        "exports.oxmysql.single_async",
+        "exports.oxmysql.scalar_async",
+        "exports.oxmysql.update_async",
+        "exports.oxmysql.insert_async",
+        "exports.oxmysql.prepare_async",
+        "exports.oxmysql.rawExecute_async",
+        "exports.oxmysql.transaction_async",
+        "exports.oxmysql.transactionSync"
+      ],
       "sql_transactions": [
         { "target": "MySQL.transaction", "arguments": { "queries": 1, "parameters": 2 } },
         { "target": "MySQL.transaction.await", "arguments": { "queries": 1, "parameters": 2 } },

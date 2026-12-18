@@ -47,6 +47,16 @@ pub struct ClientReplySpec {
     pub callback: Option<ArgPosition>,
 }
 
+/// A call that runs the function passed at one-based position `callback`
+/// later, after the calling code has moved on, as ESX's
+/// `ESX.SetTimeout(ms, cb)` does.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct DeferredCallbackSpec {
+    pub target: String,
+    pub callback: ArgPosition,
+}
+
 /// A function that returns its `value` argument limited to the range
 /// between `lower` and `upper`, in either order, as ox_lib's
 /// `lib.math.clamp(value, lower, upper)` does.
@@ -282,12 +292,16 @@ impl SqlTransactionArguments {
 }
 
 /// Columns of a database table that hold money, items, jobs, groups or
-/// similar player state, which a client must not choose directly.
+/// similar player state, which a client must not choose directly, and the
+/// columns that name the player a row belongs to, which a client must not
+/// choose when a statement changes those columns.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SensitiveColumnsSpec {
     pub table: String,
     pub columns: Vec<String>,
+    #[serde(default)]
+    pub owner_columns: Vec<String>,
 }
 
 /// Where an inventory contract's call is found: a function `target`, whose
@@ -670,6 +684,19 @@ impl Contract for ClientReplySpec {
     }
 }
 
+impl Contract for DeferredCallbackSpec {
+    const KIND: &'static str = "deferred callback";
+    fn key(&self) -> &str {
+        &self.target
+    }
+    fn validate(&self) -> Result<()> {
+        if !valid_target(&self.target) || !self.callback.is_supported() {
+            bail!("invalid deferred callback contract `{}`", self.target);
+        }
+        Ok(())
+    }
+}
+
 impl Contract for CallbackSpec {
     const KIND: &'static str = "callback";
     fn key(&self) -> &str {
@@ -783,12 +810,17 @@ impl Contract for SensitiveColumnsSpec {
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
         };
         let mut seen = HashSet::new();
+        let mut owners = HashSet::new();
         if !identifier(&self.table)
             || self.columns.is_empty()
             || !self
                 .columns
                 .iter()
                 .all(|column| identifier(column) && seen.insert(column.to_ascii_lowercase()))
+            || !self
+                .owner_columns
+                .iter()
+                .all(|column| identifier(column) && owners.insert(column.to_ascii_lowercase()))
         {
             bail!("invalid sensitive columns for table `{}`", self.table);
         }

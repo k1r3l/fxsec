@@ -1657,3 +1657,50 @@ fn a_shadowed_pairs_is_not_iterated_as_known() {
 
     assert!(names.is_empty(), "{names:?}");
 }
+
+#[test]
+fn a_restricted_flag_held_by_a_global_of_another_file_restricts_the_command() {
+    let findings = super::findings_for_server_files(&[
+        ("server/config.lua", "RestrictCommands = true"),
+        (
+            "server/commands.lua",
+            "RegisterCommand('gun', function(source)
+    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+end, RestrictCommands)",
+        ),
+    ]);
+    assert!(
+        !findings
+            .iter()
+            .any(|finding| finding.message.contains("[missing-authorization]")),
+        "{findings:#?}"
+    );
+}
+
+#[test]
+fn a_restricted_flag_that_may_be_false_leaves_the_command_open() {
+    for source in [
+        "local restricted = true
+restricted = false
+RegisterCommand('gun', function(source)
+    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+end, restricted)",
+        "local restricted = true
+if Config.openCommands then restricted = false end
+RegisterCommand('gun', function(source)
+    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+end, restricted)",
+        "local restricted = 'true'
+RegisterCommand('gun', function(source)
+    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+end, restricted)",
+    ] {
+        let findings = findings_for(source);
+        assert!(
+            findings
+                .iter()
+                .any(|finding| finding.message.contains("[missing-authorization]")),
+            "{source}: {findings:#?}"
+        );
+    }
+}

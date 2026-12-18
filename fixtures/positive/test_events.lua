@@ -3711,5 +3711,470 @@ do
   end)
 end
 
+-- @case id=G5.01 class=5 expect=detect rule=client-value-to-sink severity=MEDIUM
+-- A state bag kept in a local is the same state bag.
+do
+  RegisterNetEvent('gap51:setLocal', function(job)
+    local state = Player(source).state
+    state:set('job', job, true)
+  end)
+end
+
+-- @case id=G5.02 class=5 expect=detect rule=client-value-to-sink severity=MEDIUM
+-- A field written through a state bag local writes the state bag.
+do
+  RegisterNetEvent('gap51:assignLocal', function(job)
+    local state = Player(source).state
+    state.job = job
+  end)
+end
+
+-- @case id=G5.03 class=5 expect=detect rule=client-identity severity=MEDIUM
+-- The local holds the state bag of a player the client chose.
+do
+  RegisterNetEvent('gap51:otherPlayer', function(target)
+    local state = Player(target).state
+    state:set('cuffed', true, true)
+  end)
+end
+
+-- @case id=G5.04 class=5 expect=clean rule=client-value-to-sink strict=yes
+-- A local that no longer holds the state bag is an ordinary table.
+do
+  RegisterNetEvent('gap51:rebound', function(job)
+    local state = Player(source).state
+    state = {}
+    state.job = job
+  end)
+end
+
+-- @case id=G5.05 class=5 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- A local function passed by name runs as the callback it is.
+do
+  RegisterNetEvent('gap52:namedCallback', function(amount)
+    local src = source
+    local function onRows(rows)
+      exports.qbx_core:AddMoney(src, 'cash', amount)
+    end
+    MySQL.query('SELECT 1', {}, onRows)
+  end)
+end
+
+-- @case id=G5.06 class=5 expect=detect rule=stale-source severity=MEDIUM
+-- A local function passed to SetTimeout runs after the handler returned.
+do
+  RegisterNetEvent('gap52:namedTimeout', function()
+    local function later()
+      exports.qbx_core:AddMoney(source, 'cash', 100)
+    end
+    SetTimeout(1000, later)
+  end)
+end
+
+-- @case id=G5.07 class=5 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- A local function the handler calls runs where it is called.
+do
+  RegisterNetEvent('gap52:calledLocal', function(amount)
+    local function pay()
+      exports.qbx_core:AddMoney(source, 'cash', amount)
+    end
+    pay()
+  end)
+end
+
+-- @case id=G5.08 class=5 expect=clean rule=missing-authorization
+-- A local function that raises an error unless the player is allowed guards
+-- the code after its call.
+do
+  RegisterNetEvent('gap52:localGuard', function()
+    local function requireAdmin()
+      if not IsPlayerAceAllowed(source, 'command') then error('denied') end
+    end
+    requireAdmin()
+    GiveWeaponToPed(GetPlayerPed(source), `WEAPON_PISTOL`, 250, false, true)
+  end)
+end
+
+-- @case id=G5.09 class=5 expect=ambiguous rule=client-value-to-sink max=MEDIUM
+-- A validator that returns whether the amount is in range bounds it.
+do
+  local cooldowns = {}
+  local function isValidAmount(value)
+    return type(value) == 'number' and value >= 1 and value <= 100
+  end
+  RegisterNetEvent('gap53:validator', function(amount)
+    local src = source
+    if not isValidAmount(amount) then return end
+    if (cooldowns[src] or 0) > GetGameTimer() then return end
+    cooldowns[src] = GetGameTimer() + 10000
+    exports.qbx_core:AddMoney(src, 'cash', amount, 'pay')
+  end)
+end
+
+-- @case id=G5.10 class=5 expect=ambiguous rule=client-value-to-sink max=MEDIUM
+-- A validator with early returns bounds the amount on its true return.
+do
+  local cooldowns = {}
+  local function isValidAmount(value)
+    if type(value) ~= 'number' then return false end
+    if value < 1 or value > 100 then return false end
+    return true
+  end
+  RegisterNetEvent('gap53:validatorReturns', function(amount)
+    local src = source
+    if not isValidAmount(amount) then return end
+    if (cooldowns[src] or 0) > GetGameTimer() then return end
+    cooldowns[src] = GetGameTimer() + 10000
+    exports.qbx_core:AddMoney(src, 'cash', amount, 'pay')
+  end)
+end
+
+-- @case id=G5.11 class=5 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- A validator that checks only the type leaves the amount unbounded.
+do
+  local function isNumber(value)
+    return type(value) == 'number'
+  end
+  RegisterNetEvent('gap53:typeOnly', function(amount)
+    if not isNumber(amount) then return end
+    exports.qbx_core:AddMoney(source, 'cash', amount, 'pay')
+  end)
+end
+
+-- @case id=G5.12 class=5 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- A validator that may assign its parameter proves nothing about the caller's.
+do
+  local function clampAmount(value)
+    value = 50
+    return type(value) == 'number' and value >= 1 and value <= 100
+  end
+  RegisterNetEvent('gap53:assigns', function(amount)
+    if not clampAmount(amount) then return end
+    exports.qbx_core:AddMoney(source, 'cash', amount, 'pay')
+  end)
+end
+
+-- @case id=G5.13 class=5 expect=detect rule=stale-source severity=MEDIUM
+-- A client reply returned by the call itself waits for the client.
+do
+  RegisterNetEvent('gap54:awaitReply', function()
+    local answer = ESX.AwaitClientCallback('sast:confirm', source)
+    if answer then
+      exports.qbx_core:AddMoney(source, 'cash', 100)
+    end
+  end)
+end
+
+-- @case id=G5.14 class=5 expect=detect rule=stale-source severity=MEDIUM
+-- A policy declares that ESX.SetTimeout runs its callback later.
+do
+  RegisterNetEvent('gap54:esxTimeout', function()
+    ESX.SetTimeout(1000, function()
+      exports.qbx_core:AddMoney(source, 'cash', 100)
+    end)
+  end)
+end
+
+-- @case id=G5.15 class=5 expect=clean rule=stale-source strict=yes
+-- The player copied before the wait stays the same player.
+do
+  RegisterNetEvent('gap54:copied', function()
+    local src = source
+    local answer = ESX.AwaitClientCallback('sast:confirm', src)
+    if answer then
+      TriggerClientEvent('sast:thanks', src)
+    end
+  end)
+end
+
+-- @case id=G5.16 class=5 expect=clean rule=client-entity
+-- The player must stand next to the entity they change.
+do
+  RegisterNetEvent('gap55:nearEntity', function(netId)
+    local entity = NetworkGetEntityFromNetworkId(netId)
+    if #(GetEntityCoords(entity) - GetEntityCoords(GetPlayerPed(source))) > 5.0 then return end
+    DeleteEntity(entity)
+  end)
+end
+
+-- @case id=G5.17 class=5 expect=clean rule=client-entity
+-- The distance may be kept in a local first.
+do
+  RegisterNetEvent('gap55:nearLocal', function(netId)
+    local entity = NetworkGetEntityFromNetworkId(netId)
+    local playerCoords = GetEntityCoords(GetPlayerPed(source))
+    local distance = #(playerCoords - GetEntityCoords(entity))
+    if distance <= 3.0 then
+      FreezeEntityPosition(entity, true)
+    end
+  end)
+end
+
+-- @case id=G5.18 class=5 expect=detect rule=client-entity severity=MEDIUM
+-- A distance to a position the client sent proves nothing about the player.
+do
+  RegisterNetEvent('gap55:clientPoint', function(netId, coords)
+    local entity = NetworkGetEntityFromNetworkId(netId)
+    if #(GetEntityCoords(entity) - coords) > 5.0 then return end
+    DeleteEntity(entity)
+  end)
+end
+
+-- @case id=G5.19 class=5 expect=ambiguous rule=client-entity max=LOW
+-- A server list of models limits which kind of entity, not which one.
+do
+  RegisterNetEvent('gap55:modelList', function(netId)
+    local entity = NetworkGetEntityFromNetworkId(netId)
+    if not Config.towableModels[GetEntityModel(entity)] then return end
+    DeleteEntity(entity)
+  end)
+end
+
+-- @case id=G5.20 class=5 expect=ambiguous rule=client-entity max=LOW
+-- An entity type check limits which kind of entity, not which one.
+do
+  RegisterNetEvent('gap55:vehicleOnly', function(netId)
+    local entity = NetworkGetEntityFromNetworkId(netId)
+    if GetEntityType(entity) ~= 2 then return end
+    SetVehicleDoorsLocked(entity, 2)
+  end)
+end
+
+-- @case id=G5.21 class=5 expect=clean rule=missing-authorization
+-- A restricted flag held in a local constant restricts the command.
+do
+  local restricted = true
+  RegisterCommand('gap56gun', function(source)
+    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+  end, restricted)
+end
+
+-- @case id=G5.22 class=5 expect=detect rule=missing-authorization severity=MEDIUM
+-- A flag that may be false leaves the command open.
+do
+  local restricted = Config.restrictCommands
+  RegisterCommand('gap56open', function(source)
+    exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+  end, restricted)
+end
+
+-- @case id=G5.23 class=5 expect=detect rule=client-value-to-sink severity=HIGH
+-- Each placeholder of a JSON function writes into the sensitive column.
+do
+  RegisterNetEvent('gap59:jsonFields', function(bank)
+    local player = exports.qbx_core:GetPlayer(source)
+    MySQL.update('UPDATE players SET money = JSON_SET(money, "$.cash", ?, "$.bank", ?) WHERE citizenid = ?',
+      { 100, bank, player.PlayerData.citizenid })
+  end)
+end
+
+-- @case id=G5.24 class=5 expect=detect rule=client-identity severity=HIGH
+-- The client chooses whose sensitive row the statement changes.
+do
+  RegisterNetEvent('gap59:clientRow', function(citizenid)
+    MySQL.update('UPDATE players SET money = ? WHERE citizenid = ?', { '{}', citizenid })
+  end)
+end
+
+-- @case id=G5.25 class=5 expect=clean rule=client-identity
+-- The row of the triggering player is the server's choice.
+do
+  RegisterNetEvent('gap59:ownRow', function()
+    local player = exports.qbx_core:GetPlayer(source)
+    MySQL.update('UPDATE players SET money = ? WHERE citizenid = ?', { '{}', player.PlayerData.citizenid })
+  end)
+end
+
+-- @case id=G5.26 class=5 expect=clean rule=client-identity
+-- A client row of a table with no sensitive column is not reported.
+do
+  RegisterNetEvent('gap59:plainRow', function(plate)
+    MySQL.update('UPDATE sast_notes SET seen = ? WHERE plate = ?', { 1, plate })
+  end)
+end
+
+-- @case id=G5.27 class=5 expect=detect rule=client-value-to-sink severity=HIGH
+-- The client chooses which state bag key the server writes.
+do
+  RegisterNetEvent('gap510:anyKey', function(key, value)
+    Player(source).state:set(key, value, true)
+  end)
+end
+
+-- @case id=G5.28 class=5 expect=detect rule=client-value-to-sink severity=HIGH
+-- A key a framework trusts as server state is a sensitive write.
+do
+  RegisterNetEvent('gap510:loggedIn', function(value)
+    Player(source).state:set('isLoggedIn', value, true)
+  end)
+end
+
+-- @case id=G5.29 class=5 expect=ambiguous rule=client-value-to-sink max=MEDIUM
+-- A key no policy declares keeps the default severity.
+do
+  RegisterNetEvent('gap510:otherKey', function(value)
+    Player(source).state:set('radioVolume', value, true)
+  end)
+end
+
+-- @case id=G5.30 class=5 expect=clean rule=unguarded-reward
+-- A helper that clears the entry and reports it lets the caller pay once
+-- per start, even with an early return.
+do
+  local ActiveJobs = {}
+  local cooldowns = {}
+  local function consumeJob(src)
+    if not ActiveJobs[src] then return false end
+    ActiveJobs[src] = nil
+    return true
+  end
+  RegisterNetEvent('gap58:start', function()
+    local src = source
+    if (cooldowns[src] or 0) > GetGameTimer() then return end
+    cooldowns[src] = GetGameTimer() + 60000
+    if #(GetEntityCoords(GetPlayerPed(src)) - Config.jobStart) > 5 then return end
+    ActiveJobs[src] = true
+  end)
+  RegisterNetEvent('gap58:finish', function()
+    local src = source
+    if not consumeJob(src) then return end
+    exports.qbx_core:AddMoney(src, 'cash', Config.jobReward)
+  end)
+end
+
+-- @case id=G5.31 class=5 expect=clean rule=unguarded-reward
+-- A helper that clears the entry on every path it returns from leaves it
+-- cleared for its caller.
+do
+  local ActiveJobs = {}
+  local cooldowns = {}
+  local function finishJob(src)
+    ActiveJobs[src] = nil
+    if Config.logJobs then return end
+    print('job finished')
+  end
+  RegisterNetEvent('gap58:startAll', function()
+    local src = source
+    if (cooldowns[src] or 0) > GetGameTimer() then return end
+    cooldowns[src] = GetGameTimer() + 60000
+    if #(GetEntityCoords(GetPlayerPed(src)) - Config.jobStart) > 5 then return end
+    ActiveJobs[src] = true
+  end)
+  RegisterNetEvent('gap58:finishAll', function()
+    local src = source
+    if not ActiveJobs[src] then return end
+    finishJob(src)
+    exports.qbx_core:AddMoney(src, 'cash', Config.jobReward)
+  end)
+end
+
+-- @case id=G5.32 class=5 expect=detect rule=unguarded-reward severity=MEDIUM
+-- A helper that may return before clearing the entry leaves it set.
+do
+  local ActiveJobs = {}
+  local cooldowns = {}
+  local function finishJob(src)
+    if Config.keepJobs then return end
+    ActiveJobs[src] = nil
+  end
+  RegisterNetEvent('gap58:startSome', function()
+    local src = source
+    if (cooldowns[src] or 0) > GetGameTimer() then return end
+    cooldowns[src] = GetGameTimer() + 60000
+    if #(GetEntityCoords(GetPlayerPed(src)) - Config.jobStart) > 5 then return end
+    ActiveJobs[src] = true
+  end)
+  RegisterNetEvent('gap58:finishSome', function()
+    local src = source
+    if not ActiveJobs[src] then return end
+    finishJob(src)
+    exports.qbx_core:AddMoney(src, 'cash', Config.jobReward)
+  end)
+end
+
+-- @case id=G5.33 class=5 expect=detect rule=unguarded-reward severity=MEDIUM
+-- A helper that reports success without clearing the entry proves nothing.
+do
+  local ActiveJobs = {}
+  local cooldowns = {}
+  local function hasJob(src)
+    return ActiveJobs[src] ~= nil
+  end
+  RegisterNetEvent('gap58:startCheck', function()
+    local src = source
+    if (cooldowns[src] or 0) > GetGameTimer() then return end
+    cooldowns[src] = GetGameTimer() + 60000
+    if #(GetEntityCoords(GetPlayerPed(src)) - Config.jobStart) > 5 then return end
+    ActiveJobs[src] = true
+  end)
+  RegisterNetEvent('gap58:finishCheck', function()
+    local src = source
+    if not hasJob(src) then return end
+    exports.qbx_core:AddMoney(src, 'cash', Config.jobReward)
+  end)
+end
+
+-- @case id=G5.34 class=5 expect=ambiguous rule=client-value-to-sink max=MEDIUM
+-- A type check and a later range check bound the amount together.
+do
+  local cooldowns = {}
+  RegisterNetEvent('gap53:separateChecks', function(amount)
+    local src = source
+    if type(amount) ~= 'number' then return end
+    if amount < 1 or amount > 100 then return end
+    if (cooldowns[src] or 0) > GetGameTimer() then return end
+    cooldowns[src] = GetGameTimer() + 10000
+    exports.qbx_core:AddMoney(src, 'cash', amount, 'pay')
+  end)
+end
+
+-- @case id=G5.35 class=5 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- A type check proves nothing once the value is replaced.
+do
+  RegisterNetEvent('gap53:replaced', function(amount, other)
+    if type(amount) ~= 'number' then return end
+    amount = other
+    if amount < 1 or amount > 100 then return end
+    exports.qbx_core:AddMoney(source, 'cash', amount, 'pay')
+  end)
+end
+
+-- @case id=G5.36 class=5 expect=detect rule=stale-source severity=MEDIUM
+-- oxmysql's _async exports wait for the database.
+do
+  RegisterNetEvent('gap54:asyncExport', function()
+    local rows = exports.oxmysql:query_async('SELECT 1', {})
+    exports.qbx_core:AddMoney(source, 'cash', 100)
+  end)
+end
+
+-- @case id=G5.37 class=5 expect=clean rule=client-identity
+-- A creator that saves what the client designed into its own table names
+-- rows the client chooses; no policy declares that table's owner.
+do
+  RegisterNetEvent('gap59:creator', function(labId, label, price)
+    MySQL.update('UPDATE sast_drug_labs SET label = ?, price = ? WHERE id = ?', { label, price, labId })
+  end)
+end
+
+-- @case id=G5.38 class=5 expect=clean rule=client-identity
+-- A filter on the triggering player's own identity keeps the row theirs.
+do
+  RegisterNetEvent('gap59:scoped', function(license)
+    local player = exports.qbx_core:GetPlayer(source)
+    MySQL.update('UPDATE players SET metadata = ? WHERE citizenid = ? AND license = ?',
+      { '{}', player.PlayerData.citizenid, license })
+  end)
+end
+
+-- @case id=G5.39 class=5 expect=ambiguous rule=client-identity max=LOW
+-- An admin tool behind a verified ACE check is left for manual review.
+do
+  RegisterNetEvent('gap59:admin', function(citizenid)
+    if not IsPlayerAceAllowed(source, 'command') then return end
+    MySQL.update('UPDATE players SET money = ? WHERE citizenid = ?', { '{}', citizenid })
+  end)
+end
+
 -- Summary when loading the corpus outside FiveM.
 print(("loaded OK: %d net events registered"):format(#registered))

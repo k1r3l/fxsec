@@ -252,6 +252,49 @@ impl FlowVisitor<'_> {
         })
     }
 
+    /// The cooldown a helper used as the condition both checks and arms on
+    /// every return the condition with `truth` continues from, as
+    /// `isOnCooldown` in `if isOnCooldown(src) then return end` when it
+    /// returns false only after `cd[src] = GetGameTimer() + 5000`. The
+    /// helper may keep the table private to its file: the caller cannot
+    /// reach it, so its key names the helper's file.
+    pub(super) fn helper_armed_cooldown(
+        &self,
+        condition: &Expression,
+        truth: bool,
+    ) -> Option<String> {
+        let (call, truth) = match without_parentheses(condition) {
+            Expression::UnaryOperator {
+                unop: full_moon::ast::UnOp::Not(_),
+                expression,
+            } => (without_parentheses(expression), !truth),
+            call => (call, truth),
+        };
+        if !matches!(call, Expression::FunctionCall(_)) {
+            return None;
+        }
+        self.helper_call_find(call, truth, &|helper, _| {
+            let table = helper.guards.cooldown_table.clone()?;
+            if helper.guards.cooldown_written_table.as_ref() != Some(&table) {
+                return None;
+            }
+            if helper.path == self.path || table.starts_with("policy:") {
+                return Some(table);
+            }
+            let slot = cooldown_slot(&table);
+            let root = slot.split('.').next().unwrap_or(slot);
+            if !(helper.local_names.contains(root) || self.local_names.contains(root)) {
+                return Some(table);
+            }
+            let private = format!("{}::{slot}", helper.path.display());
+            Some(if table.starts_with("elapsed:") {
+                elapsed_cooldown(&private)
+            } else {
+                private
+            })
+        })
+    }
+
     /// Whether `atom` with the given truth proves that the last use stored
     /// in `table` is at least a fixed delay ago: `now - cd[src] >= delay`,
     /// in any spelling of the comparison, or `cd[src]` unset.

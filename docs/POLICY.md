@@ -52,6 +52,9 @@ Each entry has an `id` and can contain these types of contracts:
 - `sensitive_columns`
 - `inventory_counts`
 - `inventory_checks`
+- `deferred_callbacks`
+- `yielding_calls`
+- `sensitive_state_keys`
 
 ### Framework ID
 
@@ -312,7 +315,7 @@ The bundled `oxmysql` profile declares `MySQL.transaction` and `MySQL.transactio
 
 ### Sensitive Columns
 
-`sensitive_columns` names the columns of a database table that hold money, items, jobs, groups, or similar player state, which a client must not choose directly. When a parameterized write with static SQL text sets one of them from client data, FXSEC reports `client-value-to-sink` at High severity, or at Low behind a verified ACE check. Writes to other columns, such as a saved appearance, are not reported.
+`sensitive_columns` names the columns of a database table that hold money, items, jobs, groups, or similar player state, which a client must not choose directly. When a parameterized write with static SQL text sets one of them from client data, FXSEC reports `client-value-to-sink` at High severity, or at Low behind a verified ACE check. Writes to other columns, such as a saved appearance, are not reported. With `owner_columns`, the columns that name the player a row belongs to, a statement that changes a sensitive column of a row the client names through one of them, as `UPDATE players SET money = ? WHERE citizenid = ?` with a client `citizenid`, is reported as `client-identity` at High severity, or at Low behind a verified ACE check, unless its `WHERE` clause joins with `AND` a filter on an owner column that holds the triggering player's own identity. Tables no policy declares, such as those a creator resource saves client designs to, are not checked.
 
 ```json
 {
@@ -321,16 +324,16 @@ The bundled `oxmysql` profile declares `MySQL.transaction` and `MySQL.transactio
         {
             "id": "my_framework",
             "sensitive_columns": [
-                { "table": "characters", "columns": ["cash", "bank", "job"] }
+                { "table": "characters", "columns": ["cash", "bank", "job"], "owner_columns": ["owner_id"] }
             ]
         }
     ]
 }
 ```
 
-FXSEC reads `UPDATE table SET column = ?, ...` and `INSERT INTO table (columns) VALUES (...)`, with `?` or named `@name` and `:name` placeholders, including a value such as `money + ?`. It needs the parameters as a table constructor in the call; other statements and values are not read. Table and column names are matched without regard to case. Several profiles may each declare columns of the same table.
+FXSEC reads `UPDATE table SET column = ?, ...` and `INSERT INTO table (columns) VALUES (...)`, with `?` or named `@name` and `:name` placeholders, including a value such as `money + ?`; a value with several placeholders, such as `JSON_SET(money, '$.cash', ?, '$.bank', ?)`, writes each of them to the column. In `UPDATE` statements it also reads the `column = ?` filters of the `WHERE` clause. It needs the parameters as a table constructor in the call; other statements and values are not read. Table and column names are matched without regard to case. Several profiles may each declare columns of the same table.
 
-The bundled profiles declare the `players` columns `money`, `job`, `gang`, `metadata`, and `inventory` for QBCore and Qbox, Qbox's `player_groups` columns `group`, `type`, and `grade`, and for ESX the `users` columns `accounts`, `group`, `inventory`, `job`, `job_grade`, `loadout`, and `metadata`, and the `addon_account_data` column `money`, as their bundled SQL schemas define them.
+The bundled profiles declare the `players` columns `money`, `job`, `gang`, `metadata`, and `inventory` for QBCore and Qbox, Qbox's `player_groups` columns `group`, `type`, and `grade`, and for ESX the `users` columns `accounts`, `group`, `inventory`, `job`, `job_grade`, `loadout`, and `metadata`, and the `addon_account_data` column `money`, as their bundled SQL schemas define them. The owner columns are `citizenid` and `license` for `players`, `citizenid` for `player_groups`, `identifier` for `users`, and `owner` for `addon_account_data`.
 
 ### Network Callbacks
 
@@ -405,7 +408,65 @@ Client replies describe server calls that ask a client for a value, such as ox_l
 
 The bundled profiles declare `lib.callback` and `lib.callback.await` for ox_lib, `QBCore.Functions.TriggerClientCallback` for QBCore, and `ESX.TriggerClientCallback` and `ESX.AwaitClientCallback` for ESX.
 
-Functions written inside a handler, such as the callback of an asynchronous database query or the body of `SetTimeout`, are analyzed with the values and guards the handler has where the function is written. Their parameters are unknown values unless a client reply contract describes them.
+A client reply contract without `callback` returns the client's answer, so the call waits for it: a read of `source` after it is reported as stale, as after `Wait`.
+
+Functions written inside a handler, such as the callback of an asynchronous database query or the body of `SetTimeout`, and local functions passed by name, are analyzed with the values and guards the handler has where the function is written. Their parameters are unknown values unless a client reply contract describes them.
+
+### Deferred Callbacks
+
+`deferred_callbacks` declares calls that run the function passed at the one-based position `callback` later, after the calling code has moved on, as a timer does. Inside that function `source` may name another player, so a read of it is reported as `[stale-source]`. `SetTimeout`, `CreateThread`, `PerformHttpRequest` and asynchronous SQL calls are built in.
+
+```json
+{
+    "version": 2,
+    "frameworks": [
+        {
+            "id": "my_framework",
+            "deferred_callbacks": [
+                { "target": "MyFramework.SetTimeout", "callback": 2 }
+            ]
+        }
+    ]
+}
+```
+
+The bundled `esx` profile declares `ESX.SetTimeout`.
+
+### Yielding Calls
+
+`yielding_calls` lists call targets that may suspend the handler until something else happens, as `Wait` does. After one of them, `source` may name another player. `Wait`, `Citizen.Wait`, `Citizen.Await` and any `.await` call are built in.
+
+```json
+{
+    "version": 2,
+    "frameworks": [
+        {
+            "id": "my_framework",
+            "yielding_calls": ["MyFramework.WaitForPlayer"]
+        }
+    ]
+}
+```
+
+The bundled profiles declare ox_lib's `lib.waitFor`, oxmysql's `MySQL.Sync` functions, and its `_async` and `transactionSync` exports.
+
+### Sensitive State Keys
+
+`sensitive_state_keys` lists state bag keys that other scripts trust as server state. A client value written under one of them is reported at High severity instead of Medium. A key is 1 to 64 visible ASCII characters and matches exactly.
+
+```json
+{
+    "version": 2,
+    "frameworks": [
+        {
+            "id": "my_framework",
+            "sensitive_state_keys": ["isAdmin", "dutyStatus"]
+        }
+    ]
+}
+```
+
+The bundled `qbox` profile declares `isLoggedIn`.
 
 ### Sinks
 
@@ -685,7 +746,7 @@ The current limits are:
 | Server configuration roots |       128 |
 | Framework contracts  |             256 |
 
-Framework contracts include callbacks, client replies, player lookups, sinks, player methods, core objects, player job and group fields, permission checks, SQL queries, sensitive columns, and inventory counts. These limits apply to the combined policy, including built-in contracts.
+Framework contracts include callbacks, client replies, player lookups, sinks, player methods, core objects, player job and group fields, permission checks, SQL queries, sensitive columns, inventory counts, deferred callbacks, yielding calls, and sensitive state keys. These limits apply to the combined policy, including built-in contracts.
 
 Other validation requirements include:
 

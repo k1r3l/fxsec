@@ -674,3 +674,92 @@ fn a_cooldown_helper_of_another_file_does_not_guard_its_private_table() {
         "{findings:#?}"
     );
 }
+
+const ARMED_JOB: &str = "RegisterNetEvent('job:armed', function()
+    local src = source
+    if isOnCooldown(src) then return end
+    if #(GetEntityCoords(GetPlayerPed(src)) - Config.jobStart) > 5 then return end
+    exports.qbx_core:AddMoney(src, 'cash', Config.jobReward)
+end)";
+
+#[test]
+fn a_helper_of_another_file_that_checks_and_arms_its_private_table_guards_a_reward() {
+    let findings = super::findings_for_server_files(&[
+        (
+            "server/utils.lua",
+            "local Cooldowns = {}
+function isOnCooldown(src)
+    if Cooldowns[src] and Cooldowns[src] > os.time() then return true end
+    Cooldowns[src] = os.time() + 600
+    return false
+end",
+        ),
+        ("server/events.lua", ARMED_JOB),
+    ]);
+
+    assert!(
+        !findings
+            .iter()
+            .any(|finding| finding.message.contains("[unguarded-reward]")),
+        "{findings:#?}"
+    );
+}
+
+#[test]
+fn a_helper_that_arms_its_private_table_only_when_refusing_does_not_guard_a_reward() {
+    let findings = super::findings_for_server_files(&[
+        (
+            "server/utils.lua",
+            "local Cooldowns = {}
+function isOnCooldown(src)
+    if Cooldowns[src] and Cooldowns[src] > os.time() then
+        Cooldowns[src] = os.time() + 600
+        return true
+    end
+    return false
+end",
+        ),
+        ("server/events.lua", ARMED_JOB),
+    ]);
+
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding.message.contains("[unguarded-reward]")),
+        "{findings:#?}"
+    );
+}
+
+#[test]
+fn a_private_cooldown_of_another_file_is_not_the_callers_table_of_the_same_name() {
+    // The caller clears its own `Cooldowns`, a global the helper never
+    // reads; the helper's private table stays armed.
+    let findings = super::findings_for_server_files(&[
+        (
+            "server/utils.lua",
+            "local Cooldowns = {}
+function isOnCooldown(src)
+    if Cooldowns[src] and Cooldowns[src] > os.time() then return true end
+    Cooldowns[src] = os.time() + 600
+    return false
+end",
+        ),
+        (
+            "server/events.lua",
+            "RegisterNetEvent('job:armed', function()
+    local src = source
+    if isOnCooldown(src) then return end
+    Cooldowns[src] = nil
+    if #(GetEntityCoords(GetPlayerPed(src)) - Config.jobStart) > 5 then return end
+    exports.qbx_core:AddMoney(src, 'cash', Config.jobReward)
+end)",
+        ),
+    ]);
+
+    assert!(
+        !findings
+            .iter()
+            .any(|finding| finding.message.contains("[unguarded-reward]")),
+        "{findings:#?}"
+    );
+}

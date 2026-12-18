@@ -296,26 +296,6 @@ pub(super) fn block_may_yield(block: &Block) -> bool {
     finder.found
 }
 
-/// Whether `block`, or any function it defines, has a `return` statement.
-pub(super) fn block_contains_return(block: &Block) -> bool {
-    use full_moon::visitors::{Visit, Visitor};
-
-    #[derive(Default)]
-    struct ReturnFinder {
-        found: bool,
-    }
-
-    impl Visitor for ReturnFinder {
-        fn visit_return(&mut self, _: &full_moon::ast::Return) {
-            self.found = true;
-        }
-    }
-
-    let mut finder = ReturnFinder::default();
-    block.visit(&mut finder);
-    finder.found
-}
-
 /// Whether `block`, or any function it defines, assigns to `name` or
 /// declares a local of that name.
 pub(super) fn block_binds_name(block: &Block, name: &str) -> bool {

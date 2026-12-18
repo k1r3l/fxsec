@@ -114,26 +114,75 @@ impl FlowVisitor<'_> {
     /// ~= 'number' or amount < 1 or amount > 100 then return end` or
     /// `assert(type(amount) == 'number' and amount >= 1 and amount <= 100)`.
     pub(super) fn mark_bounded_by_condition(&mut self, condition: &Expression, truth: bool) {
-        let bounded = self
+        let client_names = self
             .facts
             .iter()
             .filter(|(name, fact)| {
-                **fact == ValueFact::ClientControlled
-                    && !name.contains(['.', '['])
-                    && self.condition_bounds(condition, truth, name)
+                **fact == ValueFact::ClientControlled && !name.contains(['.', '['])
             })
             .map(|(name, _)| name.clone())
             .collect::<Vec<_>>();
-        for name in bounded {
-            // A narrowing, not an assignment: the value is the same.
-            self.facts.insert(name, ValueFact::Bounded);
+        for name in client_names {
+            if self.condition_bounds(condition, truth, &name)
+                || condition_proves(condition, truth, &|atom, holds| {
+                    self.helper_call_bounds(atom, holds, &name)
+                })
+            {
+                // A narrowing, not an assignment: the value is the same.
+                self.facts.insert(name, ValueFact::Bounded);
+            } else if self.condition_proves_number(condition, truth, &name) {
+                // A later range check bounds a value known to be a number.
+                self.guards.number_locals.insert(name);
+            }
         }
     }
 
-    fn condition_bounds(&self, condition: &Expression, truth: bool, name: &str) -> bool {
-        let is_number = condition_proves(condition, truth, &|atom, holds| {
+    fn condition_proves_number(&self, condition: &Expression, truth: bool, name: &str) -> bool {
+        condition_proves(condition, truth, &|atom, holds| {
             number_type_atom(atom, name) == Some(holds)
-        });
+        })
+    }
+
+    /// Whether `atom`, with the truth `holds`, is a call to a helper that
+    /// proves its argument `name` a number within static bounds: every
+    /// return with that truth either returns a condition that bounds the
+    /// parameter, as `return type(value) == 'number' and value >= 1 and value
+    /// <= 100`, or follows checks that did, as `return true` after `if value
+    /// < 1 or value > 100 then return false end`. A helper that assigns the
+    /// parameter proves nothing about the caller's value.
+    fn helper_call_bounds(&self, atom: &Expression, holds: bool, name: &str) -> bool {
+        let Expression::FunctionCall(call) = without_parentheses(atom) else {
+            return false;
+        };
+        if matches!(
+            call.suffixes().last(),
+            Some(full_moon::ast::Suffix::Call(
+                full_moon::ast::Call::MethodCall(_)
+            ))
+        ) {
+            return false;
+        }
+        let Some(index) = call_or_method_arguments(call).iter().position(|argument| {
+            matches!(without_parentheses(argument), Expression::Var(Var::Name(argument))
+                if argument.token().to_string() == name)
+        }) else {
+            return false;
+        };
+        let Some(parameter) = self.callee_parameter(call, index) else {
+            return false;
+        };
+        self.helper_call_find(atom, holds, &|helper, returned| {
+            (helper.facts.get(&parameter) == Some(&ValueFact::Bounded)
+                || returned
+                    .is_some_and(|returned| helper.condition_bounds(returned, holds, &parameter)))
+            .then_some(())
+        })
+        .is_some()
+    }
+
+    fn condition_bounds(&self, condition: &Expression, truth: bool, name: &str) -> bool {
+        let is_number = self.guards.number_locals.contains(name)
+            || self.condition_proves_number(condition, truth, name);
         if !is_number {
             return false;
         }

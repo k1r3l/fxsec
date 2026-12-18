@@ -295,6 +295,7 @@ impl Visitor for EventCollector {
         let alias = self.resolve(&target).and_then(|binding| match binding {
             Binding::RegistrationAlias(alias) => Some(alias),
             Binding::Constant(_)
+            | Binding::Boolean(_)
             | Binding::Function(_)
             | Binding::TableAlias(_)
             | Binding::Table(_)
@@ -306,10 +307,16 @@ impl Visitor for EventCollector {
         let helpers = self.visible_functions();
 
         if target == "RegisterCommand" && self.resolve(&target).is_none() {
-            // Only the literal `true` restricts the command; anything else
-            // may leave it open to every player.
-            let restricted = call_arguments(call).get(2).is_some_and(|flag| {
-                static_truth(flag) == Some(true) && matches!(flag, Expression::Symbol(_))
+            // Only `true`, written there or held by a name that holds
+            // nothing else, restricts the command; anything else may leave
+            // it open to every player.
+            let restricted = call_arguments(call).get(2).is_some_and(|flag| match flag {
+                Expression::Symbol(_) => static_truth(flag) == Some(true),
+                Expression::Var(Var::Name(name)) => matches!(
+                    self.resolve(&name.token().to_string()),
+                    Some(Binding::Boolean(true))
+                ),
+                _ => false,
             });
             self.record_callback(
                 call,

@@ -7,13 +7,16 @@
         { "factory": "exports.es_extended.getSharedObject", "root": "ESX" },
         { "event": "esx:getSharedObject", "root": "ESX" }
       ],
+      "deferred_callbacks": [
+        { "target": "ESX.SetTimeout", "callback": 2 }
+      ],
       "client_replies": [
         { "target": "ESX.TriggerClientCallback", "callback": 3 },
         { "target": "ESX.AwaitClientCallback" }
       ],
       "sensitive_columns": [
-        { "table": "users", "columns": ["accounts", "group", "inventory", "job", "job_grade", "loadout", "metadata"] },
-        { "table": "addon_account_data", "columns": ["money"] }
+        { "table": "users", "columns": ["accounts", "group", "inventory", "job", "job_grade", "loadout", "metadata"], "owner_columns": ["identifier"] },
+        { "table": "addon_account_data", "columns": ["money"], "owner_columns": ["owner"] }
       ],
       "callbacks": [
         { "target": "ESX.RegisterServerCallback", "signature": "source_reply_payload" }

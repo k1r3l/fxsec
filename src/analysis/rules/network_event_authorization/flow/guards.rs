@@ -6,6 +6,7 @@ use full_moon::ast::{BinOp, Expression, Index, Suffix, UnOp, Var};
 
 use super::{
     FlowVisitor, ValueFact,
+    state::EntityLocal,
     syntax::{
         call_or_method_arguments, call_or_method_target, comparison_proves_not_greater,
         condition_proves, static_field_path, static_number, variable_root_name,
@@ -51,7 +52,12 @@ impl FlowVisitor<'_> {
             })
             .collect::<Vec<_>>();
         self.guards.owned_entities.extend(owned);
-        if let Some(table) = self.condition_cooldown_table(condition, !truth) {
+        self.record_entity_checks(condition, truth);
+        if let Some(key) = self.helper_armed_cooldown(condition, truth) {
+            // The helper checked the cooldown and armed it again.
+            self.guards.cooldown_table = Some(key.clone());
+            self.guards.cooldown_written_table = Some(key);
+        } else if let Some(table) = self.condition_cooldown_table(condition, !truth) {
             self.guards.cooldown_table = Some(table);
         }
         self.record_state_token(condition, truth);
@@ -436,5 +442,205 @@ fn expression_path(expression: &Expression) -> Option<String> {
         Expression::Var(Var::Name(name)) => Some(name.token().to_string()),
         Expression::Var(Var::Expression(variable)) => static_field_path(variable),
         _ => None,
+    }
+}
+
+impl FlowVisitor<'_> {
+    /// Forgets what is known about a name that now holds another value,
+    /// including what other locals said about the entity it held.
+    pub(super) fn forget_entity_local(&mut self, name: &str) {
+        self.guards.owned_entities.remove(name);
+        self.guards.kind_checked_entities.remove(name);
+        self.guards.entity_locals.remove(name);
+        self.guards.entity_locals.retain(|_, local| match local {
+            EntityLocal::Coords(entity) | EntityLocal::Distance(entity) => entity != name,
+        });
+    }
+
+    /// Records `local coords = GetEntityCoords(entity)` and `local distance
+    /// = #(coords - playerCoords)` for a client-chosen entity.
+    pub(super) fn record_entity_local(&mut self, name: &str, value: &Expression) {
+        let local = self
+            .entity_coords_of(value)
+            .map(EntityLocal::Coords)
+            .or_else(|| self.entity_distance_of(value).map(EntityLocal::Distance));
+        match local {
+            Some(local) => {
+                self.guards.entity_locals.insert(name.to_owned(), local);
+            }
+            None => {
+                self.guards.entity_locals.remove(name);
+            }
+        }
+    }
+
+    /// The client-chosen entity local whose position `expression` is:
+    /// `GetEntityCoords(entity)`, or a local bound to it.
+    fn entity_coords_of(&self, expression: &Expression) -> Option<String> {
+        match without_parentheses(expression) {
+            Expression::FunctionCall(call) => {
+                if call_or_method_target(call).as_deref() != Some("GetEntityCoords")
+                    || self.is_shadowed_root("GetEntityCoords")
+                    || self.is_rebound_target("GetEntityCoords")
+                {
+                    return None;
+                }
+                let [Expression::Var(Var::Name(entity))] = call_or_method_arguments(call)[..]
+                else {
+                    return None;
+                };
+                let entity = entity.token().to_string();
+                self.facts
+                    .get(&entity)
+                    .is_some_and(|fact| fact.is_client_controlled())
+                    .then_some(entity)
+            }
+            Expression::Var(Var::Name(name)) => {
+                match self.guards.entity_locals.get(&name.token().to_string()) {
+                    Some(EntityLocal::Coords(entity)) => Some(entity.clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// The client-chosen entity local whose distance from the triggering
+    /// player `expression` is: `#(entityCoords - playerCoords)` either way
+    /// round, or a local bound to it.
+    fn entity_distance_of(&self, expression: &Expression) -> Option<String> {
+        match without_parentheses(expression) {
+            Expression::Var(Var::Name(name)) => {
+                match self.guards.entity_locals.get(&name.token().to_string()) {
+                    Some(EntityLocal::Distance(entity)) => Some(entity.clone()),
+                    _ => None,
+                }
+            }
+            Expression::UnaryOperator {
+                unop: UnOp::Hash(_),
+                expression,
+            } => {
+                let Expression::BinaryOperator {
+                    lhs,
+                    binop: BinOp::Minus(_),
+                    rhs,
+                } = without_parentheses(expression)
+                else {
+                    return None;
+                };
+                match (self.entity_coords_of(lhs), self.entity_coords_of(rhs)) {
+                    (Some(entity), None) if self.is_server_coordinate_value(rhs) => Some(entity),
+                    (None, Some(entity)) if self.is_server_coordinate_value(lhs) => Some(entity),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// Notes the entities a condition with `truth` proves the triggering
+    /// player stands by, and those whose type or model it limits.
+    fn record_entity_checks(&mut self, condition: &Expression, truth: bool) {
+        let proven = |find: &dyn Fn(&Expression, bool) -> Option<String>| {
+            let candidates = std::cell::RefCell::new(Vec::new());
+            condition_proves(condition, truth, &|atom, _| {
+                for holds in [true, false] {
+                    if let Some(entity) = find(atom, holds) {
+                        candidates.borrow_mut().push(entity);
+                    }
+                }
+                false
+            });
+            candidates
+                .into_inner()
+                .into_iter()
+                .filter(|entity| {
+                    condition_proves(condition, truth, &|atom, holds| {
+                        find(atom, holds).as_ref() == Some(entity)
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let near = proven(&|atom, holds| self.entity_near_atom(atom, holds));
+        let kind = proven(&|atom, holds| self.entity_kind_atom(atom, holds));
+        self.guards.owned_entities.extend(near);
+        self.guards.kind_checked_entities.extend(kind);
+    }
+
+    /// The entity an atom with this truth proves the triggering player is
+    /// within a server-chosen distance of, as `#(GetEntityCoords(entity) -
+    /// GetEntityCoords(GetPlayerPed(source))) <= 5.0`.
+    fn entity_near_atom(&self, atom: &Expression, truth: bool) -> Option<String> {
+        let Expression::BinaryOperator { lhs, binop, rhs } = without_parentheses(atom) else {
+            return None;
+        };
+        let (entity, limit, distance_on_left) =
+            match (self.entity_distance_of(lhs), self.entity_distance_of(rhs)) {
+                (Some(entity), None) => (entity, rhs, true),
+                (None, Some(entity)) => (entity, lhs, false),
+                _ => return None,
+            };
+        (!self.condition_uses_client_data(limit)
+            && comparison_proves_not_greater(binop, truth, distance_on_left))
+        .then_some(entity)
+    }
+
+    /// The entity whose kind an atom with this truth limits to the server's
+    /// choice: `GetEntityType(entity) == 2`, `GetEntityModel(entity) ==
+    /// model` with a server model, or a server list indexed by the model, as
+    /// `Config.models[GetEntityModel(entity)]`.
+    fn entity_kind_atom(&self, atom: &Expression, truth: bool) -> Option<String> {
+        let entity_of = |expression: &Expression, natives: &[&str]| {
+            let Expression::FunctionCall(call) = without_parentheses(expression) else {
+                return None;
+            };
+            let target = call_or_method_target(call)?;
+            if !natives.contains(&target.as_str())
+                || self.is_shadowed_root(&target)
+                || self.is_rebound_target(&target)
+            {
+                return None;
+            }
+            let [Expression::Var(Var::Name(entity))] = call_or_method_arguments(call)[..] else {
+                return None;
+            };
+            let entity = entity.token().to_string();
+            self.facts
+                .get(&entity)
+                .is_some_and(|fact| fact.is_client_controlled())
+                .then_some(entity)
+        };
+        match without_parentheses(atom) {
+            Expression::BinaryOperator { lhs, binop, rhs } => {
+                let holds = match binop {
+                    BinOp::TwoEqual(_) => truth,
+                    BinOp::TildeEqual(_) => !truth,
+                    _ => return None,
+                };
+                let natives = ["GetEntityType", "GetEntityModel"];
+                let (entity, other) = match (entity_of(lhs, &natives), entity_of(rhs, &natives)) {
+                    (Some(entity), None) => (entity, rhs),
+                    (None, Some(entity)) => (entity, lhs),
+                    _ => return None,
+                };
+                (holds && !self.condition_uses_client_data(other)).then_some(entity)
+            }
+            Expression::Var(Var::Expression(variable)) if truth => {
+                let suffixes = variable.suffixes().collect::<Vec<_>>();
+                let (Suffix::Index(Index::Brackets { expression, .. }), table) =
+                    suffixes.split_last()?
+                else {
+                    return None;
+                };
+                let entity = entity_of(expression, &["GetEntityModel"])?;
+                (table
+                    .iter()
+                    .all(|suffix| matches!(suffix, Suffix::Index(Index::Dot { .. })))
+                    && variable_root_name(variable)
+                        .is_some_and(|root| self.is_server_config_root(&root)))
+                .then_some(entity)
+            }
+            _ => None,
+        }
     }
 }

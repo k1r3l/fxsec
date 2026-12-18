@@ -221,7 +221,42 @@ impl FlowVisitor<'_> {
         {
             self.guards.state_token = Some(table);
             self.guards.state_consumed = None;
+        } else if let Some(table) = self.helper_consumed_entry(condition, truth) {
+            // The helper checked the entry and cleared it before returning.
+            self.guards.state_token = Some(table.clone());
+            self.guards.state_consumed = Some(table);
         }
+    }
+
+    /// The table whose entry for the triggering player a helper used as
+    /// the condition checked and then cleared on every return the
+    /// condition with `truth` continues from, as `consumeJob` in `if not
+    /// consumeJob(src) then return end` when it returns true only after
+    /// `ActiveJobs[src] = nil`. A table local to another file than the
+    /// caller's is not the caller's table, so it is not credited.
+    fn helper_consumed_entry(&self, condition: &Expression, truth: bool) -> Option<String> {
+        let candidates = RefCell::new(Vec::new());
+        let find = |atom: &Expression, holds: bool| {
+            self.helper_call_find(atom, holds, &|helper, _| {
+                let table = helper.guards.state_credit()?.to_owned();
+                (helper.path == self.path
+                    || !(helper.local_names.contains(&table) || self.local_names.contains(&table)))
+                .then_some(table)
+            })
+        };
+        condition_proves(condition, truth, &|atom, _| {
+            for holds in [true, false] {
+                if let Some(table) = find(atom, holds) {
+                    candidates.borrow_mut().push(table);
+                }
+            }
+            false
+        });
+        candidates.into_inner().into_iter().find(|table| {
+            condition_proves(condition, truth, &|atom, holds| {
+                find(atom, holds).as_ref() == Some(table)
+            })
+        })
     }
 
     /// The table an atom with this truth proves holds a true value for the

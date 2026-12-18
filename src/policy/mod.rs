@@ -18,12 +18,12 @@ mod tests;
 use contracts::insert_contract;
 pub use contracts::{
     CallbackSignature, CallbackSpec, CheckArguments, ClampArguments, ClampSpec, ClientReplySpec,
-    CooldownSpec, CoreObjectSpec, CountArguments, CountSelector, InventoryCheckSpec,
-    InventoryCountSpec, PermissionArguments, PermissionCheckSpec, PlayerMethodSpec,
-    SensitiveColumnsSpec, ServerConfigSpec, SinkArguments, SinkKind, SinkSpec, SqlArguments,
-    SqlQuerySpec, SqlTransactionArguments, SqlTransactionSpec,
+    CooldownSpec, CoreObjectSpec, CountArguments, CountSelector, DeferredCallbackSpec,
+    InventoryCheckSpec, InventoryCountSpec, PermissionArguments, PermissionCheckSpec,
+    PlayerMethodSpec, SensitiveColumnsSpec, ServerConfigSpec, SinkArguments, SinkKind, SinkSpec,
+    SqlArguments, SqlQuerySpec, SqlTransactionArguments, SqlTransactionSpec,
 };
-use names::{valid_exclusion, valid_player_field, valid_resource, valid_target};
+use names::{valid_exclusion, valid_player_field, valid_resource, valid_state_key, valid_target};
 
 const POLICY_VERSION: u32 = 2;
 const MAX_COOLDOWNS: usize = 128;
@@ -51,6 +51,9 @@ pub struct Policy {
     sensitive_columns: Vec<SensitiveColumnsSpec>,
     inventory_counts: Vec<InventoryCountSpec>,
     inventory_checks: Vec<InventoryCheckSpec>,
+    deferred_callbacks: Vec<DeferredCallbackSpec>,
+    yielding_calls: Vec<String>,
+    sensitive_state_keys: Vec<String>,
 }
 
 impl Default for Policy {
@@ -74,6 +77,9 @@ impl Default for Policy {
             sensitive_columns: Vec::new(),
             inventory_counts: Vec::new(),
             inventory_checks: Vec::new(),
+            deferred_callbacks: Vec::new(),
+            yielding_calls: Vec::new(),
+            sensitive_state_keys: Vec::new(),
         };
         for contents in [
             include_str!("../../policies/conventions.json"),
@@ -153,6 +159,12 @@ struct FrameworkDocument {
     inventory_counts: Vec<InventoryCountSpec>,
     #[serde(default)]
     inventory_checks: Vec<InventoryCheckSpec>,
+    #[serde(default)]
+    deferred_callbacks: Vec<DeferredCallbackSpec>,
+    #[serde(default)]
+    yielding_calls: Vec<String>,
+    #[serde(default)]
+    sensitive_state_keys: Vec<String>,
 }
 
 impl FrameworkDocument {
@@ -172,6 +184,9 @@ impl FrameworkDocument {
             + self.sensitive_columns.len()
             + self.inventory_counts.len()
             + self.inventory_checks.len()
+            + self.deferred_callbacks.len()
+            + self.yielding_calls.len()
+            + self.sensitive_state_keys.len()
     }
 }
 
@@ -296,6 +311,9 @@ impl Policy {
             + self.sensitive_columns.len()
             + self.inventory_counts.len()
             + self.inventory_checks.len()
+            + self.deferred_callbacks.len()
+            + self.yielding_calls.len()
+            + self.sensitive_state_keys.len()
     }
 
     /// Adds cooldowns. A resource may use each check and each arm target in
@@ -389,6 +407,25 @@ impl Policy {
         for check in framework.inventory_checks {
             insert_contract(&mut self.inventory_checks, check)?;
         }
+        for deferred in framework.deferred_callbacks {
+            insert_contract(&mut self.deferred_callbacks, deferred)?;
+        }
+        for target in framework.yielding_calls {
+            if !valid_target(&target) {
+                bail!("invalid yielding call target `{target}`");
+            }
+            if !self.yielding_calls.contains(&target) {
+                self.yielding_calls.push(target);
+            }
+        }
+        for key in framework.sensitive_state_keys {
+            if !valid_state_key(&key) {
+                bail!("invalid sensitive state key `{key}`");
+            }
+            if !self.sensitive_state_keys.contains(&key) {
+                self.sensitive_state_keys.push(key);
+            }
+        }
         Ok(())
     }
 
@@ -440,6 +477,11 @@ impl Policy {
                 self.inventory_checks
                     .iter()
                     .filter_map(|spec| spec.site.target()),
+            )
+            .chain(
+                self.deferred_callbacks
+                    .iter()
+                    .map(|spec| spec.target.as_str()),
             )
         {
             if !targets.insert(target) {
@@ -532,6 +574,17 @@ impl Policy {
                     .any(|known| known.eq_ignore_ascii_case(column))
         })
     }
+    /// Whether a policy declares that `column` of `table` names the player
+    /// a row belongs to, ignoring case as SQL does.
+    pub fn is_owner_column(&self, table: &str, column: &str) -> bool {
+        self.sensitive_columns.iter().any(|spec| {
+            spec.table.eq_ignore_ascii_case(table)
+                && spec
+                    .owner_columns
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(column))
+        })
+    }
     pub fn sql_transaction(&self, target: &str) -> Option<&SqlTransactionSpec> {
         self.sql_transactions
             .iter()
@@ -607,6 +660,12 @@ impl Policy {
                     .filter_map(|known| known.source.factory()),
             )
             .chain(
+                self.deferred_callbacks
+                    .iter()
+                    .map(|known| known.target.as_str()),
+            )
+            .chain(self.yielding_calls.iter().map(String::as_str))
+            .chain(
                 self.cooldowns
                     .iter()
                     .flat_map(|known| [known.check.as_str(), known.arm.as_str()]),
@@ -616,6 +675,23 @@ impl Policy {
     /// The contract of a function that clamps a value to a range.
     pub fn clamp(&self, target: &str) -> Option<&ClampSpec> {
         self.clamps.iter().find(|known| known.target == target)
+    }
+    /// The contract of a call that runs a function it is passed later,
+    /// after the calling code has moved on, as a timer does.
+    pub fn deferred_callback(&self, target: &str) -> Option<&DeferredCallbackSpec> {
+        self.deferred_callbacks
+            .iter()
+            .find(|known| known.target == target)
+    }
+    /// Whether a call to `target` may suspend the calling code until
+    /// something else happens, as `Wait` does.
+    pub fn is_yielding_call(&self, target: &str) -> bool {
+        self.yielding_calls.iter().any(|known| known == target)
+    }
+    /// Whether a policy declares that other scripts trust the state bag key
+    /// `key` as server state.
+    pub fn is_sensitive_state_key(&self, key: &str) -> bool {
+        self.sensitive_state_keys.iter().any(|known| known == key)
     }
     /// The contract of a call that asks a client for a reply.
     pub fn client_reply(&self, target: &str) -> Option<&ClientReplySpec> {

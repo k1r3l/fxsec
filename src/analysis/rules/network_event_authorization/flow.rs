@@ -38,8 +38,8 @@ mod validation;
 use cooldowns::{cooldown_slot, elapsed_cooldown};
 use state::{Guards, ValueFact, join_branch_facts};
 use syntax::{
-    block_contains_return, block_may_yield, block_returns, call_or_method_arguments,
-    call_or_method_target, numeric_for_runs, static_field_path, static_number, static_truth,
+    block_may_yield, block_returns, call_or_method_arguments, call_or_method_target,
+    numeric_for_runs, policy_call_target, static_field_path, static_number, static_truth,
     variable_root_name, without_parentheses,
 };
 
@@ -138,6 +138,9 @@ struct FlowVisitor<'a> {
     /// Whether this visitor analyzes a handler itself, where a `return`
     /// ends the event, rather than a function it calls.
     is_root: bool,
+    /// Functions declared as locals of the code being analyzed, as `pay`
+    /// after `local function pay() ... end`, while the name holds them.
+    local_functions: HashMap<String, Rc<FunctionBody>>,
 }
 
 impl<'a> FlowVisitor<'a> {
@@ -196,6 +199,7 @@ impl<'a> FlowVisitor<'a> {
             closure_parameters: HashMap::new(),
             shared,
             is_root: true,
+            local_functions: HashMap::new(),
         }
     }
 
@@ -255,16 +259,30 @@ impl<'a> FlowVisitor<'a> {
     }
 
     /// Notes that the handler may yield at the end of `call`: `Wait`,
-    /// `Citizen.Await`, or a `.await` call such as `MySQL.query.await`.
+    /// `Citizen.Await`, a `.await` call such as `MySQL.query.await`, a call
+    /// a policy declares yielding, or a client reply the call returns,
+    /// which it must wait for.
     fn record_yield(&mut self, call: &FunctionCall) {
-        let Some(target) = call_or_method_target(call) else {
+        let Some(target) = call_or_method_target(call).or_else(|| policy_call_target(call)) else {
             return;
         };
-        if self.is_shadowed_root(&target)
-            || self.is_definitely_rebound_target(&target)
-            || !(matches!(target.as_str(), "Wait" | "Citizen.Wait" | "Citizen.Await")
-                || target.ends_with(".await"))
-        {
+        if self.is_shadowed_root(&target) || self.is_definitely_rebound_target(&target) {
+            return;
+        }
+        let canonical = self.canonical_target(target.clone());
+        let policy_target = policy_call_target(call)
+            .map(|target| self.canonical_target(target))
+            .unwrap_or_else(|| canonical.clone());
+        let yields = matches!(target.as_str(), "Wait" | "Citizen.Wait" | "Citizen.Await")
+            || target.ends_with(".await")
+            || [&canonical, &policy_target].into_iter().any(|target| {
+                self.policy.is_yielding_call(target)
+                    || self
+                        .policy
+                        .client_reply(target)
+                        .is_some_and(|reply| reply.callback.is_none())
+            });
+        if !yields {
             return;
         }
         let end = call.end_position().unwrap_or_default();
@@ -517,10 +535,13 @@ impl<'a> FlowVisitor<'a> {
     fn bind(&mut self, name: String, fact: ValueFact) {
         self.invalidate_purchase_name(&name);
         self.guards.state_entry_locals.remove(&name);
+        self.guards.state_bag_locals.remove(&name);
+        self.guards.number_locals.remove(&name);
+        self.local_functions.remove(&name);
         self.invalidate_player_views(&name);
         self.invalidate_count_local(&name);
         self.guards.distance_locals.remove(&name);
-        self.guards.owned_entities.remove(&name);
+        self.forget_entity_local(&name);
         self.invalidate_cooldown_path(&name);
         if !self
             .local_scopes
@@ -587,7 +608,10 @@ impl<'a> FlowVisitor<'a> {
                 Stmt::Assignment(assignment) => self.bind_assignment(assignment),
                 Stmt::FunctionDeclaration(function) => self.bind_function_declaration(function),
                 Stmt::LocalFunction(function) => {
-                    self.bind_local(function.name().token().to_string(), ValueFact::Unknown);
+                    let name = function.name().token().to_string();
+                    self.bind_local(name.clone(), ValueFact::Unknown);
+                    self.local_functions
+                        .insert(name, Rc::new(function.body().clone()));
                 }
                 Stmt::FunctionCall(call) => {
                     self.inspect_call_tree(call);
@@ -745,7 +769,13 @@ impl<'a> FlowVisitor<'a> {
                 self.record_player_view(&name, expression);
                 self.record_count_local(&name, expression);
                 self.record_distance_local(&name, expression);
+                self.record_entity_local(&name, expression);
                 self.record_state_entry_local(&name, expression);
+                self.record_state_bag_local(&name, expression);
+                if let Expression::Function(function) = without_parentheses(expression) {
+                    self.local_functions
+                        .insert(name.clone(), Rc::new(function.body().clone()));
+                }
             }
             if let Some(fields) = fields.get(index) {
                 self.bind_table_fields(&name, fields);
@@ -857,6 +887,8 @@ impl<'a> FlowVisitor<'a> {
                         self.record_player_view(&name, expression);
                         self.record_count_local(&name, expression);
                         self.record_distance_local(&name, expression);
+                        self.record_entity_local(&name, expression);
+                        self.record_state_bag_local(&name, expression);
                     }
                     if let Some(fields) = fields.get(index) {
                         self.bind_table_fields(&name, fields);
@@ -943,6 +975,21 @@ impl<'a> FlowVisitor<'a> {
                     self.inspect_closure(function.body(), fact, after_yield);
                 }
             }
+            // A local function passed by name to a call runs as the
+            // function the call receives, with the values and guards of the
+            // place it is passed.
+            Expression::Var(Var::Name(name)) => {
+                if let Some(Some((fact, deferred))) = self
+                    .closure_parameters
+                    .get(&expression_key(expression))
+                    .copied()
+                    && let Some(function) =
+                        self.local_functions.get(&name.token().to_string()).cloned()
+                {
+                    let after_yield = deferred || self.yielded_before(expression.start_position());
+                    self.inspect_closure(&function, fact, after_yield);
+                }
+            }
             _ => {}
         }
     }
@@ -980,6 +1027,7 @@ impl<'a> FlowVisitor<'a> {
             closure_parameters: HashMap::new(),
             shared: Rc::clone(&self.shared),
             is_root: false,
+            local_functions: self.local_functions.clone(),
         };
         child.guards.yielded_at = after_yield.then_some((0, 0));
         child.local_scopes.push(HashMap::new());
@@ -1052,7 +1100,7 @@ impl<'a> FlowVisitor<'a> {
         let arguments = call_or_method_arguments(call);
         if !arguments
             .iter()
-            .any(|argument| matches!(argument, Expression::Function(_)))
+            .any(|argument| self.is_passed_function(argument))
         {
             return;
         }
@@ -1073,6 +1121,12 @@ impl<'a> FlowVisitor<'a> {
             .and_then(|target| self.policy.client_reply(target))
             .and_then(|spec| spec.callback)
             .map(|position| position.index());
+        // A function a policy declares the call runs later, as a timer.
+        let declared_deferred = target
+            .as_deref()
+            .filter(|target| !self.is_shadowed_root(target) && !self.is_rebound_target(target))
+            .and_then(|target| self.policy.deferred_callback(target))
+            .map(|spec| spec.callback.index());
         // Functions these calls run later, after the handler returns.
         let deferred = reply_callback.is_some()
             || target.as_deref().is_some_and(|target| {
@@ -1089,18 +1143,32 @@ impl<'a> FlowVisitor<'a> {
                         && !target.ends_with(".await")))
             });
         for (index, argument) in arguments.iter().enumerate() {
-            if !matches!(argument, Expression::Function(_)) {
+            if !self.is_passed_function(argument) {
                 continue;
             }
             let fact = if registers {
                 None
             } else if reply_callback == Some(index) {
                 Some((ValueFact::ClientControlled, true))
+            } else if declared_deferred == Some(index) {
+                Some((ValueFact::Unknown, true))
             } else {
                 Some((ValueFact::Unknown, deferred))
             };
             self.closure_parameters
                 .insert(expression_key(argument), fact);
+        }
+    }
+
+    /// Whether a call argument is a function the flow can analyze where it
+    /// is passed: one written there, or a local function passed by name.
+    fn is_passed_function(&self, argument: &Expression) -> bool {
+        match argument {
+            Expression::Function(_) => true,
+            Expression::Var(Var::Name(name)) => {
+                self.local_functions.contains_key(&name.token().to_string())
+            }
+            _ => false,
         }
     }
 
@@ -1217,6 +1285,10 @@ impl<'a> FlowVisitor<'a> {
             self.inspect_sink(call);
             return;
         };
+        if let Some(function) = self.local_functions.get(&target).cloned() {
+            self.follow_helper(call, target, &function, None, arguments, false);
+            return;
+        }
         if self.is_shadowed_root(&target) {
             return;
         }
@@ -1310,7 +1382,7 @@ impl<'a> FlowVisitor<'a> {
         &mut self,
         call: &FunctionCall,
         target: String,
-        helper: &'a FunctionBody,
+        helper: &FunctionBody,
         global: Option<&'a GlobalFunction>,
         arguments: Vec<ValueFact>,
         local_event: bool,
@@ -1334,7 +1406,20 @@ impl<'a> FlowVisitor<'a> {
                 .facts
                 .insert(String::from("source"), ValueFact::ServerDerived);
         }
+        child.helper_returns = Some(Vec::new());
         child.analyze_block(helper.block());
+        // The caller continues after every return of the helper and after
+        // its end; an error raised inside it ends the event instead.
+        let mut exits = child
+            .helper_returns
+            .take()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|point| (point.facts, point.guards))
+            .collect::<Vec<_>>();
+        if !child.terminated {
+            exits.push((child.facts.clone(), child.guards.clone()));
+        }
         let helper_yielded = child.guards.yielded_at.is_some();
         self.rebound_table_paths = child.rebound_table_paths;
         let mut helper_rebounds = child.definitely_rebound_paths;
@@ -1370,18 +1455,20 @@ impl<'a> FlowVisitor<'a> {
             let end = call.end_position().unwrap_or_default();
             self.mark_yield((end.line(), end.character()));
         }
-        // A helper that cannot return early leaves the entry it cleared
-        // cleared for its caller.
-        if !child.terminated && !block_contains_return(helper.block()) {
-            self.guards.state_token = child.guards.state_token;
-            self.guards.state_consumed = child.guards.state_consumed;
-            self.guards.state_awaiting = child.guards.state_awaiting.clone();
-            let proved = [
-                child.guards.authorization,
-                child.guards.ace_privilege,
-                child.guards.distance,
-            ];
-            self.adopt_helper_validation(helper, &child.facts, proved, call);
+        // What holds at every exit of the helper holds for its caller: an
+        // entry it cleared on each path, guards it proved, and parameters it
+        // validated.
+        if let Some(guards) = exits
+            .iter()
+            .map(|(_, guards)| guards.clone())
+            .reduce(|left, right| left.join(&right))
+        {
+            let facts = join_branch_facts(&exits);
+            self.guards.state_token = guards.state_token.clone();
+            self.guards.state_consumed = guards.state_consumed.clone();
+            self.guards.state_awaiting = guards.state_awaiting.clone();
+            let proved = [guards.authorization, guards.ace_privilege, guards.distance];
+            self.adopt_helper_validation(helper, &facts, proved, call);
         }
         self.active_helpers.remove(&target);
     }
@@ -1483,6 +1570,25 @@ impl<'a> FlowVisitor<'a> {
         Some((&global.body, Some(global)))
     }
 
+    /// The name of the parameter at `index` of the function `call` runs,
+    /// when the flow can follow the call and the function never assigns
+    /// or redeclares that parameter.
+    fn callee_parameter(&self, call: &FunctionCall, index: usize) -> Option<String> {
+        let target = call_or_method_target(call)?;
+        let local_function = self.local_functions.get(&target).cloned();
+        let helper = match &local_function {
+            Some(function) => function.as_ref(),
+            None if self.is_shadowed_root(&target) => return None,
+            None => self.resolve_helper(&target, call)?.0,
+        };
+        let full_moon::ast::Parameter::Name(parameter) = helper.parameters().iter().nth(index)?
+        else {
+            return None;
+        };
+        let parameter = parameter.token().to_string();
+        (!syntax::block_binds_name(helper.block(), &parameter)).then_some(parameter)
+    }
+
     /// A visitor for the body of `helper` called by `call`, with its
     /// parameters bound to the facts of the call's arguments.
     fn helper_visitor(
@@ -1492,6 +1598,10 @@ impl<'a> FlowVisitor<'a> {
         argument_facts: Vec<ValueFact>,
         active_helpers: HashSet<String>,
     ) -> Self {
+        let is_local_function = self
+            .local_functions
+            .values()
+            .any(|function| std::ptr::eq(function.as_ref(), helper));
         let mut helper_rebounds = self
             .definitely_rebound_paths
             .iter()
@@ -1539,6 +1649,13 @@ impl<'a> FlowVisitor<'a> {
             closure_parameters: HashMap::new(),
             shared: Rc::clone(&self.shared),
             is_root: false,
+            // A local function sees the local functions declared before it;
+            // a function of a file sees none of the caller's.
+            local_functions: if global.is_none() && is_local_function {
+                self.local_functions.clone()
+            } else {
+                HashMap::new()
+            },
         };
         let mut argument_facts = argument_facts.into_iter();
         for parameter in helper.parameters() {
@@ -1577,13 +1694,17 @@ impl<'a> FlowVisitor<'a> {
             return None;
         };
         let target = call_or_method_target(call)?;
-        if self.is_shadowed_root(&target)
+        let local_function = self.local_functions.get(&target).cloned();
+        if (local_function.is_none() && self.is_shadowed_root(&target))
             || self.active_helpers.len() >= MAX_HELPER_DEPTH
             || self.active_helpers.contains(&target)
         {
             return None;
         }
-        let (helper, global) = self.resolve_helper(&target, call)?;
+        let (helper, global) = match &local_function {
+            Some(function) => (function.as_ref(), None),
+            None => self.resolve_helper(&target, call)?,
+        };
         // A function declared in a branch may not be the one called, so it
         // proves no guard.
         if global.is_some_and(|global| global.conditional || !global.alternatives.is_empty()) {

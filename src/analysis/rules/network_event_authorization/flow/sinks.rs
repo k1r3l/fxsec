@@ -597,6 +597,14 @@ impl FlowVisitor<'_> {
                         if self.guards.owned_entities.contains(&entity.token().to_string())
                 )
         });
+        // The server chose the kind of entity, but not which one.
+        let kind_checked = target.is_some_and(|target| {
+            matches!(
+                target,
+                Expression::Var(Var::Name(entity))
+                    if self.guards.kind_checked_entities.contains(&entity.token().to_string())
+            )
+        });
         let client_value = native
             .values
             .iter()
@@ -641,7 +649,16 @@ impl FlowVisitor<'_> {
         if client_value {
             self.report_asset(call, severity, "client-value-to-sink", &value_detail);
         }
-        if client_target {
+        if client_target && kind_checked && target_category == "client-entity" {
+            self.report_asset(
+                call,
+                Severity::Low,
+                target_category,
+                &format!(
+                    "A client-chosen entity reaches `{name}`. A check limits its type or model, but not that the client owns it or stands by it; review whether any entity of that kind may be changed."
+                ),
+            );
+        } else if client_target {
             self.report_asset(call, severity, target_category, &target_detail);
         }
         if native.effect == NativeEffect::Weapon

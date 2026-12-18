@@ -9,10 +9,10 @@ use full_moon::ast::{Expression, Field, FunctionCall};
 use crate::analysis::{Severity, lua::constant_string};
 use crate::policy::{SqlQuerySpec, SqlTransactionSpec};
 
-use super::{FlowVisitor, syntax::without_parentheses};
+use super::{FlowVisitor, ValueFact, syntax::without_parentheses};
 
 /// Where a column's value comes from in the bound parameters.
-#[derive(Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 enum Placeholder {
     /// The zero-based `?` among all positional placeholders.
     Positional(usize),
@@ -20,12 +20,16 @@ enum Placeholder {
     Named(String),
 }
 
-/// The table a statement writes and, for each column, the placeholder that
-/// supplies its value.
-#[derive(Debug, PartialEq)]
+/// The table a statement writes; for each column, the placeholders its new
+/// value is built from; every column it assigns; and the `column = ?`
+/// filters of its `WHERE` clause, with whether they are joined by `OR`.
+#[derive(Debug, Default, PartialEq)]
 struct SqlWrite {
     table: String,
-    columns: Vec<(String, Placeholder)>,
+    columns: Vec<(String, Vec<Placeholder>)>,
+    assigned: Vec<String>,
+    filters: Vec<(String, Placeholder)>,
+    any_filter: bool,
 }
 
 impl FlowVisitor<'_> {
@@ -161,18 +165,22 @@ impl FlowVisitor<'_> {
                 _ => {}
             }
         }
-        for (column, placeholder) in &write.columns {
+        let value_of = |placeholder: &Placeholder| match placeholder {
+            Placeholder::Positional(index) => positional.get(*index).copied(),
+            Placeholder::Named(name) => named
+                .iter()
+                .find(|(key, _)| key.trim_start_matches(['@', ':']) == name)
+                .map(|(_, value)| *value),
+        };
+        for (column, placeholders) in &write.columns {
             if !self.policy.is_sensitive_column(&write.table, column) {
                 continue;
             }
-            let value = match placeholder {
-                Placeholder::Positional(index) => positional.get(*index).copied(),
-                Placeholder::Named(name) => named
-                    .iter()
-                    .find(|(key, _)| key.trim_start_matches(['@', ':']) == name)
-                    .map(|(_, value)| *value),
-            };
-            if value.is_some_and(|value| self.fact(value).is_client_controlled()) {
+            if placeholders
+                .iter()
+                .filter_map(value_of)
+                .any(|value| self.fact(value).is_client_controlled())
+            {
                 self.report_asset(
                     call,
                     Severity::High,
@@ -184,12 +192,46 @@ impl FlowVisitor<'_> {
                 );
             }
         }
+        // The row: a statement that changes a sensitive column of the row a
+        // client names, by a column a policy declares names its owner, may
+        // change another player's state. A filter that also matches the
+        // triggering player's own identity keeps the row theirs.
+        if !write
+            .assigned
+            .iter()
+            .any(|column| self.policy.is_sensitive_column(&write.table, column))
+        {
+            return;
+        }
+        let owner_values = write
+            .filters
+            .iter()
+            .filter(|(column, _)| self.policy.is_owner_column(&write.table, column))
+            .filter_map(|(_, placeholder)| value_of(placeholder))
+            .map(|value| self.fact(value))
+            .collect::<Vec<_>>();
+        let scoped = !write.any_filter
+            && owner_values
+                .iter()
+                .any(|fact| matches!(fact, ValueFact::TrustedSource | ValueFact::ServerPlayer));
+        if !scoped && owner_values.iter().any(|fact| fact.is_client_controlled()) {
+            self.report_asset(
+                call,
+                Severity::High,
+                "client-identity",
+                &format!(
+                    "The client chooses which player's row of `{}` the statement changes, through a column that names the row's owner.",
+                    write.table
+                ),
+            );
+        }
     }
 }
 
-/// Reads `UPDATE table SET column = ?, ...` or `INSERT INTO table (columns)
-/// VALUES (...)`. A column whose value holds one placeholder, as in
-/// `money = money + ?`, takes that placeholder; other columns are skipped.
+/// Reads `UPDATE table SET column = ?, ... [WHERE ...]` or `INSERT INTO
+/// table (columns) VALUES (...)`. A column takes every placeholder of its
+/// value, as in `money = money + ?` or `money = JSON_SET(money, '$.cash',
+/// ?, '$.bank', ?)`.
 fn parse_sql_write(text: &str) -> Option<SqlWrite> {
     let text = text.replace('`', "");
     let lower = text.to_ascii_lowercase();
@@ -197,25 +239,53 @@ fn parse_sql_write(text: &str) -> Option<SqlWrite> {
     match words.as_slice() {
         ["update", table, "set", ..] => {
             let set_start = lower.find(" set ")? + " set ".len();
-            let set_end = find_keyword(&lower, set_start, " where ").unwrap_or(lower.len());
-            let positional_before = count_positional(&text[..set_start]);
-            let mut columns = Vec::new();
+            let where_at = find_keyword(&lower, set_start, " where ");
+            let set_end = where_at.unwrap_or(lower.len());
+            let mut write = SqlWrite {
+                table: table.trim_end_matches(',').to_owned(),
+                ..SqlWrite::default()
+            };
             let mut offset = set_start;
             for assignment in split_top_level(&text[set_start..set_end]) {
-                let placeholders_before =
-                    positional_before + count_positional(&text[set_start..offset]);
+                let before = count_positional(&text[..offset]);
                 offset += assignment.len() + 1;
                 let Some((column, value)) = assignment.split_once('=') else {
                     continue;
                 };
-                if let Some(placeholder) = single_placeholder(value, placeholders_before) {
-                    columns.push((column.trim().to_owned(), placeholder));
+                let column = unqualified(column);
+                write.assigned.push(column.clone());
+                let placeholders = placeholders(value, before);
+                if !placeholders.is_empty() {
+                    write.columns.push((column, placeholders));
                 }
             }
-            Some(SqlWrite {
-                table: table.trim_end_matches(',').to_owned(),
-                columns,
-            })
+            if let Some(where_at) = where_at {
+                let start = where_at + " where ".len();
+                let end = [" order by ", " limit "]
+                    .iter()
+                    .filter_map(|keyword| find_keyword(&lower, start, keyword))
+                    .min()
+                    .unwrap_or(lower.len());
+                let (conditions, any) = split_conditions(&text[start..end]);
+                write.any_filter = any;
+                let mut offset = start;
+                for condition in conditions {
+                    let before = count_positional(&text[..offset]);
+                    offset += condition.len();
+                    let Some((column, value)) = condition.split_once('=') else {
+                        continue;
+                    };
+                    if column.ends_with(['<', '>', '!']) {
+                        continue;
+                    }
+                    if let [placeholder] = placeholders(value, before).as_slice() {
+                        write
+                            .filters
+                            .push((unqualified(column), placeholder.clone()));
+                    }
+                }
+            }
+            Some(write)
         }
         ["insert" | "replace", "into", table, ..] => {
             let table = table.split('(').next().filter(|table| !table.is_empty())?;
@@ -229,21 +299,73 @@ fn parse_sql_write(text: &str) -> Option<SqlWrite> {
             if names.len() != values.len() {
                 return None;
             }
-            let mut columns = Vec::new();
-            let mut placeholders = count_positional(&text[..values_open]);
-            for (name, value) in names.iter().zip(values.iter()) {
-                if let Some(placeholder) = single_placeholder(value, placeholders) {
-                    columns.push((name.trim().to_owned(), placeholder));
-                }
-                placeholders += count_positional(value);
-            }
-            Some(SqlWrite {
+            let mut write = SqlWrite {
                 table: table.to_owned(),
-                columns,
-            })
+                ..SqlWrite::default()
+            };
+            let mut before = count_positional(&text[..values_open]);
+            for (name, value) in names.iter().zip(values.iter()) {
+                let placeholders = placeholders(value, before);
+                if !placeholders.is_empty() {
+                    write.columns.push((name.trim().to_owned(), placeholders));
+                }
+                write.assigned.push(name.trim().to_owned());
+                before += count_positional(value);
+            }
+            Some(write)
         }
         _ => None,
     }
+}
+
+/// A column name without its table, as `citizenid` for `p.citizenid`.
+fn unqualified(column: &str) -> String {
+    let column = column.trim();
+    column
+        .rsplit_once('.')
+        .map_or(column, |(_, name)| name)
+        .to_owned()
+}
+
+/// Splits a `WHERE` clause on `AND` and `OR` outside parentheses and
+/// quotes, keeping the separators with the part before them so the parts
+/// add up to the clause, and tells whether any `OR` or parenthesis makes a
+/// filter optional.
+fn split_conditions(text: &str) -> (Vec<&str>, bool) {
+    let lower = text.to_ascii_lowercase();
+    let mut parts = Vec::new();
+    let (mut depth, mut quote, mut start) = (0usize, None, 0);
+    let mut optional = false;
+    let bytes = lower.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let character = bytes[index] as char;
+        match (quote, character) {
+            (Some(open), _) if character == open => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(character),
+            (None, '(') => {
+                depth += 1;
+                optional = true;
+            }
+            (None, ')') => depth = depth.saturating_sub(1),
+            (None, ' ') if depth == 0 => {
+                for (keyword, is_or) in [(" and ", false), (" or ", true)] {
+                    if lower[index..].starts_with(keyword) {
+                        optional |= is_or;
+                        parts.push(&text[start..index + keyword.len()]);
+                        start = index + keyword.len();
+                        index += keyword.len() - 1;
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    parts.push(&text[start..]);
+    (parts, optional)
 }
 
 fn find_keyword(lower: &str, from: usize, keyword: &str) -> Option<usize> {
@@ -288,21 +410,18 @@ fn count_positional(text: &str) -> usize {
     count
 }
 
-/// The one placeholder in a value expression, numbering `?` from `before`.
-fn single_placeholder(value: &str, before: usize) -> Option<Placeholder> {
-    let positional = count_positional(value);
+/// The placeholders of a value expression, numbering `?` from `before`.
+fn placeholders(value: &str, before: usize) -> Vec<Placeholder> {
     let named = value
         .split(|character: char| {
             !(character.is_ascii_alphanumeric() || matches!(character, '_' | '@' | ':'))
         })
         .filter(|token| token.len() > 1 && (token.starts_with('@') || token.starts_with(':')))
-        .map(|token| token[1..].to_owned())
-        .collect::<Vec<_>>();
-    match (positional, named.as_slice()) {
-        (1, []) => Some(Placeholder::Positional(before)),
-        (0, [name]) => Some(Placeholder::Named(name.clone())),
-        _ => None,
-    }
+        .map(|token| Placeholder::Named(token[1..].to_owned()));
+    (before..before + count_positional(value))
+        .map(Placeholder::Positional)
+        .chain(named)
+        .collect()
 }
 
 #[cfg(test)]
@@ -319,8 +438,8 @@ mod tests {
         assert_eq!(
             write.columns,
             [
-                ("money".to_owned(), Placeholder::Positional(0)),
-                ("charinfo".to_owned(), Placeholder::Positional(1)),
+                ("money".to_owned(), vec![Placeholder::Positional(0)]),
+                ("charinfo".to_owned(), vec![Placeholder::Positional(1)]),
             ]
         );
     }
@@ -335,7 +454,7 @@ mod tests {
             write.columns,
             [(
                 "accounts".to_owned(),
-                Placeholder::Named("amount".to_owned())
+                vec![Placeholder::Named("amount".to_owned())]
             )]
         );
     }
@@ -350,9 +469,9 @@ mod tests {
         assert_eq!(
             write.columns,
             [
-                ("citizenid".to_owned(), Placeholder::Positional(0)),
-                ("group".to_owned(), Placeholder::Positional(1)),
-                ("grade".to_owned(), Placeholder::Positional(2)),
+                ("citizenid".to_owned(), vec![Placeholder::Positional(0)]),
+                ("group".to_owned(), vec![Placeholder::Positional(1)]),
+                ("grade".to_owned(), vec![Placeholder::Positional(2)]),
             ]
         );
     }
@@ -363,5 +482,48 @@ mod tests {
         assert!(parse_sql_write("DELETE FROM players WHERE citizenid = ?").is_none());
         let mismatched = parse_sql_write("INSERT INTO players (money, job) VALUES (?)");
         assert!(mismatched.is_none());
+    }
+
+    #[test]
+    fn a_column_takes_every_placeholder_of_its_value() {
+        let write = parse_sql_write(
+            "UPDATE players SET money = JSON_SET(money, '$.cash', ?, '$.bank', ?) WHERE citizenid = ?",
+        )
+        .unwrap();
+        assert_eq!(
+            write.columns,
+            [(
+                "money".to_owned(),
+                vec![Placeholder::Positional(0), Placeholder::Positional(1)]
+            )]
+        );
+        assert_eq!(
+            write.filters,
+            [("citizenid".to_owned(), Placeholder::Positional(2))]
+        );
+        assert!(!write.any_filter);
+    }
+
+    #[test]
+    fn reads_where_filters_and_literal_assignments() {
+        let write = parse_sql_write(
+            "UPDATE players p SET money = '{}' WHERE p.citizenid = @cid AND grade >= ? OR license = ? LIMIT 1",
+        );
+        // `players p` is not `UPDATE table SET`; a statement FXSEC cannot
+        // read is left alone.
+        assert!(write.is_none());
+        let write = parse_sql_write(
+            "update players set money = '{}', job = ? where license = ? and citizenid = @cid or id = 1 limit 1",
+        )
+        .unwrap();
+        assert_eq!(write.assigned, ["money", "job"]);
+        assert_eq!(
+            write.filters,
+            [
+                ("license".to_owned(), Placeholder::Positional(1)),
+                ("citizenid".to_owned(), Placeholder::Named("cid".to_owned())),
+            ]
+        );
+        assert!(write.any_filter);
     }
 }

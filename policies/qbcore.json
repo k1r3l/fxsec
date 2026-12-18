@@ -11,7 +11,7 @@
         { "target": "QBCore.Functions.TriggerClientCallback", "callback": 3 }
       ],
       "sensitive_columns": [
-        { "table": "players", "columns": ["money", "job", "gang", "metadata", "inventory"] }
+        { "table": "players", "columns": ["money", "job", "gang", "metadata", "inventory"], "owner_columns": ["citizenid", "license"] }
       ],
       "callbacks": [
         { "target": "QBCore.Functions.CreateCallback", "signature": "source_reply_payload" }

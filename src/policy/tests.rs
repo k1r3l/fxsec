@@ -478,3 +478,42 @@ fn validates_sql_transaction_contracts() {
         assert!(Policy::parse(invalid).is_err(), "{invalid}");
     }
 }
+
+#[test]
+fn validates_deferred_callbacks_yielding_calls_and_state_keys() {
+    let accepted = Policy::parse(r#"{"version":2,"frameworks":[{"id":"mi_core","deferred_callbacks":[{"target":"MyCore.Later","callback":2}],"yielding_calls":["MyCore.WaitReady","exports.my-core.waitReady"],"sensitive_state_keys":["isAdmin","job:grade"]}]}"#).unwrap();
+    assert_eq!(
+        accepted
+            .deferred_callback("MyCore.Later")
+            .map(|spec| spec.callback.index()),
+        Some(1)
+    );
+    assert!(accepted.is_yielding_call("MyCore.WaitReady"));
+    assert!(accepted.is_sensitive_state_key("job:grade"));
+    assert!(!accepted.is_sensitive_state_key("isadmin"));
+    for json in [
+        r#"{"version":2,"frameworks":[{"id":"mi_core","deferred_callbacks":[{"target":"MyCore.Later","callback":0}]}]}"#,
+        r#"{"version":2,"frameworks":[{"id":"mi_core","deferred_callbacks":[{"target":"My Core.Later","callback":1}]}]}"#,
+        r#"{"version":2,"frameworks":[{"id":"mi_core","deferred_callbacks":[{"target":"MyCore.Later"}]}]}"#,
+        r#"{"version":2,"frameworks":[{"id":"mi_core","yielding_calls":["MyCore..Wait"]}]}"#,
+        r#"{"version":2,"frameworks":[{"id":"mi_core","sensitive_state_keys":[""]}]}"#,
+        r#"{"version":2,"frameworks":[{"id":"mi_core","sensitive_state_keys":["is admin"]}]}"#,
+        // A deferred callback is a role of its own.
+        r#"{"version":2,"frameworks":[{"id":"mi_core","deferred_callbacks":[{"target":"MyCore.Pay","callback":2}],"sinks":[{"target":"MyCore.Pay","kind":"money_add","arguments":{"recipient":1,"amount":2}}]}]}"#,
+    ] {
+        assert!(Policy::parse(json).is_err(), "accepted {json}");
+    }
+}
+
+#[test]
+fn validates_owner_columns_of_sensitive_tables() {
+    let policy = Policy::parse(r#"{"version":2,"frameworks":[{"id":"mi_core","sensitive_columns":[{"table":"characters","columns":["cash"],"owner_columns":["owner_id"]}]}]}"#).unwrap();
+    assert!(policy.is_owner_column("Characters", "OWNER_ID"));
+    assert!(!policy.is_owner_column("characters", "cash"));
+    for json in [
+        r#"{"version":2,"frameworks":[{"id":"mi_core","sensitive_columns":[{"table":"characters","columns":["cash"],"owner_columns":["owner id"]}]}]}"#,
+        r#"{"version":2,"frameworks":[{"id":"mi_core","sensitive_columns":[{"table":"characters","columns":["cash"],"owner_columns":["owner","OWNER"]}]}]}"#,
+    ] {
+        assert!(Policy::parse(json).is_err(), "accepted {json}");
+    }
+}
