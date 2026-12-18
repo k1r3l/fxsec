@@ -21,19 +21,38 @@ impl FlowVisitor<'_> {
         condition: &Expression,
         after_return: bool,
     ) -> Option<String> {
+        // `cd[src] <= now` in any spelling, for a table of end times.
+        let expiry_atom = |atom: &Expression, truth: bool, table: &str, check: bool| {
+            let Expression::BinaryOperator { lhs, binop, rhs } = atom else {
+                return false;
+            };
+            let left = self.source_indexed_table(lhs).as_deref() == Some(table);
+            let right = self.source_indexed_table(rhs).as_deref() == Some(table);
+            let left_timer = self.is_timer_value(lhs);
+            let right_timer = self.is_timer_value(rhs);
+            ((left && right_timer && !right && !left_timer)
+                || (right && left_timer && !left && !right_timer))
+                && (!check || comparison_proves_not_greater(binop, truth, left))
+        };
         if let Some(table) = self.source_indexed_table(condition)
-            && condition_proves(condition, !after_return, &|atom, truth| {
-                let Expression::BinaryOperator { lhs, binop, rhs } = atom else {
-                    return false;
-                };
-                let left = self.source_indexed_table(lhs).as_deref() == Some(table.as_str());
-                let right = self.source_indexed_table(rhs).as_deref() == Some(table.as_str());
-                let left_timer = self.is_timer_value(lhs);
-                let right_timer = self.is_timer_value(rhs);
-                ((left && right_timer && !right && !left_timer)
-                    || (right && left_timer && !left && !right_timer))
-                    && comparison_proves_not_greater(binop, truth, left)
-            })
+            && {
+                // An unset entry is a cooldown that was never armed, as in
+                // `if cd[src] and cd[src] > now then return end`, once the
+                // condition shows the table holds end times.
+                let compares = std::cell::Cell::new(false);
+                condition_proves(condition, true, &|atom, _| {
+                    compares.set(compares.get() || expiry_atom(atom, true, &table, false));
+                    false
+                });
+                let compares = compares.get();
+                condition_proves(condition, !after_return, &|atom, truth| {
+                    (compares
+                        && !truth
+                        && matches!(without_parentheses(atom), Expression::Var(Var::Expression(variable))
+                            if self.source_indexed_slot(variable).as_deref() == Some(table.as_str())))
+                        || expiry_atom(atom, truth, &table, true)
+                })
+            }
         {
             return Some(table);
         }
@@ -202,11 +221,11 @@ impl FlowVisitor<'_> {
         }
     }
 
-    /// The cooldown a same-file helper checks, as in
-    /// `if onCooldown(src) then return end` with a helper that returns
-    /// `lastUse[src] and os.time() - lastUse[src] < 60`. A helper of another
-    /// file is not accepted, because a table name there may name a
-    /// different table.
+    /// The cooldown a helper checks, as in `if onCooldown(src) then return
+    /// end` with a helper that returns `lastUse[src] and os.time() -
+    /// lastUse[src] < 60`. A helper of another file is accepted only for a
+    /// table that is global in both files, because a table name local to
+    /// either file names a table the other cannot reach.
     fn helper_cooldown_table(&self, condition: &Expression, truth: bool) -> Option<String> {
         let (call, truth) = match without_parentheses(condition) {
             Expression::UnaryOperator {
@@ -219,12 +238,17 @@ impl FlowVisitor<'_> {
             return None;
         }
         self.helper_call_find(call, truth, &|helper, returned| {
-            if helper.path != self.path {
-                return None;
-            }
-            returned
+            let table = returned
                 .and_then(|returned| helper.condition_cooldown_table(returned, !truth))
-                .or_else(|| helper.guards.cooldown_table.clone())
+                .or_else(|| helper.guards.cooldown_table.clone())?;
+            if helper.path != self.path && !table.starts_with("policy:") {
+                let slot = cooldown_slot(&table);
+                let root = slot.split('.').next().unwrap_or(slot);
+                if helper.local_names.contains(root) || self.local_names.contains(root) {
+                    return None;
+                }
+            }
+            Some(table)
         })
     }
 

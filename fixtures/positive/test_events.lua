@@ -2252,6 +2252,32 @@ do
   end)
 end
 
+-- @case id=E4.58 class=4 expect=clean rule=unguarded-reward
+-- An end-time cooldown that also passes a player who never had one.
+do
+  local cd = {}
+  RegisterNetEvent('sast:E4.58:delivery', function()
+    local src = source
+    if cd[src] and cd[src] > os.time() then return end
+    cd[src] = os.time() + 600
+    if #(GetEntityCoords(GetPlayerPed(src)) - Config.zone) > 5 then return end
+    exports.qbx_core:AddMoney(src, 'cash', Config.reward, 'delivery')
+  end)
+end
+
+-- @case id=E4.59 class=4 expect=detect rule=unguarded-reward severity=MEDIUM
+-- The comparison is backwards: it stops players whose cooldown ended.
+do
+  local cd = {}
+  RegisterNetEvent('sast:E4.59:delivery', function()
+    local src = source
+    if cd[src] and cd[src] < os.time() then return end
+    cd[src] = os.time() + 600
+    if #(GetEntityCoords(GetPlayerPed(src)) - Config.zone) > 5 then return end
+    exports.qbx_core:AddMoney(src, 'cash', Config.reward, 'delivery')
+  end)
+end
+
 -- Class 5: other sinks
 
 -- @case id=E5.01 class=5 expect=detect rule=sqli severity=CRITICAL

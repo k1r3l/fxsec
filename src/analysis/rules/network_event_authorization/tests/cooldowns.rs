@@ -628,3 +628,49 @@ fn client_supplied_cooldown_table_does_not_protect_a_reward() {
     assert_eq!(findings.len(), 1);
     assert!(findings[0].message.contains("[guard-on-client-data]"));
 }
+
+const PAID_JOB: &str = "RegisterNetEvent('job:pay', function()
+    local src = source
+    if onCooldown(src) then return end
+    Cooldowns[src] = os.time() + 600
+    if #(GetEntityCoords(GetPlayerPed(src)) - Config.jobStart) > 5 then return end
+    exports.qbx_core:AddMoney(src, 'cash', Config.jobReward)
+end)";
+
+#[test]
+fn a_cooldown_helper_of_another_file_guards_a_global_table() {
+    let findings = super::findings_for_server_files(&[
+        (
+            "server/utils.lua",
+            "Cooldowns = {}\nfunction onCooldown(src)\n    return Cooldowns[src] and Cooldowns[src] > os.time()\nend",
+        ),
+        ("server/events.lua", PAID_JOB),
+    ]);
+
+    assert!(
+        !findings
+            .iter()
+            .any(|finding| finding.message.contains("[unguarded-reward]")),
+        "{findings:#?}"
+    );
+}
+
+#[test]
+fn a_cooldown_helper_of_another_file_does_not_guard_its_private_table() {
+    // `Cooldowns` in utils.lua is that file's local; the handler writes a
+    // global of the same name, which the helper never reads.
+    let findings = super::findings_for_server_files(&[
+        (
+            "server/utils.lua",
+            "local Cooldowns = {}\nfunction onCooldown(src)\n    return Cooldowns[src] and Cooldowns[src] > os.time()\nend",
+        ),
+        ("server/events.lua", PAID_JOB),
+    ]);
+
+    assert!(
+        findings
+            .iter()
+            .any(|finding| finding.message.contains("[unguarded-reward]")),
+        "{findings:#?}"
+    );
+}
