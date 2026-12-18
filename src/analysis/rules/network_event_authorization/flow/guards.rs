@@ -7,9 +7,9 @@ use full_moon::ast::{BinOp, Expression, Index, Suffix, UnOp, Var};
 use super::{
     FlowVisitor, ValueFact,
     syntax::{
-        bound_rejection, call_or_method_arguments, call_or_method_target, collect_or_terms,
-        comparison_proves_not_greater, condition_proves, is_type_rejection, static_field_path,
-        static_number, variable_root_name, without_parentheses,
+        call_or_method_arguments, call_or_method_target, comparison_proves_not_greater,
+        condition_proves, static_field_path, static_number, variable_root_name,
+        without_parentheses,
     },
 };
 
@@ -361,33 +361,6 @@ impl FlowVisitor<'_> {
             }
             Expression::Var(Var::Name(_)) => self.fact(expression) == ValueFact::ServerCoordinates,
             _ => false,
-        }
-    }
-
-    pub(super) fn mark_bounded_client_values(&mut self, condition: &Expression) {
-        let mut terms = Vec::new();
-        collect_or_terms(condition, &mut terms);
-        let bounded = self
-            .facts
-            .iter()
-            .filter(|(name, fact)| {
-                if **fact != ValueFact::ClientControlled
-                    || !terms.iter().any(|term| is_type_rejection(term, name))
-                {
-                    return false;
-                }
-                let lower = terms
-                    .iter()
-                    .find_map(|term| bound_rejection(term, name, true));
-                let upper = terms
-                    .iter()
-                    .find_map(|term| bound_rejection(term, name, false));
-                matches!((lower, upper), (Some(lower), Some(upper)) if lower < upper)
-            })
-            .map(|(name, _)| name.clone())
-            .collect::<Vec<_>>();
-        for name in bounded {
-            self.bind(name, ValueFact::Bounded);
         }
     }
 

@@ -74,7 +74,8 @@ MySQL = {
   Async = { execute = noop }
 }
 lib = {
-  callback = setmetatable({ register = function(name, fn) end, await = noop }, { __call = noop })
+  callback = setmetatable({ register = function(name, fn) end, await = noop }, { __call = noop }),
+  math = { clamp = function(value, lower, upper) return math.max(lower, math.min(upper, value)) end }
 }
 function SetTimeout(ms, fn) end
 function GetConvar(name, default) return default end
@@ -650,6 +651,112 @@ do
   RegisterCommand('sastsetjob', function(source, args)
     MySQL.update('UPDATE players SET job = ? WHERE citizenid = ?', { args[2], args[1] })
   end, true)
+end
+
+-- @case id=E1.56 class=1 expect=ambiguous rule=client-value-to-sink max=MEDIUM
+-- `assert` stops the handler unless the amount is a number in range.
+do
+  local cooldowns = {}
+  RegisterNetEvent('sast:E1.56:pay', function(amount)
+    local src = source
+    assert(type(amount) == 'number' and amount >= 1 and amount <= 100, 'bad amount')
+    if (cooldowns[src] or 0) > GetGameTimer() then return end
+    cooldowns[src] = GetGameTimer() + 10000
+    exports.qbx_core:AddMoney(src, 'cash', amount, 'pay')
+  end)
+end
+
+-- @case id=E1.57 class=1 expect=ambiguous rule=client-value-to-sink max=MEDIUM
+-- A branch that raises an error rejects like one that returns.
+do
+  local cooldowns = {}
+  RegisterNetEvent('sast:E1.57:pay', function(amount)
+    local src = source
+    if type(amount) ~= 'number' or amount < 1 or amount > 100 then error('bad amount') end
+    if (cooldowns[src] or 0) > GetGameTimer() then return end
+    cooldowns[src] = GetGameTimer() + 10000
+    exports.qbx_core:AddMoney(src, 'cash', amount, 'pay')
+  end)
+end
+
+-- @case id=E1.58 class=1 expect=ambiguous rule=client-value-to-sink max=MEDIUM
+-- The range check written as a negated conjunction.
+do
+  local cooldowns = {}
+  RegisterNetEvent('sast:E1.58:pay', function(amount)
+    local src = source
+    if not (type(amount) == 'number' and amount >= 1 and amount <= 100) then return end
+    if (cooldowns[src] or 0) > GetGameTimer() then return end
+    cooldowns[src] = GetGameTimer() + 10000
+    exports.qbx_core:AddMoney(src, 'cash', amount, 'pay')
+  end)
+end
+
+-- @case id=E1.59 class=1 expect=ambiguous rule=client-value-to-sink max=MEDIUM
+-- ox_lib's clamp keeps the amount within static bounds.
+do
+  local cooldowns = {}
+  RegisterNetEvent('sast:E1.59:pay', function(amount)
+    local src = source
+    local value = lib.math.clamp(amount, 1, 100)
+    if (cooldowns[src] or 0) > GetGameTimer() then return end
+    cooldowns[src] = GetGameTimer() + 10000
+    exports.qbx_core:AddMoney(src, 'cash', value, 'pay')
+  end)
+end
+
+-- @case id=E1.60 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- An assertion of the type alone leaves the amount unbounded.
+do
+  local cooldowns = {}
+  RegisterNetEvent('sast:E1.60:pay', function(amount)
+    local src = source
+    assert(type(amount) == 'number', 'bad amount')
+    if (cooldowns[src] or 0) > GetGameTimer() then return end
+    cooldowns[src] = GetGameTimer() + 10000
+    exports.qbx_core:AddMoney(src, 'cash', amount, 'pay')
+  end)
+end
+
+-- @case id=E1.61 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- A local named assert is not the standard one and may not stop anything.
+do
+  local cooldowns = {}
+  local function assert(value) return value end
+  RegisterNetEvent('sast:E1.61:pay', function(amount)
+    local src = source
+    assert(type(amount) == 'number' and amount >= 1 and amount <= 100)
+    if (cooldowns[src] or 0) > GetGameTimer() then return end
+    cooldowns[src] = GetGameTimer() + 10000
+    exports.qbx_core:AddMoney(src, 'cash', amount, 'pay')
+  end)
+end
+
+-- @case id=E1.62 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- Only an upper bound raises an error, so a negative amount passes.
+do
+  local cooldowns = {}
+  RegisterNetEvent('sast:E1.62:pay', function(amount)
+    local src = source
+    if type(amount) ~= 'number' or amount > 100 then error('too much') end
+    if (cooldowns[src] or 0) > GetGameTimer() then return end
+    cooldowns[src] = GetGameTimer() + 10000
+    exports.qbx_core:AddMoney(src, 'cash', amount, 'pay')
+  end)
+end
+
+-- @case id=E1.63 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- A clamp whose upper bound the client also chooses does not bound the
+-- amount.
+do
+  local cooldowns = {}
+  RegisterNetEvent('sast:E1.63:pay', function(amount, limit)
+    local src = source
+    local value = lib.math.clamp(amount, 1, limit)
+    if (cooldowns[src] or 0) > GetGameTimer() then return end
+    cooldowns[src] = GetGameTimer() + 10000
+    exports.qbx_core:AddMoney(src, 'cash', value, 'pay')
+  end)
 end
 
 -- Class 2: client-controlled identity
@@ -1830,6 +1937,15 @@ do
     if not ActiveJobs[src] then return end
     if math.random(1, 2) == 1 then ActiveJobs[src] = nil end
     exports.qbx_core:AddMoney(src, 'cash', Config.jobReward)
+  end)
+end
+
+-- @case id=E4.46 class=4 expect=clean rule=unguarded-reward
+-- An asserted ACE check protects the reward like an early return does.
+do
+  RegisterNetEvent('sast:E4.46:adminBonus', function()
+    assert(IsPlayerAceAllowed(source, 'fxsec.bonus'), 'not allowed')
+    exports.qbx_core:AddMoney(source, 'cash', 500)
   end)
 end
 

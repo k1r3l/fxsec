@@ -47,6 +47,40 @@ pub struct ClientReplySpec {
     pub callback: Option<ArgPosition>,
 }
 
+/// A function that returns its `value` argument limited to the range
+/// between `lower` and `upper`, in either order, as ox_lib's
+/// `lib.math.clamp(value, lower, upper)` does.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ClampSpec {
+    pub target: String,
+    pub arguments: ClampArguments,
+}
+
+/// One-based positions of a clamp's value and bounds.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ClampArguments {
+    value: ArgPosition,
+    lower: ArgPosition,
+    upper: ArgPosition,
+}
+
+impl ClampArguments {
+    /// Zero-based index of the clamped value.
+    pub fn value(&self) -> usize {
+        self.value.index()
+    }
+    /// Zero-based index of the lower bound.
+    pub fn lower(&self) -> usize {
+        self.lower.index()
+    }
+    /// Zero-based index of the upper bound.
+    pub fn upper(&self) -> usize {
+        self.upper.index()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum CallbackSignature {
@@ -557,6 +591,31 @@ pub(super) fn insert_contract<T: Contract>(known: &mut Vec<T>, contract: T) -> R
             known.push(contract);
             Ok(())
         }
+    }
+}
+
+impl Contract for ClampSpec {
+    const KIND: &'static str = "clamp";
+    fn key(&self) -> &str {
+        &self.target
+    }
+    fn validate(&self) -> Result<()> {
+        let ClampArguments {
+            value,
+            lower,
+            upper,
+        } = self.arguments;
+        if !valid_target(&self.target)
+            || ![value, lower, upper]
+                .iter()
+                .all(|position| position.is_supported())
+            || value == lower
+            || value == upper
+            || lower == upper
+        {
+            bail!("invalid clamp contract `{}`", self.target);
+        }
+        Ok(())
     }
 }
 

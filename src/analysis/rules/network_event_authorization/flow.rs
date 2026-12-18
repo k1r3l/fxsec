@@ -34,6 +34,7 @@ mod sql_writes;
 mod state;
 mod state_bags;
 mod syntax;
+mod validation;
 use cooldowns::{cooldown_slot, elapsed_cooldown};
 use state::{Guards, ValueFact, join_branch_facts};
 use syntax::{
@@ -427,6 +428,7 @@ impl<'a> FlowVisitor<'a> {
             {
                 fact
             }
+            Some(target) if let Some(fact) = self.clamp_result(target, &arguments) => fact,
             _ => {
                 // A call the flow does not model may return a value derived
                 // from its arguments, so client data passed to it stays
@@ -574,6 +576,7 @@ impl<'a> FlowVisitor<'a> {
                 Stmt::FunctionCall(call) => {
                     self.inspect_call_tree(call);
                     self.observe_cooldown_arm(call);
+                    self.apply_stopping_call(call);
                 }
                 Stmt::If(statement) => self.analyze_if(statement),
                 Stmt::Do(statement) => self.analyze_block(statement.block()),
@@ -1122,11 +1125,11 @@ impl<'a> FlowVisitor<'a> {
                 definite_outcomes.push(self.definitely_rebound_paths.clone());
             }
         } else if may_reach_next {
-            if block_returns(statement.block())
+            if self.block_diverges(statement.block())
                 && statement.else_if().is_none()
                 && static_truth(statement.condition()) != Some(false)
             {
-                self.mark_bounded_client_values(statement.condition());
+                self.mark_bounded_by_condition(statement.condition(), false);
                 self.mark_server_listed_keys(statement.condition(), false);
             }
             outcomes.push((self.facts.clone(), self.guards.clone()));

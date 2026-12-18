@@ -3,6 +3,10 @@
   "frameworks": [
     {
       "id": "ox_lib",
+      "clamps": [
+        { "target": "lib.math.clamp", "arguments": { "value": 1, "lower": 2, "upper": 3 } },
+        { "target": "math.clamp", "arguments": { "value": 1, "lower": 2, "upper": 3 } }
+      ],
       "client_replies": [
         { "target": "lib.callback", "callback": 3 },
         { "target": "lib.callback.await" }

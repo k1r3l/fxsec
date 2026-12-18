@@ -82,52 +82,6 @@ pub(super) fn direct_checked_call(condition: &Expression) -> Option<&Expression>
     }
 }
 
-pub(super) fn collect_or_terms<'a>(expression: &'a Expression, terms: &mut Vec<&'a Expression>) {
-    match expression {
-        Expression::Parentheses { expression, .. } => collect_or_terms(expression, terms),
-        Expression::BinaryOperator {
-            lhs,
-            binop: BinOp::Or(_),
-            rhs,
-        } => {
-            collect_or_terms(lhs, terms);
-            collect_or_terms(rhs, terms);
-        }
-        _ => terms.push(expression),
-    }
-}
-
-pub(super) fn is_type_rejection(expression: &Expression, name: &str) -> bool {
-    let Expression::BinaryOperator {
-        lhs,
-        binop: BinOp::TildeEqual(_),
-        rhs,
-    } = expression
-    else {
-        return false;
-    };
-    lhs.to_string().replace(char::is_whitespace, "") == format!("type({name})")
-        && matches!(&**rhs, Expression::String(_))
-        && matches!(rhs.to_string().trim(), "'number'" | "\"number\"")
-}
-
-pub(super) fn bound_rejection(expression: &Expression, name: &str, lower: bool) -> Option<f64> {
-    let Expression::BinaryOperator { lhs, binop, rhs } = expression else {
-        return None;
-    };
-    let expected_op = if lower {
-        matches!(binop, BinOp::LessThan(_))
-    } else {
-        matches!(binop, BinOp::GreaterThan(_))
-    };
-    if !expected_op
-        || !matches!(&**lhs, Expression::Var(Var::Name(value)) if value.token().to_string() == name)
-    {
-        return None;
-    }
-    static_number(rhs).filter(|value| value.is_finite())
-}
-
 pub(super) fn boolean_literal(expression: &Expression) -> Option<bool> {
     let Expression::Symbol(token) = expression else {
         return None;

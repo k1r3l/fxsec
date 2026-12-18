@@ -430,3 +430,29 @@ fn validates_sql_parameters_and_sensitive_columns() {
         assert!(Policy::parse(invalid).is_err(), "{invalid}");
     }
 }
+
+#[test]
+fn validates_clamp_contracts() {
+    let policy = Policy::parse(
+        r#"{"version":2,"frameworks":[{"id":"x","clamps":[{"target":"Utils.clamp","arguments":{"value":3,"lower":1,"upper":2}}]}]}"#,
+    )
+    .unwrap();
+    let clamp = policy.clamp("Utils.clamp").unwrap();
+    assert_eq!(
+        (
+            clamp.arguments.value(),
+            clamp.arguments.lower(),
+            clamp.arguments.upper()
+        ),
+        (2, 0, 1)
+    );
+    assert!(policy.clamp("Utils.other").is_none());
+
+    for invalid in [
+        r#"{"version":2,"frameworks":[{"id":"x","clamps":[{"target":"Utils.clamp","arguments":{"value":1,"lower":1,"upper":2}}]}]}"#,
+        r#"{"version":2,"frameworks":[{"id":"x","clamps":[{"target":"Utils.clamp","arguments":{"value":1,"lower":2}}]}]}"#,
+        r#"{"version":2,"frameworks":[{"id":"x","clamps":[{"target":"bad target","arguments":{"value":1,"lower":2,"upper":3}}]}]}"#,
+    ] {
+        assert!(Policy::parse(invalid).is_err(), "{invalid}");
+    }
+}

@@ -17,10 +17,11 @@ mod tests;
 
 use contracts::insert_contract;
 pub use contracts::{
-    CallbackSignature, CallbackSpec, CheckArguments, ClientReplySpec, CooldownSpec, CoreObjectSpec,
-    CountArguments, CountSelector, InventoryCheckSpec, InventoryCountSpec, PermissionArguments,
-    PermissionCheckSpec, PlayerMethodSpec, SensitiveColumnsSpec, ServerConfigSpec, SinkArguments,
-    SinkKind, SinkSpec, SqlArguments, SqlQuerySpec,
+    CallbackSignature, CallbackSpec, CheckArguments, ClampArguments, ClampSpec, ClientReplySpec,
+    CooldownSpec, CoreObjectSpec, CountArguments, CountSelector, InventoryCheckSpec,
+    InventoryCountSpec, PermissionArguments, PermissionCheckSpec, PlayerMethodSpec,
+    SensitiveColumnsSpec, ServerConfigSpec, SinkArguments, SinkKind, SinkSpec, SqlArguments,
+    SqlQuerySpec,
 };
 use names::{valid_exclusion, valid_player_field, valid_resource, valid_target};
 
@@ -36,6 +37,7 @@ pub struct Policy {
     cooldowns: Vec<CooldownSpec>,
     callbacks: Vec<CallbackSpec>,
     client_replies: Vec<ClientReplySpec>,
+    clamps: Vec<ClampSpec>,
     player_lookups: Vec<String>,
     sinks: Vec<SinkSpec>,
     player_methods: Vec<PlayerMethodSpec>,
@@ -57,6 +59,7 @@ impl Default for Policy {
             cooldowns: Vec::new(),
             callbacks: Vec::new(),
             client_replies: Vec::new(),
+            clamps: Vec::new(),
             player_lookups: Vec::new(),
             sinks: Vec::new(),
             player_methods: Vec::new(),
@@ -123,6 +126,8 @@ struct FrameworkDocument {
     #[serde(default)]
     client_replies: Vec<ClientReplySpec>,
     #[serde(default)]
+    clamps: Vec<ClampSpec>,
+    #[serde(default)]
     player_lookups: Vec<String>,
     #[serde(default)]
     sinks: Vec<SinkSpec>,
@@ -151,6 +156,7 @@ impl FrameworkDocument {
         self.callbacks.len()
             + self.player_lookups.len()
             + self.client_replies.len()
+            + self.clamps.len()
             + self.sinks.len()
             + self.player_methods.len()
             + self.core_objects.len()
@@ -273,6 +279,7 @@ impl Policy {
         self.callbacks.len()
             + self.player_lookups.len()
             + self.client_replies.len()
+            + self.clamps.len()
             + self.sinks.len()
             + self.player_methods.len()
             + self.core_objects.len()
@@ -318,6 +325,9 @@ impl Policy {
         }
         for callback in framework.callbacks {
             insert_contract(&mut self.callbacks, callback)?;
+        }
+        for clamp in framework.clamps {
+            insert_contract(&mut self.clamps, clamp)?;
         }
         for reply in framework.client_replies {
             insert_contract(&mut self.client_replies, reply)?;
@@ -399,6 +409,7 @@ impl Policy {
             .map(|spec| spec.target.as_str())
             .chain(self.player_lookups.iter().map(String::as_str))
             .chain(self.client_replies.iter().map(|spec| spec.target.as_str()))
+            .chain(self.clamps.iter().map(|spec| spec.target.as_str()))
             .chain(self.sinks.iter().map(|spec| spec.target.as_str()))
             .chain(
                 self.permission_checks
@@ -549,6 +560,7 @@ impl Policy {
                     .map(|known| known.target.as_str()),
             )
             .chain(self.player_lookups.iter().map(String::as_str))
+            .chain(self.clamps.iter().map(|known| known.target.as_str()))
             .chain(
                 self.permission_checks
                     .iter()
@@ -576,6 +588,10 @@ impl Policy {
                     .flat_map(|known| [known.check.as_str(), known.arm.as_str()]),
             )
             .any(|target| target.starts_with(prefix))
+    }
+    /// The contract of a function that clamps a value to a range.
+    pub fn clamp(&self, target: &str) -> Option<&ClampSpec> {
+        self.clamps.iter().find(|known| known.target == target)
     }
     /// The contract of a call that asks a client for a reply.
     pub fn client_reply(&self, target: &str) -> Option<&ClientReplySpec> {

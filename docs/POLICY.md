@@ -39,6 +39,7 @@ Each entry has an `id` and can contain these types of contracts:
 
 - `callbacks`
 - `client_replies`
+- `clamps`
 - `player_lookups`
 - `sinks`
 - `player_methods`
@@ -341,6 +342,26 @@ Supported signatures:
 | `source_reply_payload` | Callback receives the source, reply function, and payload. |
 
 Only signatures explicitly supported by FXSEC can be declared.
+
+### Clamps
+
+`clamps` declares functions that return a value limited to a range, such as ox_lib's `lib.math.clamp(value, lower, upper)`. When client data is clamped between two static finite numbers, FXSEC treats the result as a bounded client value, as it does for `math.max(lo, math.min(value, hi))`: the client still chooses within the range, so money or item grants are reported at most at Medium severity instead of as unbounded client values. A clamp with a bound the code computes is not credited.
+
+```json
+{
+    "version": 2,
+    "frameworks": [
+        {
+            "id": "my_utils",
+            "clamps": [
+                { "target": "Utils.clamp", "arguments": { "value": 1, "lower": 2, "upper": 3 } }
+            ]
+        }
+    ]
+}
+```
+
+The three positions must differ. Declare a clamp only if it always returns a number between its bounds, whichever order they come in, including for NaN: a function that returns its input unchanged when it is not a number does not qualify. The bundled `ox_lib` profile declares `lib.math.clamp` and `math.clamp`, which ox_lib installs in the global `math` table.
 
 ### Client Replies
 
