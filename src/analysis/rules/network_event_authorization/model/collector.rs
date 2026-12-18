@@ -348,6 +348,7 @@ impl EventCollector {
             local_names: self.local_names(),
             path: self.path.clone(),
             conditional: false,
+            alternatives: Vec::new(),
         });
         // A field is either a function or a method; the other spelling is
         // gone once the field is written.
@@ -389,6 +390,7 @@ impl EventCollector {
             local_names: self.local_names(),
             path: self.path.clone(),
             conditional: false,
+            alternatives: Vec::new(),
         });
         self.global_functions
             .insert(own_export_key(&name), function);
@@ -405,19 +407,17 @@ impl EventCollector {
     /// Records `function name(...) ... end` for a name with no visible local.
     /// A declaration at file level, outside any branch, loop or function, is
     /// sure to have run before an event arrives. One in a branch at file
-    /// level is kept as conditional when it is the name's only definition
-    /// so far: if the branch did not run, the name holds what it held
-    /// before, so a second definition makes it unknown.
+    /// level may not have run, so the name may still hold what it held
+    /// before: a native or another value (`conditional`), or an earlier
+    /// definition, which the new one joins as an alternative.
     pub(super) fn record_global_function(
         &mut self,
         name: String,
         body: &FunctionBody,
-        defined_before: bool,
+        previous: Option<Option<GlobalFunction>>,
     ) {
         let in_branch = !self.branch_path.is_empty();
-        let at_file_level = self.function_continues.is_empty()
-            && self.loop_depth == 0
-            && !(in_branch && defined_before);
+        let at_file_level = self.function_continues.is_empty() && self.loop_depth == 0;
         let function = at_file_level.then(|| GlobalFunction {
             body: body.clone(),
             helpers: self.visible_functions(),
@@ -425,7 +425,15 @@ impl EventCollector {
             local_names: self.local_names(),
             path: self.path.clone(),
             conditional: in_branch,
+            alternatives: Vec::new(),
         });
+        let function = match (function, previous) {
+            (Some(function), Some(Some(mut earlier))) if in_branch => {
+                earlier.alternatives.push(function);
+                Some(earlier)
+            }
+            (function, _) => function,
+        };
         self.global_functions.insert(name, function);
     }
 

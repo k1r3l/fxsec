@@ -57,6 +57,7 @@ pub(super) fn analyze(model: &EventModel, policy: &Policy, resource_name: &str) 
                 local_names: handler.local_names.clone(),
                 path: handler.path.clone(),
                 conditional: false,
+                alternatives: Vec::new(),
             });
     }
     let shared = Rc::new(cross_event::SharedState::default());
@@ -1236,7 +1237,10 @@ impl<'a> FlowVisitor<'a> {
             return;
         };
         let conditional = global.is_some_and(|global| global.conditional);
-        self.follow_helper(call, target, helper, global, arguments, false);
+        match global.filter(|global| !global.alternatives.is_empty()) {
+            Some(global) => self.follow_alternatives(call, target, global, arguments),
+            None => self.follow_helper(call, target, helper, global, arguments, false),
+        }
         if conditional {
             // Without the branch that declared it, the name keeps what it
             // held before, such as a native sink.
@@ -1382,6 +1386,74 @@ impl<'a> FlowVisitor<'a> {
         self.active_helpers.remove(&target);
     }
 
+    /// Follows a call into each definition a global name may hold, from the
+    /// same state, and joins the outcomes as the arms of an `if` are.
+    fn follow_alternatives(
+        &mut self,
+        call: &FunctionCall,
+        target: String,
+        global: &'a GlobalFunction,
+        arguments: Vec<ValueFact>,
+    ) {
+        let entry = (
+            self.facts.clone(),
+            self.guards.clone(),
+            self.rebound_table_paths.clone(),
+            self.definitely_rebound_paths.clone(),
+            self.local_rebound_scopes.clone(),
+        );
+        let mut outcomes = Vec::new();
+        let mut rebound = Vec::new();
+        let mut definite = Vec::new();
+        let mut result: Option<ValueFact> = None;
+        let mut known_result = true;
+        for candidate in std::iter::once(global).chain(global.alternatives.iter()) {
+            (
+                self.facts,
+                self.guards,
+                self.rebound_table_paths,
+                self.definitely_rebound_paths,
+                self.local_rebound_scopes,
+            ) = entry.clone();
+            self.helper_results.remove(&call_key(call));
+            self.follow_helper(
+                call,
+                target.clone(),
+                &candidate.body,
+                Some(candidate),
+                arguments.clone(),
+                false,
+            );
+            match self.helper_results.get(&call_key(call)) {
+                Some(fact) => result = Some(result.map_or(*fact, |known| known.join(*fact))),
+                None => known_result = false,
+            }
+            outcomes.push((self.facts.clone(), self.guards.clone()));
+            rebound.push(self.rebound_table_paths.clone());
+            definite.push(self.definitely_rebound_paths.clone());
+        }
+        self.local_rebound_scopes = entry.4;
+        self.facts = join_branch_facts(&outcomes);
+        self.rebound_table_paths = rebound.into_iter().flatten().collect();
+        self.definitely_rebound_paths = definite
+            .into_iter()
+            .reduce(Self::intersect_rebound_paths)
+            .unwrap_or_default();
+        self.guards = outcomes
+            .iter()
+            .map(|(_, guards)| guards.clone())
+            .reduce(|left, right| left.join(&right))
+            .unwrap_or(entry.1);
+        match result.filter(|_| known_result) {
+            Some(fact) => {
+                self.helper_results.insert(call_key(call), fact);
+            }
+            None => {
+                self.helper_results.remove(&call_key(call));
+            }
+        }
+    }
+
     /// The function a call target names: a same-file local function; for
     /// a bare name no file local hides, a global function of any server
     /// file, which runs with the locals of its own file; or a function of a
@@ -1514,7 +1586,7 @@ impl<'a> FlowVisitor<'a> {
         let (helper, global) = self.resolve_helper(&target, call)?;
         // A function declared in a branch may not be the one called, so it
         // proves no guard.
-        if global.is_some_and(|global| global.conditional) {
+        if global.is_some_and(|global| global.conditional || !global.alternatives.is_empty()) {
             return None;
         }
         let mut active_helpers = self.active_helpers.clone();

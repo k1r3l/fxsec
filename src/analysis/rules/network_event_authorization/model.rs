@@ -77,6 +77,9 @@ pub(crate) struct GlobalFunction {
     /// whatever it held before, such as a native, if the branch did not
     /// run.
     pub conditional: bool,
+    /// Other definitions the name may hold instead, declared in other
+    /// branches at file level, as in each arm of an `if`/`else`.
+    pub alternatives: Vec<GlobalFunction>,
 }
 
 #[derive(Default)]

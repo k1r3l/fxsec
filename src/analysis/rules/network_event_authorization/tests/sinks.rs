@@ -835,7 +835,7 @@ fn a_global_helper_declared_in_a_branch_is_followed_when_it_is_the_only_definiti
 }
 
 #[test]
-fn a_global_helper_defined_in_two_branches_is_not_followed() {
+fn a_global_helper_defined_in_two_branches_follows_both_definitions() {
     let findings = findings_for_server_files(&[
         (
             "server/helpers.lua",
@@ -847,7 +847,11 @@ fn a_global_helper_defined_in_two_branches_is_not_followed() {
         ),
     ]);
 
-    assert!(client_sink_findings(&findings).is_empty(), "{findings:#?}");
+    // Either branch may have run, so the paying definition is followed.
+    assert_eq!(
+        client_sink_findings(&findings),
+        [("fixture/server/helpers.lua".to_owned(), 3)]
+    );
 }
 
 fn unmodeled_exports(source: &str) -> Vec<String> {

@@ -902,6 +902,40 @@ do
   end)
 end
 
+-- @case id=E1.75 class=1 expect=clean rule=client-value-to-sink
+-- Both definitions of a branch-declared helper pay server amounts.
+do
+  if Config.useBank then
+    function SastPayE175(src, amount)
+      exports.qbx_core:AddMoney(src, 'bank', Config.jobReward)
+    end
+  else
+    function SastPayE175(src, amount)
+      exports.qbx_core:AddMoney(src, 'cash', Config.jobReward)
+    end
+  end
+  RegisterNetEvent('sast:E1.75:twoServerDefinitions', function(amount)
+    SastPayE175(source, amount)
+  end)
+end
+
+-- @case id=E1.76 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- A file-level definition replaced in a configuration branch: the call
+-- may reach either.
+do
+  function SastPayE176(src, amount)
+    exports.qbx_core:AddMoney(src, 'cash', Config.jobReward)
+  end
+  if Config.customPay then
+    function SastPayE176(src, amount)
+      exports.qbx_core:AddMoney(src, 'cash', amount)
+    end
+  end
+  RegisterNetEvent('sast:E1.76:overriddenInBranch', function(amount)
+    SastPayE176(source, amount)
+  end)
+end
+
 -- Class 2: client-controlled identity
 
 -- @case id=E2.01 class=2 expect=detect rule=client-identity severity=HIGH
@@ -1454,6 +1488,53 @@ do
   end
   RegisterNetEvent('sast:E3.31:conditionalGuard', function()
     if not SastIsAdminE331(source) then return end
+    GiveWeaponToPed(GetPlayerPed(source), 'WEAPON_PISTOL', 50, false, true)
+  end)
+end
+
+-- @case id=E3.32 class=3 expect=detect rule=missing-authorization severity=MEDIUM
+-- A permission helper replaced in a debug branch: the call may reach the
+-- replacement, so it proves no authorization.
+do
+  function SastIsAdminE332(src) return IsPlayerAceAllowed(src, 'fxsec.admin') end
+  if Config.debug then
+    function SastIsAdminE332(src) return true end
+  end
+  RegisterNetEvent('sast:E3.32:overriddenGuard', function()
+    if not SastIsAdminE332(source) then return end
+    GiveWeaponToPed(GetPlayerPed(source), 'WEAPON_PISTOL', 50, false, true)
+  end)
+end
+
+-- @case id=E3.33 class=3 expect=detect rule=missing-authorization severity=MEDIUM
+-- A helper that raises without ACE, replaced in a debug branch by one that
+-- checks nothing: the guard holds only after one of the definitions.
+do
+  function SastRequireAdminE333(src)
+    if not IsPlayerAceAllowed(src, 'fxsec.admin') then error('denied') end
+  end
+  if Config.debug then
+    function SastRequireAdminE333(src) end
+  end
+  RegisterNetEvent('sast:E3.33:overriddenRequire', function()
+    SastRequireAdminE333(source)
+    GiveWeaponToPed(GetPlayerPed(source), 'WEAPON_PISTOL', 50, false, true)
+  end)
+end
+
+-- @case id=E3.34 class=3 expect=clean rule=missing-authorization
+-- Both definitions raise without ACE.
+do
+  function SastRequireAdminE334(src)
+    if not IsPlayerAceAllowed(src, 'fxsec.admin') then error('denied') end
+  end
+  if Config.strict then
+    function SastRequireAdminE334(src)
+      if not IsPlayerAceAllowed(src, 'fxsec.owner') then error('denied') end
+    end
+  end
+  RegisterNetEvent('sast:E3.34:bothRequire', function()
+    SastRequireAdminE334(source)
     GiveWeaponToPed(GetPlayerPed(source), 'WEAPON_PISTOL', 50, false, true)
   end)
 end
@@ -3612,9 +3693,9 @@ do
   end)
 end
 
--- @case id=G4.02 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL gap=4.2
--- A global helper defined in each branch of an if/else is unknown, so
--- neither definition is followed.
+-- @case id=G4.02 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- A global helper defined in each branch of an if/else: either may run,
+-- so both definitions are followed.
 do
   if Config.useBank then
     function SastPayG402(src, amount)
