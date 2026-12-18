@@ -87,6 +87,13 @@ pub(super) struct Guards {
     /// `local job = xPlayer.getJob()`.
     pub(super) player_views: HashMap<String, PlayerView>,
     pub(super) payment: PaymentState,
+    /// A cross-event table the path checked holds an entry for the
+    /// triggering player, as `ActiveJobs` after `if not ActiveJobs[src]
+    /// then return end`; see `cross_event`.
+    pub(super) state_token: Option<String>,
+    /// The checked table, once the path cleared that entry with no yield
+    /// since the check.
+    pub(super) state_consumed: Option<String>,
 }
 
 /// What the current path has proven about payment for a grant: a catalog
@@ -153,6 +160,13 @@ impl Guards {
                 && self.cooldown_table == self.cooldown_written_table)
     }
 
+    /// The table whose entry the path checked and then consumed.
+    pub(super) fn state_credit(&self) -> Option<&str> {
+        self.state_consumed
+            .as_deref()
+            .filter(|table| self.state_token.as_deref() == Some(*table))
+    }
+
     pub(super) fn join(&self, other: &Self) -> Self {
         Self {
             authorization: self.authorization && other.authorization,
@@ -194,6 +208,8 @@ impl Guards {
                 .map(|(name, view)| (name.clone(), view.clone()))
                 .collect(),
             payment: self.payment.join(&other.payment),
+            state_token: same_option(&self.state_token, &other.state_token),
+            state_consumed: same_option(&self.state_consumed, &other.state_consumed),
         }
     }
 }

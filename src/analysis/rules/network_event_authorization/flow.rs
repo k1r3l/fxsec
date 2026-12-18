@@ -3,9 +3,8 @@
 //! reports client data or unguarded grants that reach a sink.
 
 use std::{
-    cell::RefCell,
-    collections::{BTreeSet, HashMap, HashSet},
-    path::{Path, PathBuf},
+    collections::{HashMap, HashSet},
+    path::Path,
     rc::Rc,
 };
 
@@ -25,6 +24,7 @@ use crate::policy::{CooldownSpec, Policy};
 
 mod cooldowns;
 mod counts;
+mod cross_event;
 mod guards;
 mod payment;
 mod player_views;
@@ -57,23 +57,24 @@ pub(super) fn analyze(model: &EventModel, policy: &Policy, resource_name: &str) 
                 path: handler.path.clone(),
             });
     }
-    model
+    let shared = Rc::new(cross_event::SharedState::default());
+    let mut findings = model
         .handlers()
         .iter()
-        .flat_map(|handler| analyze_handler(handler, policy, resource_name, &local_events))
-        .collect()
-}
-
-fn analyze_handler(
-    handler: &Handler,
-    policy: &Policy,
-    resource_name: &str,
-    local_events: &HashMap<String, Vec<GlobalFunction>>,
-) -> Vec<Finding> {
-    let mut visitor = FlowVisitor::new(&handler.path, handler, policy, resource_name, local_events);
-    visitor.analyze_block(handler.body.block());
-    let mut findings = visitor.findings;
-    for (path, line, column) in visitor.stale_source_reads.borrow().iter() {
+        .flat_map(|handler| {
+            let mut visitor = FlowVisitor::new(
+                &handler.path,
+                handler,
+                policy,
+                resource_name,
+                &local_events,
+                Rc::clone(&shared),
+            );
+            visitor.analyze_block(handler.body.block());
+            visitor.findings
+        })
+        .collect::<Vec<_>>();
+    for (path, line, column) in shared.stale_source_reads.borrow().iter() {
         findings.push(Finding {
             rule_id: super::RULE_ID,
             severity: crate::analysis::Severity::Medium,
@@ -87,6 +88,7 @@ fn analyze_handler(
             },
         });
     }
+    findings.extend(shared.unprotected_rewards(model.state_tables()));
     findings
 }
 
@@ -124,10 +126,8 @@ struct FlowVisitor<'a> {
     /// inspected, keyed by the address of the function expression; `None`
     /// for a handler the call registers, which is analyzed on its own.
     closure_parameters: HashMap<usize, Option<(ValueFact, bool)>>,
-    /// Reads of the global `source` after the handler may have yielded, by
-    /// file, line and column, shared with the visitors of the functions it
-    /// calls.
-    stale_source_reads: Rc<RefCell<BTreeSet<(PathBuf, usize, usize)>>>,
+    /// What the analyses of all handlers of the resource share.
+    shared: Rc<cross_event::SharedState>,
 }
 
 impl<'a> FlowVisitor<'a> {
@@ -137,6 +137,7 @@ impl<'a> FlowVisitor<'a> {
         policy: &'a Policy,
         resource_name: &'a str,
         local_events: &'a HashMap<String, Vec<GlobalFunction>>,
+        shared: Rc<cross_event::SharedState>,
     ) -> Self {
         let mut facts = HashMap::from([(String::from("source"), ValueFact::TrustedSource)]);
         for parameter in &handler.parameters {
@@ -183,7 +184,7 @@ impl<'a> FlowVisitor<'a> {
             helper_results: HashMap::new(),
             helper_returns: None,
             closure_parameters: HashMap::new(),
-            stale_source_reads: Rc::default(),
+            shared,
         }
     }
 
@@ -230,7 +231,7 @@ impl<'a> FlowVisitor<'a> {
         {
             return false;
         }
-        self.stale_source_reads.borrow_mut().insert((
+        self.shared.stale_source_reads.borrow_mut().insert((
             self.path.to_path_buf(),
             read_at.0,
             read_at.1,
@@ -256,6 +257,11 @@ impl<'a> FlowVisitor<'a> {
     }
 
     fn mark_yield(&mut self, at: (usize, usize)) {
+        // Another event may pass the same check while this one waits, so
+        // an entry checked before a yield is consumed too late.
+        if self.guards.state_consumed.is_none() {
+            self.guards.state_token = None;
+        }
         self.guards.yielded_at = Some(self.guards.yielded_at.map_or(at, |known| known.min(at)));
     }
 
@@ -762,6 +768,7 @@ impl<'a> FlowVisitor<'a> {
             .collect::<Vec<_>>();
         for (index, variable) in assignment.variables().iter().enumerate() {
             self.inspect_state_bag_assignment(variable, assignment.expressions().iter().nth(index));
+            self.observe_state_write(variable, assignment.expressions().iter().nth(index));
             let fact = values.get(index).copied().unwrap_or(ValueFact::Unknown);
             let definitely_replaces_native = assignment
                 .expressions()
@@ -928,7 +935,7 @@ impl<'a> FlowVisitor<'a> {
             helper_results: HashMap::new(),
             helper_returns: None,
             closure_parameters: HashMap::new(),
-            stale_source_reads: Rc::clone(&self.stale_source_reads),
+            shared: Rc::clone(&self.shared),
         };
         child.guards.yielded_at = after_yield.then_some((0, 0));
         child.local_scopes.push(HashMap::new());
@@ -1395,7 +1402,7 @@ impl<'a> FlowVisitor<'a> {
             helper_results: HashMap::new(),
             helper_returns: None,
             closure_parameters: HashMap::new(),
-            stale_source_reads: Rc::clone(&self.stale_source_reads),
+            shared: Rc::clone(&self.shared),
         };
         for (parameter, fact) in helper.parameters().iter().zip(argument_facts) {
             if let full_moon::ast::Parameter::Name(name) = parameter {

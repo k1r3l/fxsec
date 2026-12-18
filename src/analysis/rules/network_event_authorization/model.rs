@@ -10,8 +10,10 @@ mod collector;
 mod link;
 mod registration;
 mod sources;
+mod state_tables;
 pub(crate) use collector::{module_local_prefix, own_export_key};
 use registration::HandlerSignature;
+pub(crate) use state_tables::{Site, StateTables, clears_entry, indexed_table, site_of};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ParameterTrust {
@@ -78,6 +80,7 @@ pub(crate) struct EventModel {
     handlers: Vec<Handler>,
     local_handlers: Vec<Handler>,
     incomplete_path: Option<PathBuf>,
+    state_tables: StateTables,
 }
 
 impl EventModel {
@@ -87,6 +90,10 @@ impl EventModel {
 
     pub(crate) fn local_handlers(&self) -> &[Handler] {
         &self.local_handlers
+    }
+
+    pub(crate) fn state_tables(&self) -> &StateTables {
+        &self.state_tables
     }
 
     pub(crate) fn incomplete_path(&self) -> Option<&Path> {

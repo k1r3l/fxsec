@@ -243,8 +243,19 @@ impl FlowVisitor<'_> {
         category: &'static str,
         detail: &str,
     ) {
-        let position = call.start_position().unwrap_or_default();
-        self.findings.push(Finding {
+        let finding = self.finding(call, severity, category, detail);
+        self.findings.push(finding);
+    }
+
+    pub(super) fn finding(
+        &self,
+        node: &impl Node,
+        severity: Severity,
+        category: &'static str,
+        detail: &str,
+    ) -> Finding {
+        let position = node.start_position().unwrap_or_default();
+        Finding {
             rule_id: RULE_ID,
             severity,
             message: format!("[{category}] {detail}"),
@@ -255,7 +266,7 @@ impl FlowVisitor<'_> {
                 end_line: None,
                 end_column: None,
             },
-        });
+        }
     }
 
     pub(super) fn report_client_argument(
@@ -814,10 +825,8 @@ impl FlowVisitor<'_> {
         } else if amount.is_some_and(|amount| self.is_server_reward_amount(amount))
             && !self.guards.reward_is_protected()
         {
-            self.report(
+            self.report_unguarded_reward(
                 call,
-                Severity::Medium,
-                "unguarded-reward",
                 "A server-configured reward is reachable without a verified entitlement or applicable server-side guards.",
             );
         }
@@ -862,10 +871,8 @@ impl FlowVisitor<'_> {
                 "A protected inventory operation lacks a server-side authorization guard.",
             );
         } else if !is_weapon && self.is_unguarded_item_reward(sink) {
-            self.report(
+            self.report_unguarded_reward(
                 call,
-                Severity::Medium,
-                "unguarded-reward",
                 "A server-configured item grant is reachable without a verified entitlement or applicable server-side guards.",
             );
         }

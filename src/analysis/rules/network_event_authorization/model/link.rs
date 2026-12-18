@@ -18,7 +18,9 @@ impl EventModel {
     pub(crate) fn from_resource_with_policy(resource: &Resource, policy: &Policy) -> Self {
         let mut collector =
             EventCollector::with_contracts(policy.callbacks(), policy.core_objects());
-        let source_events = ordered_server_sources(resource)
+        let sources = ordered_server_sources(resource);
+        let state_tables = super::StateTables::collect(sources.iter().copied());
+        let source_events = sources
             .into_iter()
             .map(|source| collector.collect_source(source))
             .collect::<Vec<_>>();
@@ -47,6 +49,7 @@ impl EventModel {
 
         let mut model = Self {
             incomplete_path: collector.incomplete_path().cloned(),
+            state_tables,
             ..Self::default()
         };
         for source in source_events {

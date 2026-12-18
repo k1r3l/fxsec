@@ -1629,6 +1629,210 @@ do
   end)
 end
 
+-- @case id=E4.36 class=4 expect=detect rule=unguarded-reward severity=MEDIUM
+-- The start event has no cooldown, so start and finish can be repeated.
+do
+  local ActiveJobs = {}
+  RegisterNetEvent('sast:E4.36:start', function()
+    ActiveJobs[source] = true
+  end)
+  RegisterNetEvent('sast:E4.36:finish', function()
+    local src = source
+    if not ActiveJobs[src] then return end
+    ActiveJobs[src] = nil
+    exports.qbx_core:AddMoney(src, 'cash', Config.jobReward)
+  end)
+end
+
+-- @case id=E4.37 class=4 expect=detect rule=unguarded-reward severity=MEDIUM
+-- The finish event never clears the entry, so it pays again and again.
+do
+  local ActiveJobs, lastStart = {}, {}
+  RegisterNetEvent('sast:E4.37:start', function()
+    local src = source
+    if lastStart[src] and os.time() - lastStart[src] < 600 then return end
+    lastStart[src] = os.time()
+    if #(GetEntityCoords(GetPlayerPed(src)) - Config.jobStart) > 5 then return end
+    ActiveJobs[src] = true
+  end)
+  RegisterNetEvent('sast:E4.37:finish', function()
+    local src = source
+    if not ActiveJobs[src] then return end
+    exports.qbx_core:AddMoney(src, 'cash', Config.jobReward)
+  end)
+end
+
+-- @case id=E4.38 class=4 expect=detect rule=unguarded-reward severity=MEDIUM
+-- A wait between the check and the clear lets a second finish pass the
+-- check too.
+do
+  local ActiveJobs, lastStart = {}, {}
+  RegisterNetEvent('sast:E4.38:start', function()
+    local src = source
+    if lastStart[src] and os.time() - lastStart[src] < 600 then return end
+    lastStart[src] = os.time()
+    if #(GetEntityCoords(GetPlayerPed(src)) - Config.jobStart) > 5 then return end
+    ActiveJobs[src] = true
+  end)
+  RegisterNetEvent('sast:E4.38:finish', function()
+    local src = source
+    if not ActiveJobs[src] then return end
+    Wait(5000)
+    ActiveJobs[src] = nil
+    exports.qbx_core:AddMoney(src, 'cash', Config.jobReward)
+  end)
+end
+
+-- @case id=E4.39 class=4 expect=detect rule=unguarded-reward severity=MEDIUM
+-- The table is handed to an export, which may set entries the scan cannot
+-- see.
+do
+  local ActiveJobs, lastStart = {}, {}
+  exports('getActiveJobs', function() return ActiveJobs end)
+  RegisterNetEvent('sast:E4.39:start', function()
+    local src = source
+    if lastStart[src] and os.time() - lastStart[src] < 600 then return end
+    lastStart[src] = os.time()
+    if #(GetEntityCoords(GetPlayerPed(src)) - Config.jobStart) > 5 then return end
+    ActiveJobs[src] = true
+  end)
+  RegisterNetEvent('sast:E4.39:finish', function()
+    local src = source
+    if not ActiveJobs[src] then return end
+    ActiveJobs[src] = nil
+    exports.qbx_core:AddMoney(src, 'cash', Config.jobReward)
+  end)
+end
+
+-- @case id=E4.40 class=4 expect=detect rule=unguarded-reward severity=MEDIUM
+-- A thread also sets entries, and no handler analysis covers it.
+do
+  local ActiveJobs, lastStart = {}, {}
+  CreateThread(function()
+    for _, id in ipairs(GetPlayers()) do ActiveJobs[tonumber(id)] = true end
+  end)
+  RegisterNetEvent('sast:E4.40:start', function()
+    local src = source
+    if lastStart[src] and os.time() - lastStart[src] < 600 then return end
+    lastStart[src] = os.time()
+    if #(GetEntityCoords(GetPlayerPed(src)) - Config.jobStart) > 5 then return end
+    ActiveJobs[src] = true
+  end)
+  RegisterNetEvent('sast:E4.40:finish', function()
+    local src = source
+    if not ActiveJobs[src] then return end
+    ActiveJobs[src] = nil
+    exports.qbx_core:AddMoney(src, 'cash', Config.jobReward)
+  end)
+end
+
+-- @case id=E4.41 class=4 expect=detect rule=unguarded-reward severity=MEDIUM
+-- The start event arms the job of a player the client names.
+do
+  local ActiveJobs, lastStart = {}, {}
+  RegisterNetEvent('sast:E4.41:start', function(target)
+    local src = source
+    if lastStart[src] and os.time() - lastStart[src] < 600 then return end
+    lastStart[src] = os.time()
+    if #(GetEntityCoords(GetPlayerPed(src)) - Config.jobStart) > 5 then return end
+    ActiveJobs[target] = true
+  end)
+  RegisterNetEvent('sast:E4.41:finish', function()
+    local src = source
+    if not ActiveJobs[src] then return end
+    ActiveJobs[src] = nil
+    exports.qbx_core:AddMoney(src, 'cash', Config.jobReward)
+  end)
+end
+
+-- @case id=E4.42 class=4 expect=clean rule=unguarded-reward
+-- Stages: a protected start arms the pickup, and the pickup arms the
+-- delivery, each consumed once.
+do
+  local ActiveJobs, Pickups, lastStart = {}, {}, {}
+  RegisterNetEvent('sast:E4.42:start', function()
+    local src = source
+    if lastStart[src] and os.time() - lastStart[src] < 600 then return end
+    lastStart[src] = os.time()
+    if #(GetEntityCoords(GetPlayerPed(src)) - Config.jobStart) > 5 then return end
+    ActiveJobs[src] = true
+  end)
+  RegisterNetEvent('sast:E4.42:pickup', function()
+    local src = source
+    if not ActiveJobs[src] then return end
+    ActiveJobs[src] = nil
+    Pickups[src] = true
+  end)
+  RegisterNetEvent('sast:E4.42:deliver', function()
+    local src = source
+    if Pickups[src] ~= nil then
+      Pickups[src] = nil
+      exports.qbx_core:AddMoney(src, 'cash', Config.jobReward)
+    end
+  end)
+end
+
+-- @case id=E4.43 class=4 expect=detect rule=unguarded-reward severity=MEDIUM
+-- The finish event arms its own table again, so it pays without a new
+-- start.
+do
+  local ActiveJobs, lastStart = {}, {}
+  RegisterNetEvent('sast:E4.43:start', function()
+    local src = source
+    if lastStart[src] and os.time() - lastStart[src] < 600 then return end
+    lastStart[src] = os.time()
+    if #(GetEntityCoords(GetPlayerPed(src)) - Config.jobStart) > 5 then return end
+    ActiveJobs[src] = true
+  end)
+  RegisterNetEvent('sast:E4.43:finish', function()
+    local src = source
+    if not ActiveJobs[src] then return end
+    ActiveJobs[src] = nil
+    exports.qbx_core:AddMoney(src, 'cash', Config.jobReward)
+    ActiveJobs[src] = true
+  end)
+end
+
+-- @case id=E4.44 class=4 expect=clean rule=unguarded-reward
+-- An entry checked with `== true` inside the branch is consumed before
+-- the item grant.
+do
+  local ActiveJobs, lastStart = {}, {}
+  RegisterNetEvent('sast:E4.44:start', function()
+    local src = source
+    if lastStart[src] and os.time() - lastStart[src] < 600 then return end
+    lastStart[src] = os.time()
+    if #(GetEntityCoords(GetPlayerPed(src)) - Config.jobStart) > 5 then return end
+    ActiveJobs[src] = true
+  end)
+  RegisterNetEvent('sast:E4.44:finish', function()
+    local src = source
+    if ActiveJobs[src] == true then
+      ActiveJobs[src] = false
+      exports.ox_inventory:AddItem(src, 'money', 500)
+    end
+  end)
+end
+
+-- @case id=E4.45 class=4 expect=detect rule=unguarded-reward severity=MEDIUM
+-- Clearing the entry on only one branch leaves the other able to repeat.
+do
+  local ActiveJobs, lastStart = {}, {}
+  RegisterNetEvent('sast:E4.45:start', function()
+    local src = source
+    if lastStart[src] and os.time() - lastStart[src] < 600 then return end
+    lastStart[src] = os.time()
+    if #(GetEntityCoords(GetPlayerPed(src)) - Config.jobStart) > 5 then return end
+    ActiveJobs[src] = true
+  end)
+  RegisterNetEvent('sast:E4.45:finish', function()
+    local src = source
+    if not ActiveJobs[src] then return end
+    if math.random(1, 2) == 1 then ActiveJobs[src] = nil end
+    exports.qbx_core:AddMoney(src, 'cash', Config.jobReward)
+  end)
+end
+
 -- Class 5: other sinks
 
 -- @case id=E5.01 class=5 expect=detect rule=sqli severity=CRITICAL
@@ -2809,7 +3013,7 @@ do
   end)
 end
 
--- @case id=G3.01 class=4 expect=clean rule=unguarded-reward gap=3.1
+-- @case id=G3.01 class=4 expect=clean rule=unguarded-reward
 -- the start event is limited, so finishing the job is a guarded
 -- reward. Expected: no unguarded-reward.
 do

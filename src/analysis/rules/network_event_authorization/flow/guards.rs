@@ -54,6 +54,7 @@ impl FlowVisitor<'_> {
         if let Some(table) = self.condition_cooldown_table(condition, !truth) {
             self.guards.cooldown_table = Some(table);
         }
+        self.record_state_token(condition, truth);
     }
 
     pub(super) fn condition_uses_client_data(&self, expression: &Expression) -> bool {
