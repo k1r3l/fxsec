@@ -76,6 +76,7 @@ lib = {
 }
 function SetTimeout(ms, fn) end
 function GetConvar(name, default) return default end
+promise = { new = function() return {} end }
 function GetHashKey(name) return 0 end
 function CreateVehicle(...) return 0 end
 function GiveWeaponToPed(...) end
@@ -633,6 +634,110 @@ end
 do
   RegisterNetEvent('sast:E2.09:weaponToTarget', function(target)
     GiveWeaponToPed(GetPlayerPed(target), 'WEAPON_PISTOL', 50, false, true)
+  end)
+end
+
+-- @case id=E2.10 class=2 expect=clean rule=stale-source
+-- `source` read before the handler waits is the triggering player.
+do
+  RegisterNetEvent('sast:E2.10:readBeforeWait', function()
+    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+    Wait(1000)
+  end)
+end
+
+-- @case id=E2.11 class=2 expect=clean rule=stale-source
+-- A copy taken before the wait keeps naming the triggering player.
+do
+  RegisterNetEvent('sast:E2.11:copyBeforeWait', function()
+    local src = source
+    Wait(1000)
+    exports.qbx_core:AddMoney(src, 'cash', Config.reward)
+  end)
+end
+
+-- @case id=E2.12 class=2 expect=detect rule=stale-source severity=MEDIUM
+-- Citizen.Await yields like Wait.
+do
+  RegisterNetEvent('sast:E2.12:afterAwait', function()
+    local result = Citizen.Await(promise.new())
+    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+  end)
+end
+
+-- @case id=E2.13 class=2 expect=detect rule=stale-source severity=MEDIUM
+-- A deferred callback runs after the handler returns.
+do
+  RegisterNetEvent('sast:E2.13:inDeferredCallback', function()
+    SetTimeout(1000, function()
+      exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+    end)
+  end)
+end
+
+-- @case id=E2.14 class=2 expect=clean rule=stale-source
+-- A copy captured before the callback is created is safe inside it.
+do
+  RegisterNetEvent('sast:E2.14:capturedCopy', function()
+    local src = source
+    SetTimeout(1000, function()
+      exports.qbx_core:AddMoney(src, 'cash', Config.reward)
+    end)
+  end)
+end
+
+-- @case id=E2.15 class=2 expect=detect rule=stale-source severity=MEDIUM
+-- A database await yields too.
+do
+  RegisterNetEvent('sast:E2.15:afterQueryAwait', function()
+    local rows = MySQL.query.await('SELECT 1')
+    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+  end)
+end
+
+-- @case id=E2.16 class=2 expect=detect rule=stale-source severity=MEDIUM
+-- In a loop that waits, the next iteration reads `source` after the wait.
+do
+  RegisterNetEvent('sast:E2.16:loopWait', function()
+    for _ = 1, 3 do
+      exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+      Wait(1000)
+    end
+  end)
+end
+
+-- @case id=E2.17 class=2 expect=clean rule=stale-source
+-- A branch that waits and returns does not reach the read after it.
+do
+  RegisterNetEvent('sast:E2.17:waitThenReturn', function(flag)
+    if flag then
+      Wait(1000)
+      return
+    end
+    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+  end)
+end
+
+-- @case id=E2.18 class=2 expect=detect rule=stale-source severity=MEDIUM
+-- A branch that may wait makes the read after it stale.
+do
+  RegisterNetEvent('sast:E2.18:maybeWait', function(flag)
+    if flag then
+      Wait(1000)
+    end
+    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+  end)
+end
+
+-- @case id=E2.19 class=2 expect=detect rule=stale-source severity=MEDIUM
+-- A helper that waits makes the read after its call stale.
+do
+  local function pause()
+    Wait(1000)
+  end
+  RegisterNetEvent('sast:E2.19:helperWait', function()
+    pause()
+    exports.qbx_core:AddMoney(source, 'cash', Config.reward)
   end)
 end
 
@@ -2577,7 +2682,7 @@ do
   end)
 end
 
--- @case id=G2.04 class=5 expect=detect rule=stale-source severity=MEDIUM gap=2.2
+-- @case id=G2.04 class=5 expect=detect rule=stale-source severity=MEDIUM
 -- `source` read after a Wait may name another player.
 do
   RegisterNetEvent('gap22:pay', function()

@@ -304,3 +304,40 @@ pub(super) fn static_accessor_path(expression: &Expression) -> Option<String> {
     }
     Some(path)
 }
+
+/// Whether `block` calls `Wait`, `Citizen.Wait`, `Citizen.Await` or a
+/// `.await` function outside the functions it defines.
+pub(super) fn block_may_yield(block: &Block) -> bool {
+    use full_moon::visitors::{Visit, Visitor};
+
+    #[derive(Default)]
+    struct YieldFinder {
+        found: bool,
+        function_depth: usize,
+    }
+
+    impl Visitor for YieldFinder {
+        fn visit_function_body(&mut self, _: &full_moon::ast::FunctionBody) {
+            self.function_depth += 1;
+        }
+
+        fn visit_function_body_end(&mut self, _: &full_moon::ast::FunctionBody) {
+            self.function_depth -= 1;
+        }
+
+        fn visit_function_call(&mut self, call: &FunctionCall) {
+            if self.function_depth == 0
+                && call_or_method_target(call).is_some_and(|target| {
+                    matches!(target.as_str(), "Wait" | "Citizen.Wait" | "Citizen.Await")
+                        || target.ends_with(".await")
+                })
+            {
+                self.found = true;
+            }
+        }
+    }
+
+    let mut finder = YieldFinder::default();
+    block.visit(&mut finder);
+    finder.found
+}

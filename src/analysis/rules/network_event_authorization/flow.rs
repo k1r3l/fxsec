@@ -3,14 +3,17 @@
 //! reports client data or unguarded grants that reach a sink.
 
 use std::{
-    collections::{HashMap, HashSet},
-    path::Path,
+    cell::RefCell,
+    collections::{BTreeSet, HashMap, HashSet},
+    path::{Path, PathBuf},
+    rc::Rc,
 };
 
 use full_moon::ast::{
     Assignment, Block, Call, Expression, Field, FunctionArgs, FunctionBody, FunctionCall,
     FunctionDeclaration, If, LastStmt, LocalAssignment, Prefix, Stmt, Suffix, Var,
 };
+use full_moon::node::Node;
 
 use crate::analysis::{Finding, lua::constant_string};
 
@@ -32,8 +35,9 @@ mod syntax;
 use cooldowns::{cooldown_slot, elapsed_cooldown};
 use state::{Guards, ValueFact, join_branch_facts};
 use syntax::{
-    block_returns, call_or_method_arguments, call_or_method_target, numeric_for_runs,
-    static_field_path, static_number, static_truth, variable_root_name, without_parentheses,
+    block_may_yield, block_returns, call_or_method_arguments, call_or_method_target,
+    numeric_for_runs, static_field_path, static_number, static_truth, variable_root_name,
+    without_parentheses,
 };
 
 pub(super) fn analyze(model: &EventModel, policy: &Policy, resource_name: &str) -> Vec<Finding> {
@@ -66,7 +70,22 @@ fn analyze_handler(
 ) -> Vec<Finding> {
     let mut visitor = FlowVisitor::new(&handler.path, handler, policy, resource_name, local_events);
     visitor.analyze_block(handler.body.block());
-    visitor.findings
+    let mut findings = visitor.findings;
+    for (path, line, column) in visitor.stale_source_reads.borrow().iter() {
+        findings.push(Finding {
+            rule_id: super::RULE_ID,
+            severity: crate::analysis::Severity::Medium,
+            message: "[stale-source] `source` is read after the handler may have yielded (Wait, an await, or a deferred callback), when another event may have changed it to a different player. Copy it to a local, as `local src = source`, at the start of the handler.".to_owned(),
+            location: crate::analysis::Location {
+                path: path.clone(),
+                line: *line,
+                column: *column,
+                end_line: None,
+                end_column: None,
+            },
+        });
+    }
+    findings
 }
 
 struct FlowVisitor<'a> {
@@ -102,7 +121,11 @@ struct FlowVisitor<'a> {
     /// The fact of the parameters of a function passed to the call being
     /// inspected, keyed by the address of the function expression; `None`
     /// for a handler the call registers, which is analyzed on its own.
-    closure_parameters: HashMap<usize, Option<ValueFact>>,
+    closure_parameters: HashMap<usize, Option<(ValueFact, bool)>>,
+    /// Reads of the global `source` after the handler may have yielded, by
+    /// file, line and column, shared with the visitors of the functions it
+    /// calls.
+    stale_source_reads: Rc<RefCell<BTreeSet<(PathBuf, usize, usize)>>>,
 }
 
 impl<'a> FlowVisitor<'a> {
@@ -158,6 +181,7 @@ impl<'a> FlowVisitor<'a> {
             helper_results: HashMap::new(),
             helper_returns: None,
             closure_parameters: HashMap::new(),
+            stale_source_reads: Rc::default(),
         }
     }
 
@@ -186,10 +210,81 @@ impl<'a> FlowVisitor<'a> {
         }
     }
 
+    /// Whether this read of the global `source` comes after the handler may
+    /// have yielded; such a read is recorded.
+    fn reads_stale_source(&self, token: &full_moon::tokenizer::TokenReference) -> bool {
+        let Some(yielded_at) = self.guards.yielded_at else {
+            return false;
+        };
+        let position = token.token().start_position();
+        let read_at = (position.line(), position.character());
+        if read_at <= yielded_at
+            || self.facts.get("source") != Some(&ValueFact::TrustedSource)
+            || self.parameter_names.contains("source")
+            || self
+                .local_scopes
+                .iter()
+                .any(|scope| scope.contains_key("source"))
+        {
+            return false;
+        }
+        self.stale_source_reads.borrow_mut().insert((
+            self.path.to_path_buf(),
+            read_at.0,
+            read_at.1,
+        ));
+        true
+    }
+
+    /// Notes that the handler may yield at the end of `call`: `Wait`,
+    /// `Citizen.Await`, or a `.await` call such as `MySQL.query.await`.
+    fn record_yield(&mut self, call: &FunctionCall) {
+        let Some(target) = call_or_method_target(call) else {
+            return;
+        };
+        if self.is_shadowed_root(&target)
+            || self.is_definitely_rebound_target(&target)
+            || !(matches!(target.as_str(), "Wait" | "Citizen.Wait" | "Citizen.Await")
+                || target.ends_with(".await"))
+        {
+            return;
+        }
+        let end = call.end_position().unwrap_or_default();
+        self.mark_yield((end.line(), end.character()));
+    }
+
+    fn mark_yield(&mut self, at: (usize, usize)) {
+        self.guards.yielded_at = Some(self.guards.yielded_at.map_or(at, |known| known.min(at)));
+    }
+
+    /// Whether a loop body may yield, so that a later iteration runs after
+    /// the yield of an earlier one.
+    fn loop_yields(&self, block: &Block) -> bool {
+        block_may_yield(block)
+    }
+
+    /// Marks a yield at the start of a loop whose body may yield: every
+    /// read inside it may run after one.
+    fn mark_statement_yield(&mut self, statement: &impl Node) {
+        let start = statement.start_position().unwrap_or_default();
+        self.mark_yield((start.line(), start.character()));
+    }
+
+    /// Whether code at `position` runs after the handler may have yielded.
+    fn yielded_before(&self, position: Option<full_moon::tokenizer::Position>) -> bool {
+        let position = position.unwrap_or_default();
+        self.guards
+            .yielded_at
+            .is_some_and(|at| (position.line(), position.character()) > at)
+    }
+
     fn variable_fact(&self, variable: &Var) -> ValueFact {
         match variable {
-            Var::Name(name) => {
-                let name = name.token().to_string();
+            Var::Name(token) => {
+                let name = token.token().to_string();
+                if name == "source" && self.reads_stale_source(token) {
+                    return ValueFact::ServerDerived;
+                }
                 self.facts
                     .get(&name)
                     .copied()
@@ -474,6 +569,10 @@ impl<'a> FlowVisitor<'a> {
                 }
                 Stmt::If(statement) => self.analyze_if(statement),
                 Stmt::Do(statement) => self.analyze_block(statement.block()),
+                Stmt::GenericFor(statement) if self.loop_yields(statement.block()) => {
+                    self.mark_statement_yield(statement);
+                    self.analyze_block(statement.block());
+                }
                 Stmt::GenericFor(statement) => {
                     for expression in statement.expressions() {
                         self.inspect_expression_calls(expression);
@@ -496,6 +595,10 @@ impl<'a> FlowVisitor<'a> {
                             .collect(),
                         false,
                     );
+                }
+                Stmt::NumericFor(statement) if self.loop_yields(statement.block()) => {
+                    self.mark_statement_yield(statement);
+                    self.analyze_block(statement.block());
                 }
                 Stmt::NumericFor(statement) => {
                     self.inspect_expression_calls(statement.start());
@@ -523,8 +626,16 @@ impl<'a> FlowVisitor<'a> {
                         Some(false) => {}
                     }
                 }
-                Stmt::Repeat(statement) => self.analyze_block(statement.block()),
+                Stmt::Repeat(statement) => {
+                    if self.loop_yields(statement.block()) {
+                        self.mark_statement_yield(statement);
+                    }
+                    self.analyze_block(statement.block());
+                }
                 Stmt::While(statement) => {
+                    if self.loop_yields(statement.block()) {
+                        self.mark_statement_yield(statement);
+                    }
                     self.inspect_expression_calls(statement.condition());
                     match static_truth(statement.condition()) {
                         Some(true) => self.analyze_block(statement.block()),
@@ -773,9 +884,10 @@ impl<'a> FlowVisitor<'a> {
                     .closure_parameters
                     .get(&expression_key(expression))
                     .copied()
-                    .unwrap_or(Some(ValueFact::Unknown));
-                if let Some(fact) = parameters {
-                    self.inspect_closure(function.body(), fact);
+                    .unwrap_or(Some((ValueFact::Unknown, false)));
+                if let Some((fact, deferred)) = parameters {
+                    let after_yield = deferred || self.yielded_before(expression.start_position());
+                    self.inspect_closure(function.body(), fact, after_yield);
                 }
             }
             _ => {}
@@ -788,7 +900,7 @@ impl<'a> FlowVisitor<'a> {
     /// of the handler where it is written; its parameters have `parameters`,
     /// unknown unless a contract says what the call passes. Whatever it does
     /// stays inside it, since it may run later or not at all.
-    fn inspect_closure(&mut self, body: &FunctionBody, parameters: ValueFact) {
+    fn inspect_closure(&mut self, body: &FunctionBody, parameters: ValueFact, after_yield: bool) {
         let mut child = Self {
             path: self.path,
             policy: self.policy,
@@ -813,7 +925,9 @@ impl<'a> FlowVisitor<'a> {
             helper_results: HashMap::new(),
             helper_returns: None,
             closure_parameters: HashMap::new(),
+            stale_source_reads: Rc::clone(&self.stale_source_reads),
         };
+        child.guards.yielded_at = after_yield.then_some((0, 0));
         child.local_scopes.push(HashMap::new());
         child.local_rebound_scopes.push(HashMap::new());
         for parameter in body.parameters() {
@@ -874,6 +988,7 @@ impl<'a> FlowVisitor<'a> {
             self.inspect_suffix_calls(suffix);
         }
         self.inspect_function_call(call);
+        self.record_yield(call);
     }
 
     /// Records what the functions passed to `call` receive: a handler that
@@ -904,6 +1019,20 @@ impl<'a> FlowVisitor<'a> {
             .and_then(|target| self.policy.client_reply(target))
             .and_then(|spec| spec.callback)
             .map(|position| position.index());
+        // Functions these calls run later, after the handler returns.
+        let deferred = reply_callback.is_some()
+            || target.as_deref().is_some_and(|target| {
+                !self.is_shadowed_root(target)
+                    && (matches!(
+                        target,
+                        "SetTimeout"
+                            | "Citizen.SetTimeout"
+                            | "CreateThread"
+                            | "Citizen.CreateThread"
+                            | "PerformHttpRequest"
+                    ) || (self.policy.sql_query(target).is_some()
+                        && !target.ends_with(".await")))
+            });
         for (index, argument) in arguments.iter().enumerate() {
             if !matches!(argument, Expression::Function(_)) {
                 continue;
@@ -911,9 +1040,9 @@ impl<'a> FlowVisitor<'a> {
             let fact = if registers {
                 None
             } else if reply_callback == Some(index) {
-                Some(ValueFact::ClientControlled)
+                Some((ValueFact::ClientControlled, true))
             } else {
-                Some(ValueFact::Unknown)
+                Some((ValueFact::Unknown, deferred))
             };
             self.closure_parameters
                 .insert(expression_key(argument), fact);
@@ -1132,12 +1261,14 @@ impl<'a> FlowVisitor<'a> {
             .cloned()
             .collect::<HashSet<_>>();
         let mut child = self.helper_visitor(helper, global, arguments, self.active_helpers.clone());
+        child.guards.yielded_at = self.yielded_before(call.start_position()).then_some((0, 0));
         if local_event && !child.parameter_names.contains("source") {
             child
                 .facts
                 .insert(String::from("source"), ValueFact::ServerDerived);
         }
         child.analyze_block(helper.block());
+        let helper_yielded = child.guards.yielded_at.is_some();
         self.rebound_table_paths = child.rebound_table_paths;
         let mut helper_rebounds = child.definitely_rebound_paths;
         let mut restored_roots = HashSet::new();
@@ -1167,6 +1298,10 @@ impl<'a> FlowVisitor<'a> {
         };
         if let Some(fact) = returned {
             self.helper_results.insert(call_key(call), fact);
+        }
+        if helper_yielded {
+            let end = call.end_position().unwrap_or_default();
+            self.mark_yield((end.line(), end.character()));
         }
         self.active_helpers.remove(&target);
     }
@@ -1254,6 +1389,7 @@ impl<'a> FlowVisitor<'a> {
             helper_results: HashMap::new(),
             helper_returns: None,
             closure_parameters: HashMap::new(),
+            stale_source_reads: Rc::clone(&self.stale_source_reads),
         };
         for (parameter, fact) in helper.parameters().iter().zip(argument_facts) {
             if let full_moon::ast::Parameter::Name(name) = parameter {
@@ -1294,6 +1430,7 @@ impl<'a> FlowVisitor<'a> {
             .map(|argument| self.fact(argument))
             .collect();
         let mut child = self.helper_visitor(helper, global, arguments, active_helpers);
+        child.guards.yielded_at = self.yielded_before(call.start_position()).then_some((0, 0));
         child.helper_returns = Some(Vec::new());
         child.analyze_block(helper.block());
         let mut returns = child.helper_returns.take().unwrap_or_default();

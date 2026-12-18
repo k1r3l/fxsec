@@ -75,6 +75,11 @@ pub(super) struct Guards {
     /// as `entity` after `if NetworkGetEntityOwner(entity) ~= source then
     /// return end`.
     pub(super) owned_entities: HashSet<String>,
+    /// Where the handler may first have yielded, as Wait or an await do, as
+    /// a line and column in the code being analyzed; `Some((0, 0))` for code
+    /// that runs only after a yield, such as a deferred callback. Another
+    /// event may change the global `source` while the handler waits.
+    pub(super) yielded_at: Option<(usize, usize)>,
     /// The name bound to the triggering client's player object.
     pub(super) source_player: Option<SourcePlayer>,
     /// Names bound to a part of a server-side player object on the path
@@ -169,6 +174,12 @@ impl Guards {
                 .intersection(&other.owned_entities)
                 .cloned()
                 .collect(),
+            // A path that may have yielded makes `source` stale after the
+            // paths meet.
+            yielded_at: match (self.yielded_at, other.yielded_at) {
+                (Some(left), Some(right)) => Some(left.min(right)),
+                (yielded, None) | (None, yielded) => yielded,
+            },
             listed_keys: self
                 .listed_keys
                 .iter()

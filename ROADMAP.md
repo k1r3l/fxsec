@@ -16,6 +16,7 @@ This file tracks known gaps and planned work. FXSEC004 is a bounded analysis; th
 - `TriggerEvent` with a static name runs the resource's local-only handlers of that event as helpers, with `source` naming no client; handlers that are also network events are analyzed on their own. Exports of the resource declared at file level with `exports('Name', fn)` are followed when called as `exports[GetCurrentResourceName()]:Name(...)` or through the resource's own name. Events and exports of other resources are not followed.
 - Server commands are analyzed from `RegisterCommand(name, handler, restricted)` with a function handler. A restricted flag other than the literal `true` leaves the command open; ACE grants in `server.cfg` are not read.
 - Server natives are recognized from a fixed catalog of weapon, health and armour, entity, spawn and routing bucket natives. The only entity guard recognized is an ownership check against `source` on a local; distance to the entity, entity type checks, and per-model allow lists are not.
+- A stale `source` is recognized after `Wait`, `Citizen.Wait`, `Citizen.Await`, `.await` calls and helpers that call them, and inside callbacks passed to `SetTimeout`, `CreateThread`, `PerformHttpRequest`, asynchronous SQL calls and client reply contracts. Callbacks of other calls are treated as running at once, and a yield inside an unresolved call is not seen.
 - State shared across events, resources, or restarts (cooldowns, business workflows) is not proved.
 
 ## Planned work

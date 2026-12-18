@@ -674,8 +674,18 @@ fn count_checks_that_do_not_cover_the_removal_pay_for_nothing() {
         9,
         "{findings:?}"
     );
+    // `count:after-wait` reads `source` after `Wait(1000)`, when it may
+    // name another player.
+    assert_eq!(
+        findings
+            .iter()
+            .filter(|finding| finding.message.contains("[stale-source]"))
+            .count(),
+        2,
+        "{findings:?}"
+    );
     // Counting a client-selected player's items makes the guard client data.
-    assert_eq!(findings.len(), 10, "{findings:?}");
+    assert_eq!(findings.len(), 12, "{findings:?}");
     assert!(
         findings
             .iter()
