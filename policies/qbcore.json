@@ -10,6 +10,9 @@
       "client_replies": [
         { "target": "QBCore.Functions.TriggerClientCallback", "callback": 3 }
       ],
+      "sensitive_columns": [
+        { "table": "players", "columns": ["money", "job", "gang", "metadata", "inventory"] }
+      ],
       "callbacks": [
         { "target": "QBCore.Functions.CreateCallback", "signature": "source_reply_payload" }
       ],

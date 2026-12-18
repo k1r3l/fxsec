@@ -406,3 +406,27 @@ fn validates_client_reply_contracts() {
         assert!(Policy::parse(invalid).is_err(), "{invalid}");
     }
 }
+
+#[test]
+fn validates_sql_parameters_and_sensitive_columns() {
+    let policy = Policy::parse(
+        r#"{"version":2,"frameworks":[{"id":"x","sql_queries":[{"target":"Db.exec","arguments":{"query":1,"parameters":2}}],"sensitive_columns":[{"table":"Characters","columns":["Cash","job"]}]}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        policy.sql_query("Db.exec").unwrap().arguments.parameters(),
+        Some(1)
+    );
+    assert!(policy.is_sensitive_column("characters", "cash"));
+    assert!(!policy.is_sensitive_column("characters", "skin"));
+    assert!(!policy.is_sensitive_column("vehicles", "cash"));
+
+    for invalid in [
+        r#"{"version":2,"frameworks":[{"id":"x","sql_queries":[{"target":"Db.exec","arguments":{"query":1,"parameters":1}}]}]}"#,
+        r#"{"version":2,"frameworks":[{"id":"x","sensitive_columns":[{"table":"bad-name","columns":["cash"]}]}]}"#,
+        r#"{"version":2,"frameworks":[{"id":"x","sensitive_columns":[{"table":"characters","columns":[]}]}]}"#,
+        r#"{"version":2,"frameworks":[{"id":"x","sensitive_columns":[{"table":"characters","columns":["cash","CASH"]}]}]}"#,
+    ] {
+        assert!(Policy::parse(invalid).is_err(), "{invalid}");
+    }
+}

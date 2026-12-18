@@ -66,10 +66,12 @@ exports = setmetatable({}, {
   end
 })
 
+local function sqlCall() return setmetatable({ await = noop }, { __call = noop }) end
 MySQL = {
-  query = { await = noop },
-  insert = { await = noop },
-  update = { await = noop }
+  query = sqlCall(),
+  insert = sqlCall(),
+  update = sqlCall(),
+  Async = { execute = noop }
 }
 lib = {
   callback = setmetatable({ register = function(name, fn) end, await = noop }, { __call = noop })
@@ -594,6 +596,60 @@ do
   RegisterNetEvent('sast:E1.49:shadowedPlayer', function(value)
     Player(source).state:set('isAdmin', value, true)
   end)
+end
+
+-- @case id=E1.50 class=1 expect=detect rule=client-value-to-sink severity=HIGH
+-- A client value written to the players' money column sets their balance.
+do
+  RegisterNetEvent('sast:E1.50:sqlMoney', function(money, citizenid)
+    MySQL.update('UPDATE players SET money = ? WHERE citizenid = ?', { money, citizenid })
+  end)
+end
+
+-- @case id=E1.51 class=1 expect=clean rule=client-value-to-sink
+-- A column no policy declares sensitive, such as a saved appearance.
+do
+  RegisterNetEvent('sast:E1.51:sqlSkin', function(skin)
+    MySQL.update('UPDATE playerskins SET skin = ? WHERE citizenid = ?', { skin, 'abc' })
+  end)
+end
+
+-- @case id=E1.52 class=1 expect=detect rule=client-value-to-sink severity=HIGH
+-- Named placeholders map to their keys.
+do
+  RegisterNetEvent('sast:E1.52:sqlNamedJob', function(job)
+    MySQL.Async.execute('UPDATE users SET job = @job WHERE identifier = @id', {
+      ['@job'] = job,
+      ['@id'] = 'license:abc'
+    })
+  end)
+end
+
+-- @case id=E1.53 class=1 expect=clean rule=client-value-to-sink
+-- A sensitive column written with a server value; the client only names
+-- the row through another column.
+do
+  RegisterNetEvent('sast:E1.53:sqlServerMoney', function(citizenid)
+    MySQL.update('UPDATE players SET money = ? WHERE citizenid = ?', { Config.startMoney, citizenid })
+  end)
+end
+
+-- @case id=E1.54 class=1 expect=detect rule=client-value-to-sink severity=HIGH
+-- An insert maps each value to its column.
+do
+  RegisterNetEvent('sast:E1.54:sqlInsertGroup', function(grade)
+    MySQL.insert('INSERT INTO player_groups (citizenid, `group`, type, grade) VALUES (?, ?, ?, ?)', {
+      'abc', 'police', 'job', grade
+    })
+  end)
+end
+
+-- @case id=E1.55 class=1 expect=ambiguous rule=client-value-to-sink max=LOW
+-- A restricted admin command that sets a job through SQL.
+do
+  RegisterCommand('sastsetjob', function(source, args)
+    MySQL.update('UPDATE players SET job = ? WHERE citizenid = ?', { args[2], args[1] })
+  end, true)
 end
 
 -- Class 2: client-controlled identity

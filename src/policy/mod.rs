@@ -19,8 +19,8 @@ use contracts::insert_contract;
 pub use contracts::{
     CallbackSignature, CallbackSpec, CheckArguments, ClientReplySpec, CooldownSpec, CoreObjectSpec,
     CountArguments, CountSelector, InventoryCheckSpec, InventoryCountSpec, PermissionArguments,
-    PermissionCheckSpec, PlayerMethodSpec, ServerConfigSpec, SinkArguments, SinkKind, SinkSpec,
-    SqlArguments, SqlQuerySpec,
+    PermissionCheckSpec, PlayerMethodSpec, SensitiveColumnsSpec, ServerConfigSpec, SinkArguments,
+    SinkKind, SinkSpec, SqlArguments, SqlQuerySpec,
 };
 use names::{valid_exclusion, valid_player_field, valid_resource, valid_target};
 
@@ -45,6 +45,7 @@ pub struct Policy {
     permission_checks: Vec<PermissionCheckSpec>,
     server_config: Vec<ServerConfigSpec>,
     sql_queries: Vec<SqlQuerySpec>,
+    sensitive_columns: Vec<SensitiveColumnsSpec>,
     inventory_counts: Vec<InventoryCountSpec>,
     inventory_checks: Vec<InventoryCheckSpec>,
 }
@@ -65,6 +66,7 @@ impl Default for Policy {
             permission_checks: Vec::new(),
             server_config: Vec::new(),
             sql_queries: Vec::new(),
+            sensitive_columns: Vec::new(),
             inventory_counts: Vec::new(),
             inventory_checks: Vec::new(),
         };
@@ -137,6 +139,8 @@ struct FrameworkDocument {
     #[serde(default)]
     sql_queries: Vec<SqlQuerySpec>,
     #[serde(default)]
+    sensitive_columns: Vec<SensitiveColumnsSpec>,
+    #[serde(default)]
     inventory_counts: Vec<InventoryCountSpec>,
     #[serde(default)]
     inventory_checks: Vec<InventoryCheckSpec>,
@@ -154,6 +158,7 @@ impl FrameworkDocument {
             + self.player_group_fields.len()
             + self.permission_checks.len()
             + self.sql_queries.len()
+            + self.sensitive_columns.len()
             + self.inventory_counts.len()
             + self.inventory_checks.len()
     }
@@ -275,6 +280,7 @@ impl Policy {
             + self.player_group_fields.len()
             + self.permission_checks.len()
             + self.sql_queries.len()
+            + self.sensitive_columns.len()
             + self.inventory_counts.len()
             + self.inventory_checks.len()
     }
@@ -354,6 +360,9 @@ impl Policy {
         }
         for query in framework.sql_queries {
             insert_contract(&mut self.sql_queries, query)?;
+        }
+        for columns in framework.sensitive_columns {
+            insert_contract(&mut self.sensitive_columns, columns)?;
         }
         for count in framework.inventory_counts {
             insert_contract(&mut self.inventory_counts, count)?;
@@ -486,6 +495,17 @@ impl Policy {
                 (!receiver.is_empty()).then_some((receiver, known))
             })
             .max_by_key(|(_, known)| (known.site.key().len(), !known.lookups.is_empty()))
+    }
+    /// Whether a policy declares `column` of `table` sensitive, ignoring
+    /// case as SQL does.
+    pub fn is_sensitive_column(&self, table: &str, column: &str) -> bool {
+        self.sensitive_columns.iter().any(|spec| {
+            spec.table.eq_ignore_ascii_case(table)
+                && spec
+                    .columns
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(column))
+        })
     }
     pub fn sql_query(&self, target: &str) -> Option<&SqlQuerySpec> {
         self.sql_queries.iter().find(|known| known.target == target)

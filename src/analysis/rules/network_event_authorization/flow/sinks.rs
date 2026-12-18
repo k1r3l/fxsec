@@ -482,6 +482,7 @@ impl FlowVisitor<'_> {
                 "sqli",
                 "Client-controlled value is interpolated into an SQL query.",
             );
+            self.inspect_sql_write(call, query, &arguments);
             return;
         }
 

@@ -30,6 +30,7 @@ mod payment;
 mod player_views;
 mod scopes;
 mod sinks;
+mod sql_writes;
 mod state;
 mod state_bags;
 mod syntax;

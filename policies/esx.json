@@ -11,6 +11,10 @@
         { "target": "ESX.TriggerClientCallback", "callback": 3 },
         { "target": "ESX.AwaitClientCallback" }
       ],
+      "sensitive_columns": [
+        { "table": "users", "columns": ["accounts", "group", "inventory", "job", "job_grade", "loadout", "metadata"] },
+        { "table": "addon_account_data", "columns": ["money"] }
+      ],
       "callbacks": [
         { "target": "ESX.RegisterServerCallback", "signature": "source_reply_payload" }
       ],

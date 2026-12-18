@@ -47,6 +47,7 @@ Each entry has an `id` and can contain these types of contracts:
 - `player_group_fields`
 - `permission_checks`
 - `sql_queries`
+- `sensitive_columns`
 - `inventory_counts`
 - `inventory_checks`
 
@@ -267,7 +268,7 @@ The bundled profiles declare `exports['qb-inventory']:HasItem`, QBCore `QBCore.F
 
 ### SQL Queries
 
-`sql_queries` declares database calls that execute one of their arguments as SQL text. FXSEC reports `sqli` when client-controlled data reaches that argument, for example through concatenation or `string.format`. Parameter tables in other arguments are not evaluated, so parameterized queries stay clean.
+`sql_queries` declares database calls that execute one of their arguments as SQL text. FXSEC reports `sqli` when client-controlled data reaches that argument, for example through concatenation or `string.format`. With `parameters`, the position of the table of values bound to the query's placeholders, FXSEC also checks which columns a parameterized write sets; see [Sensitive Columns](#sensitive-columns).
 
 ```json
 {
@@ -276,7 +277,7 @@ The bundled profiles declare `exports['qb-inventory']:HasItem`, QBCore `QBCore.F
         {
             "id": "ghmattimysql",
             "sql_queries": [
-                { "target": "exports.ghmattimysql.execute", "arguments": { "query": 1 } }
+                { "target": "exports.ghmattimysql.execute", "arguments": { "query": 1, "parameters": 2 } }
             ]
         }
     ]
@@ -286,6 +287,28 @@ The bundled profiles declare `exports['qb-inventory']:HasItem`, QBCore `QBCore.F
 Targets are matched exactly; there is no prefix matching. Export calls with a static bracket key, such as `exports['oxmysql']:query(...)`, match the dotted target `exports.oxmysql.query`.
 
 The bundled `oxmysql` profile covers the `MySQL` library (`query`, `single`, `scalar`, `update`, `insert`, `prepare`, and `rawExecute`, plain and `.await`), the mysql-async compatible `MySQL.Async.*` and `MySQL.Sync.*` functions (`fetchAll`, `fetchScalar`, `fetchSingle`, `execute`, `insert`, `prepare`), and the `exports.oxmysql` exports with their `_async` variants. Transactions are not modeled, because their single argument mixes query text with parameter values.
+
+### Sensitive Columns
+
+`sensitive_columns` names the columns of a database table that hold money, items, jobs, groups, or similar player state, which a client must not choose directly. When a parameterized write with static SQL text sets one of them from client data, FXSEC reports `client-value-to-sink` at High severity, or at Low behind a verified ACE check. Writes to other columns, such as a saved appearance, are not reported.
+
+```json
+{
+    "version": 2,
+    "frameworks": [
+        {
+            "id": "my_framework",
+            "sensitive_columns": [
+                { "table": "characters", "columns": ["cash", "bank", "job"] }
+            ]
+        }
+    ]
+}
+```
+
+FXSEC reads `UPDATE table SET column = ?, ...` and `INSERT INTO table (columns) VALUES (...)`, with `?` or named `@name` and `:name` placeholders, including a value such as `money + ?`. It needs the parameters as a table constructor in the call; other statements and values are not read. Table and column names are matched without regard to case. Several profiles may each declare columns of the same table.
+
+The bundled profiles declare the `players` columns `money`, `job`, `gang`, `metadata`, and `inventory` for QBCore and Qbox, Qbox's `player_groups` columns `group`, `type`, and `grade`, and for ESX the `users` columns `accounts`, `group`, `inventory`, `job`, `job_grade`, `loadout`, and `metadata`, and the `addon_account_data` column `money`, as their bundled SQL schemas define them.
 
 ### Network Callbacks
 
@@ -620,7 +643,7 @@ The current limits are:
 | Server configuration roots |       128 |
 | Framework contracts  |             256 |
 
-Framework contracts include callbacks, client replies, player lookups, sinks, player methods, core objects, player job and group fields, permission checks, SQL queries, and inventory counts. These limits apply to the combined policy, including built-in contracts.
+Framework contracts include callbacks, client replies, player lookups, sinks, player methods, core objects, player job and group fields, permission checks, SQL queries, sensitive columns, and inventory counts. These limits apply to the combined policy, including built-in contracts.
 
 Other validation requirements include:
 

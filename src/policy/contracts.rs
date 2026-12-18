@@ -191,11 +191,14 @@ pub struct SqlQuerySpec {
     pub arguments: SqlArguments,
 }
 
-/// One-based position of the SQL text argument.
+/// One-based positions of the SQL text argument and, optionally, of the
+/// table of values bound to its placeholders.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SqlArguments {
     query: ArgPosition,
+    #[serde(default)]
+    parameters: Option<ArgPosition>,
 }
 
 impl SqlArguments {
@@ -203,6 +206,20 @@ impl SqlArguments {
     pub fn query(&self) -> usize {
         self.query.index()
     }
+
+    /// Zero-based index of the bound values, when declared.
+    pub fn parameters(&self) -> Option<usize> {
+        self.parameters.map(ArgPosition::index)
+    }
+}
+
+/// Columns of a database table that hold money, items, jobs, groups or
+/// similar player state, which a client must not choose directly.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SensitiveColumnsSpec {
+    pub table: String,
+    pub columns: Vec<String>,
 }
 
 /// Where an inventory contract's call is found: a function `target`, whose
@@ -640,13 +657,50 @@ impl Contract for PermissionCheckSpec {
     }
 }
 
+impl Contract for SensitiveColumnsSpec {
+    const KIND: &'static str = "sensitive columns";
+    fn key(&self) -> &str {
+        &self.table
+    }
+    fn validate(&self) -> Result<()> {
+        let identifier = |name: &str| {
+            name.bytes()
+                .next()
+                .is_some_and(|byte| byte.is_ascii_alphabetic() || byte == b'_')
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        };
+        let mut seen = HashSet::new();
+        if !identifier(&self.table)
+            || self.columns.is_empty()
+            || !self
+                .columns
+                .iter()
+                .all(|column| identifier(column) && seen.insert(column.to_ascii_lowercase()))
+        {
+            bail!("invalid sensitive columns for table `{}`", self.table);
+        }
+        Ok(())
+    }
+    /// Profiles may each name columns of a shared table, such as `players`.
+    fn same_slot(&self, other: &Self) -> bool {
+        self == other
+    }
+}
+
 impl Contract for SqlQuerySpec {
     const KIND: &'static str = "SQL query";
     fn key(&self) -> &str {
         &self.target
     }
     fn validate(&self) -> Result<()> {
-        if !valid_target(&self.target) || !self.arguments.query.is_supported() {
+        if !valid_target(&self.target)
+            || !self.arguments.query.is_supported()
+            || self.arguments.parameters.is_some_and(|parameters| {
+                !parameters.is_supported() || parameters == self.arguments.query
+            })
+        {
             bail!("invalid SQL query contract `{}`", self.target);
         }
         Ok(())

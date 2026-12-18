@@ -3,6 +3,10 @@
   "frameworks": [
     {
       "id": "qbox",
+      "sensitive_columns": [
+        { "table": "players", "columns": ["money", "job", "gang", "metadata", "inventory"] },
+        { "table": "player_groups", "columns": ["group", "type", "grade"] }
+      ],
       "player_job_fields": ["PlayerData.job.name", "PlayerData.job.type"],
       "player_lookups": ["exports.qbx_core.GetPlayer", "exports.qbx_core.GetPlayerByCitizenId"],
       "sinks": [

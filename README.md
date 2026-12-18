@@ -92,7 +92,7 @@ Custom policies can define:
 - Network callback signatures.
 - Server calls that return a client's reply, such as ox_lib `lib.callback.await`.
 - Permission checks equivalent to `IsPlayerAceAllowed`.
-- Database calls that execute SQL text.
+- Database calls that execute SQL text, and the table columns that hold money, jobs, or inventories, so a client value written to them through a parameterized query is reported.
 - Inventory count reads, such as ox_inventory `Search(source, 'count', item)`, and item checks, such as qb-inventory `HasItem(source, item, amount)` and Qbox `Player.Functions.HasItem` with a list or map of items.
 - Server configuration tables, such as `Config`.
 - Money and inventory operations, as functions or as player object methods, with their argument roles.

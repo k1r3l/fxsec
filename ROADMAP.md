@@ -18,6 +18,7 @@ This file tracks known gaps and planned work. FXSEC004 is a bounded analysis; th
 - Server natives are recognized from a fixed catalog of weapon, health and armour, entity, spawn and routing bucket natives. The only entity guard recognized is an ownership check against `source` on a local; distance to the entity, entity type checks, and per-model allow lists are not.
 - A stale `source` is recognized after `Wait`, `Citizen.Wait`, `Citizen.Await`, `.await` calls and helpers that call them, and inside callbacks passed to `SetTimeout`, `CreateThread`, `PerformHttpRequest`, asynchronous SQL calls and client reply contracts. Callbacks of other calls are treated as running at once, and a yield inside an unresolved call is not seen.
 - State bag writes are recognized on `Player(...).state`, `Entity(...).state` and `GlobalState` directly; a state bag kept in a local, such as `local state = Player(src).state`, is not followed. Every client value written to a state bag is reported at the same severity; which keys other scripts rely on is not modeled.
+- Parameterized SQL writes are read only for static `UPDATE ... SET` and `INSERT INTO ... VALUES` text with the parameters as a table constructor in the call; JSON functions that change one field of a sensitive column, and the row a client names in the `WHERE` clause, are not modeled.
 - State shared across events, resources, or restarts (cooldowns, business workflows) is not proved.
 
 ## Planned work

@@ -1,0 +1,2 @@
+# Exclude SAST fixtures from GitHub language statistics
+fixtures/** linguist-vendored
