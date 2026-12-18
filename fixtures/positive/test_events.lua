@@ -759,6 +759,39 @@ do
   end)
 end
 
+-- @case id=E1.64 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- Varargs read into locals are client data.
+do
+  RegisterNetEvent('sast:E1.64:varargLocals', function(...)
+    local account, amount = ...
+    exports.qbx_core:AddMoney(source, account, amount)
+  end)
+end
+
+-- @case id=E1.65 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- A helper's varargs carry the arguments its caller passed.
+do
+  local function pay(src, ...)
+    local amount = select(1, ...)
+    exports.qbx_core:AddMoney(src, 'cash', amount)
+  end
+  RegisterNetEvent('sast:E1.65:varargHelper', function(value)
+    pay(source, value)
+  end)
+end
+
+-- @case id=E1.66 class=1 expect=clean rule=client-value-to-sink
+-- A helper's varargs filled with server values are server data.
+do
+  local function pay(src, ...)
+    local amount = select(1, ...)
+    exports.qbx_core:AddMoney(src, 'cash', amount)
+  end
+  RegisterNetEvent('sast:E1.66:serverVararg', function(...)
+    pay(source, Config.jobReward)
+  end)
+end
+
 -- Class 2: client-controlled identity
 
 -- @case id=E2.01 class=2 expect=detect rule=client-identity severity=HIGH
@@ -3150,7 +3183,7 @@ do
   end)
 end
 
--- @case id=G4.01 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL gap=4
+-- @case id=G4.01 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
 -- varargs of a network event are client data.
 do
   RegisterNetEvent('gap4:pay', function(...)

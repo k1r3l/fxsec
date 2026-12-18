@@ -207,6 +207,10 @@ impl<'a> FlowVisitor<'a> {
                 })
                 .fold(ValueFact::ServerDerived, ValueFact::join),
             Expression::FunctionCall(call) => self.call_result_fact(call),
+            // The varargs of the function being analyzed.
+            Expression::Symbol(token) if token.token().to_string() == "..." => {
+                self.facts.get("...").copied().unwrap_or(ValueFact::Unknown)
+            }
             Expression::Number(_) | Expression::String(_) | Expression::Symbol(_) => {
                 ValueFact::ServerDerived
             }
@@ -719,7 +723,7 @@ impl<'a> FlowVisitor<'a> {
             let name = name.token().to_string();
             self.bind_local(
                 name.clone(),
-                values.get(index).copied().unwrap_or(ValueFact::Unknown),
+                Self::assigned_fact(assignment.expressions(), &values, index),
             );
             if let Some(expression) = assignment.expressions().iter().nth(index) {
                 self.record_purchase_binding(&name, expression);
@@ -730,6 +734,26 @@ impl<'a> FlowVisitor<'a> {
             if let Some(fields) = fields.get(index) {
                 self.bind_table_fields(&name, fields);
             }
+        }
+    }
+
+    /// The fact of the `index`-th target of an assignment: the matching
+    /// value, or, past the values, what a final call or `...` may supply.
+    fn assigned_fact(
+        expressions: &full_moon::ast::punctuated::Punctuated<Expression>,
+        values: &[ValueFact],
+        index: usize,
+    ) -> ValueFact {
+        if let Some(fact) = values.get(index) {
+            return *fact;
+        }
+        match (expressions.iter().last(), values.last()) {
+            (Some(Expression::Symbol(token)), Some(fact)) if token.token().to_string() == "..." => {
+                *fact
+            }
+            (Some(Expression::FunctionCall(_)), Some(fact)) if fact.is_client_influenced() => *fact,
+            (None, _) => ValueFact::ServerDerived,
+            _ => ValueFact::Unknown,
         }
     }
 
@@ -772,7 +796,7 @@ impl<'a> FlowVisitor<'a> {
         for (index, variable) in assignment.variables().iter().enumerate() {
             self.inspect_state_bag_assignment(variable, assignment.expressions().iter().nth(index));
             self.observe_state_write(variable, assignment.expressions().iter().nth(index));
-            let fact = values.get(index).copied().unwrap_or(ValueFact::Unknown);
+            let fact = Self::assigned_fact(assignment.expressions(), &values, index);
             let definitely_replaces_native = assignment
                 .expressions()
                 .iter()
@@ -1407,9 +1431,21 @@ impl<'a> FlowVisitor<'a> {
             closure_parameters: HashMap::new(),
             shared: Rc::clone(&self.shared),
         };
-        for (parameter, fact) in helper.parameters().iter().zip(argument_facts) {
-            if let full_moon::ast::Parameter::Name(name) = parameter {
-                child.bind(name.token().to_string(), fact);
+        let mut argument_facts = argument_facts.into_iter();
+        for parameter in helper.parameters() {
+            match parameter {
+                full_moon::ast::Parameter::Name(name) => {
+                    let fact = argument_facts.next().unwrap_or(ValueFact::ServerDerived);
+                    child.bind(name.token().to_string(), fact);
+                }
+                // `...` holds the remaining arguments.
+                full_moon::ast::Parameter::Ellipsis(_) => {
+                    let fact = argument_facts
+                        .by_ref()
+                        .fold(ValueFact::ServerDerived, ValueFact::join);
+                    child.bind(String::from("..."), fact);
+                }
+                _ => {}
             }
         }
         child

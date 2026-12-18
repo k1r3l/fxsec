@@ -136,7 +136,11 @@ fn build_handler_with_signature(
                 name: name.token().to_string(),
                 trust: parameter_trust(signature, index),
             }),
-            Parameter::Ellipsis(_) => None,
+            // `...` holds the arguments past the named ones.
+            Parameter::Ellipsis(_) => Some(HandlerParameter {
+                name: String::from("..."),
+                trust: parameter_trust(signature, index),
+            }),
             _ => None,
         })
         .collect();
