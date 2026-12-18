@@ -94,6 +94,13 @@ pub(super) struct Guards {
     /// The checked table, once the path cleared that entry with no yield
     /// since the check.
     pub(super) state_consumed: Option<String>,
+    /// Locals bound to the triggering player's entry of a cross-event
+    /// table, as `job` after `local job = ActiveJobs[src]`, by name.
+    pub(super) state_entry_locals: HashMap<String, String>,
+    /// Rewards paid after an entry was checked and before it was cleared,
+    /// by their index in `SharedState`; each is credited only if the path
+    /// clears the entry before it ends, yields or raises an error.
+    pub(super) state_awaiting: std::collections::BTreeSet<usize>,
 }
 
 /// What the current path has proven about payment for a grant: a catalog
@@ -210,6 +217,17 @@ impl Guards {
             payment: self.payment.join(&other.payment),
             state_token: same_option(&self.state_token, &other.state_token),
             state_consumed: same_option(&self.state_consumed, &other.state_consumed),
+            state_entry_locals: self
+                .state_entry_locals
+                .iter()
+                .filter(|(name, table)| other.state_entry_locals.get(*name) == Some(*table))
+                .map(|(name, table)| (name.clone(), table.clone()))
+                .collect(),
+            state_awaiting: self
+                .state_awaiting
+                .union(&other.state_awaiting)
+                .copied()
+                .collect(),
         }
     }
 }

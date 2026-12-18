@@ -50,9 +50,33 @@ pub(super) struct SharedState {
     state_arms: RefCell<HashMap<Site, Option<BTreeSet<String>>>>,
     /// Rewards held back, and the table whose entry their path cleared.
     deferred: RefCell<Vec<(Finding, String)>>,
+    /// Rewards paid after an entry was checked but before it was cleared,
+    /// and the table of the entry.
+    awaiting: RefCell<Vec<(Finding, String)>>,
+    /// Indexes into `awaiting` of rewards some path cleared the entry
+    /// after, and of rewards some path left without clearing it.
+    cleared: RefCell<HashSet<usize>>,
+    uncleared: RefCell<HashSet<usize>>,
 }
 
 impl SharedState {
+    /// Holds back, like a reward paid after the clear, each reward whose
+    /// entry every path cleared before leaving the event, and returns the
+    /// others.
+    pub(super) fn settle_awaiting_rewards(&self) -> Vec<Finding> {
+        let cleared = self.cleared.borrow();
+        let uncleared = self.uncleared.borrow();
+        let mut reported = Vec::new();
+        for (index, (finding, table)) in self.awaiting.take().into_iter().enumerate() {
+            if cleared.contains(&index) && !uncleared.contains(&index) {
+                self.deferred.borrow_mut().push((finding, table));
+            } else {
+                reported.push(finding);
+            }
+        }
+        reported
+    }
+
     /// The held-back rewards whose table is not protected at every place
     /// that sets an entry.
     pub(super) fn unprotected_rewards(&self, tables: &StateTables) -> Vec<Finding> {
@@ -92,6 +116,86 @@ fn table_is_protected(
 }
 
 impl FlowVisitor<'_> {
+    /// Notes that the current path leaves the event, yields, or may raise
+    /// an error: rewards still waiting for their entry to be cleared will
+    /// not see it cleared in time.
+    pub(super) fn end_state_path(&mut self) {
+        let awaiting = std::mem::take(&mut self.guards.state_awaiting);
+        self.shared.uncleared.borrow_mut().extend(awaiting);
+    }
+
+    /// Records `local job = ActiveJobs[src]`.
+    pub(super) fn record_state_entry_local(&mut self, name: &str, value: &Expression) {
+        if let Expression::Var(variable) = without_parentheses(value)
+            && let Some(table) = self.player_entry(variable)
+        {
+            self.guards
+                .state_entry_locals
+                .insert(name.to_owned(), table);
+        }
+    }
+
+    /// The table whose entry for the triggering player `variable` reads:
+    /// `T[src]`, or a local bound to it.
+    fn entry_table(&self, variable: &Var) -> Option<String> {
+        match variable {
+            Var::Name(name) => self
+                .guards
+                .state_entry_locals
+                .get(&name.token().to_string())
+                .cloned(),
+            _ => self.player_entry(variable),
+        }
+    }
+
+    /// The table of an entry the condition indexes further whenever it is
+    /// evaluated, as `ActiveJobs[src].stage` in `ActiveJobs[src].stage ~=
+    /// 2`: indexing a missing entry raises an error, so past the condition
+    /// the entry exists.
+    fn always_indexed_entry(&self, expression: &Expression) -> Option<String> {
+        match expression {
+            Expression::Parentheses { expression, .. }
+            | Expression::UnaryOperator { expression, .. } => self.always_indexed_entry(expression),
+            Expression::BinaryOperator {
+                lhs,
+                binop: BinOp::And(_) | BinOp::Or(_),
+                ..
+            } => self.always_indexed_entry(lhs),
+            Expression::BinaryOperator { lhs, rhs, .. } => self
+                .always_indexed_entry(lhs)
+                .or_else(|| self.always_indexed_entry(rhs)),
+            Expression::Var(Var::Expression(variable)) => {
+                let full_moon::ast::Prefix::Name(root) = variable.prefix() else {
+                    return None;
+                };
+                let suffixes = variable.suffixes().collect::<Vec<_>>();
+                let root = root.token().to_string();
+                if let Some(table) = self.guards.state_entry_locals.get(&root) {
+                    return (!suffixes.is_empty()).then(|| table.clone());
+                }
+                // `T[src]` followed by at least one more index.
+                let [first, _, ..] = suffixes.as_slice() else {
+                    return None;
+                };
+                let full_moon::ast::Suffix::Index(full_moon::ast::Index::Brackets {
+                    expression: key,
+                    ..
+                }) = first
+                else {
+                    return None;
+                };
+                (self.fact(key) == ValueFact::TrustedSource
+                    && !self.parameter_names.contains(&root)
+                    && !self
+                        .local_scopes
+                        .iter()
+                        .any(|scope| scope.contains_key(&root)))
+                .then_some(root)
+            }
+            _ => None,
+        }
+    }
+
     /// Notes the table a condition proves holds an entry for the
     /// triggering player on the path where it has `truth`.
     pub(super) fn record_state_token(&mut self, condition: &Expression, truth: bool) {
@@ -112,6 +216,11 @@ impl FlowVisitor<'_> {
         }) {
             self.guards.state_token = Some(table);
             self.guards.state_consumed = None;
+        } else if let Some(table) = self.always_indexed_entry(condition)
+            && self.guards.state_token.as_ref() != Some(&table)
+        {
+            self.guards.state_token = Some(table);
+            self.guards.state_consumed = None;
         }
     }
 
@@ -120,13 +229,13 @@ impl FlowVisitor<'_> {
     /// either way round.
     fn state_entry_atom(&self, atom: &Expression, truth: bool) -> Option<String> {
         match without_parentheses(atom) {
-            Expression::Var(variable) if truth => self.player_entry(variable),
+            Expression::Var(variable) if truth => self.entry_table(variable),
             Expression::BinaryOperator { lhs, binop, rhs } => {
                 let (entry, other) = match (without_parentheses(lhs), without_parentheses(rhs)) {
                     (Expression::Var(variable), other) | (other, Expression::Var(variable))
-                        if self.player_entry(variable).is_some() =>
+                        if self.entry_table(variable).is_some() =>
                     {
-                        (self.player_entry(variable)?, other)
+                        (self.entry_table(variable)?, other)
                     }
                     _ => return None,
                 };
@@ -168,6 +277,23 @@ impl FlowVisitor<'_> {
         let entry = self.player_entry(variable);
         if clears_entry(value) {
             if entry.is_some() && self.guards.state_token == entry {
+                let awaiting = self.shared.awaiting.borrow();
+                let cleared = self
+                    .guards
+                    .state_awaiting
+                    .iter()
+                    .copied()
+                    .filter(|index| {
+                        awaiting
+                            .get(*index)
+                            .is_some_and(|(_, waits)| *waits == table)
+                    })
+                    .collect::<Vec<_>>();
+                drop(awaiting);
+                for index in cleared {
+                    self.guards.state_awaiting.remove(&index);
+                    self.shared.cleared.borrow_mut().insert(index);
+                }
                 self.guards.state_consumed = entry;
             }
             return;
@@ -210,12 +336,17 @@ impl FlowVisitor<'_> {
             "unguarded-reward",
             detail,
         );
-        match self.guards.state_credit() {
-            Some(table) => {
-                let table = table.to_owned();
-                self.shared.deferred.borrow_mut().push((finding, table));
-            }
-            None => self.findings.push(finding),
+        if let Some(table) = self.guards.state_credit() {
+            let table = table.to_owned();
+            self.shared.deferred.borrow_mut().push((finding, table));
+        } else if let Some(table) = self.guards.state_token.clone() {
+            // Checked but not yet cleared: credited only if the path clears
+            // the entry before it leaves the event.
+            let mut awaiting = self.shared.awaiting.borrow_mut();
+            awaiting.push((finding, table));
+            self.guards.state_awaiting.insert(awaiting.len() - 1);
+        } else {
+            self.findings.push(finding);
         }
     }
 }

@@ -58,6 +58,7 @@ impl FlowVisitor<'_> {
                 self.definitely_rebound_paths.extend(saved.iter().cloned());
             }
             self.invalidate_purchase_name(&name);
+            self.guards.state_entry_locals.remove(&name);
             self.invalidate_player_views(&name);
             self.invalidate_count_local(&name);
             self.guards.distance_locals.remove(&name);

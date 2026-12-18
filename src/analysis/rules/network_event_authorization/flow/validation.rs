@@ -36,8 +36,13 @@ impl FlowVisitor<'_> {
     /// holds, as `if not cond then error() end` would.
     pub(super) fn apply_stopping_call(&mut self, call: &FunctionCall) {
         match call_or_method_target(call).as_deref() {
-            Some("error") if self.is_builtin("error") => self.terminated = true,
+            Some("error") if self.is_builtin("error") => {
+                self.end_state_path();
+                self.terminated = true;
+            }
             Some("assert") if self.is_builtin("assert") => {
+                // A failed assertion ends the event here.
+                self.end_state_path();
                 let arguments = call_or_method_arguments(call);
                 let Some(condition) = arguments.first() else {
                     // `assert()` raises "value expected".

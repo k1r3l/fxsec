@@ -38,9 +38,9 @@ mod validation;
 use cooldowns::{cooldown_slot, elapsed_cooldown};
 use state::{Guards, ValueFact, join_branch_facts};
 use syntax::{
-    block_may_yield, block_returns, call_or_method_arguments, call_or_method_target,
-    numeric_for_runs, static_field_path, static_number, static_truth, variable_root_name,
-    without_parentheses,
+    block_contains_return, block_may_yield, block_returns, call_or_method_arguments,
+    call_or_method_target, numeric_for_runs, static_field_path, static_number, static_truth,
+    variable_root_name, without_parentheses,
 };
 
 pub(super) fn analyze(model: &EventModel, policy: &Policy, resource_name: &str) -> Vec<Finding> {
@@ -72,6 +72,9 @@ pub(super) fn analyze(model: &EventModel, policy: &Policy, resource_name: &str) 
                 Rc::clone(&shared),
             );
             visitor.analyze_block(handler.body.block());
+            if !visitor.terminated {
+                visitor.end_state_path();
+            }
             visitor.findings
         })
         .collect::<Vec<_>>();
@@ -89,6 +92,7 @@ pub(super) fn analyze(model: &EventModel, policy: &Policy, resource_name: &str) 
             },
         });
     }
+    findings.extend(shared.settle_awaiting_rewards());
     findings.extend(shared.unprotected_rewards(model.state_tables()));
     findings
 }
@@ -129,6 +133,9 @@ struct FlowVisitor<'a> {
     closure_parameters: HashMap<usize, Option<(ValueFact, bool)>>,
     /// What the analyses of all handlers of the resource share.
     shared: Rc<cross_event::SharedState>,
+    /// Whether this visitor analyzes a handler itself, where a `return`
+    /// ends the event, rather than a function it calls.
+    is_root: bool,
 }
 
 impl<'a> FlowVisitor<'a> {
@@ -186,6 +193,7 @@ impl<'a> FlowVisitor<'a> {
             helper_returns: None,
             closure_parameters: HashMap::new(),
             shared,
+            is_root: true,
         }
     }
 
@@ -267,6 +275,7 @@ impl<'a> FlowVisitor<'a> {
         if self.guards.state_consumed.is_none() {
             self.guards.state_token = None;
         }
+        self.end_state_path();
         self.guards.yielded_at = Some(self.guards.yielded_at.map_or(at, |known| known.min(at)));
     }
 
@@ -505,6 +514,7 @@ impl<'a> FlowVisitor<'a> {
 
     fn bind(&mut self, name: String, fact: ValueFact) {
         self.invalidate_purchase_name(&name);
+        self.guards.state_entry_locals.remove(&name);
         self.invalidate_player_views(&name);
         self.invalidate_count_local(&name);
         self.guards.distance_locals.remove(&name);
@@ -681,6 +691,9 @@ impl<'a> FlowVisitor<'a> {
                     points.push(point);
                 }
             }
+            if self.is_root {
+                self.end_state_path();
+            }
             self.terminated = true;
         }
         self.exit_scope();
@@ -730,6 +743,7 @@ impl<'a> FlowVisitor<'a> {
                 self.record_player_view(&name, expression);
                 self.record_count_local(&name, expression);
                 self.record_distance_local(&name, expression);
+                self.record_state_entry_local(&name, expression);
             }
             if let Some(fields) = fields.get(index) {
                 self.bind_table_fields(&name, fields);
@@ -963,6 +977,7 @@ impl<'a> FlowVisitor<'a> {
             helper_returns: None,
             closure_parameters: HashMap::new(),
             shared: Rc::clone(&self.shared),
+            is_root: false,
         };
         child.guards.yielded_at = after_yield.then_some((0, 0));
         child.local_scopes.push(HashMap::new());
@@ -1343,6 +1358,13 @@ impl<'a> FlowVisitor<'a> {
             let end = call.end_position().unwrap_or_default();
             self.mark_yield((end.line(), end.character()));
         }
+        // A helper that cannot return early leaves the entry it cleared
+        // cleared for its caller.
+        if !child.terminated && !block_contains_return(helper.block()) {
+            self.guards.state_token = child.guards.state_token;
+            self.guards.state_consumed = child.guards.state_consumed;
+            self.guards.state_awaiting = child.guards.state_awaiting;
+        }
         self.active_helpers.remove(&target);
     }
 
@@ -1430,6 +1452,7 @@ impl<'a> FlowVisitor<'a> {
             helper_returns: None,
             closure_parameters: HashMap::new(),
             shared: Rc::clone(&self.shared),
+            is_root: false,
         };
         let mut argument_facts = argument_facts.into_iter();
         for parameter in helper.parameters() {
