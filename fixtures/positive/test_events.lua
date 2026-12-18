@@ -77,6 +77,10 @@ lib = {
 function SetTimeout(ms, fn) end
 function GetConvar(name, default) return default end
 promise = { new = function() return {} end }
+local function stateBag() return { set = function() end } end
+function Player(id) return { state = stateBag() } end
+function Entity(id) return { state = stateBag() } end
+GlobalState = stateBag()
 function GetHashKey(name) return 0 end
 function CreateVehicle(...) return 0 end
 function GiveWeaponToPed(...) end
@@ -550,6 +554,48 @@ do
   end)
 end
 
+-- @case id=E1.45 class=1 expect=detect rule=client-value-to-sink severity=MEDIUM
+-- Assigning a state bag field writes it as `set` does.
+do
+  RegisterNetEvent('sast:E1.45:stateAssign', function(job)
+    Player(source).state.job = job
+  end)
+end
+
+-- @case id=E1.46 class=1 expect=detect rule=client-value-to-sink severity=MEDIUM
+-- GlobalState is shared with every script and client.
+do
+  RegisterNetEvent('sast:E1.46:globalState', function(weather)
+    GlobalState:set('weather', weather, true)
+  end)
+end
+
+-- @case id=E1.47 class=1 expect=clean rule=client-value-to-sink
+-- A value the server chooses may be written to the player's state.
+do
+  RegisterNetEvent('sast:E1.47:serverState', function()
+    Player(source).state:set('busy', true, true)
+  end)
+end
+
+-- @case id=E1.48 class=1 expect=clean rule=client-value-to-sink
+-- A client choice checked against a server list is an allowed choice.
+do
+  RegisterNetEvent('sast:E1.48:listedState', function(channel)
+    if not Config.radioChannels[channel] then return end
+    Player(source).state:set('radioChannel', channel, true)
+  end)
+end
+
+-- @case id=E1.49 class=1 expect=clean rule=client-value-to-sink strict=yes
+-- A local named Player is not FiveM's.
+do
+  local Player = function(id) return { state = { set = function() end } } end
+  RegisterNetEvent('sast:E1.49:shadowedPlayer', function(value)
+    Player(source).state:set('isAdmin', value, true)
+  end)
+end
+
 -- Class 2: client-controlled identity
 
 -- @case id=E2.01 class=2 expect=detect rule=client-identity severity=HIGH
@@ -738,6 +784,14 @@ do
   RegisterNetEvent('sast:E2.19:helperWait', function()
     pause()
     exports.qbx_core:AddMoney(source, 'cash', Config.reward)
+  end)
+end
+
+-- @case id=E2.20 class=2 expect=detect rule=client-identity severity=MEDIUM
+-- The client chooses whose state bag changes.
+do
+  RegisterNetEvent('sast:E2.20:otherPlayerState', function(target)
+    Player(target).state:set('cuffed', true, true)
   end)
 end
 
@@ -2691,7 +2745,7 @@ do
   end)
 end
 
--- @case id=G2.05 class=5 expect=detect rule=client-value-to-sink severity=MEDIUM gap=2.4
+-- @case id=G2.05 class=5 expect=detect rule=client-value-to-sink severity=MEDIUM
 -- a replicated state bag written with client data.
 do
   RegisterNetEvent('gap24:state', function(value)

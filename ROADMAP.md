@@ -17,6 +17,7 @@ This file tracks known gaps and planned work. FXSEC004 is a bounded analysis; th
 - Server commands are analyzed from `RegisterCommand(name, handler, restricted)` with a function handler. A restricted flag other than the literal `true` leaves the command open; ACE grants in `server.cfg` are not read.
 - Server natives are recognized from a fixed catalog of weapon, health and armour, entity, spawn and routing bucket natives. The only entity guard recognized is an ownership check against `source` on a local; distance to the entity, entity type checks, and per-model allow lists are not.
 - A stale `source` is recognized after `Wait`, `Citizen.Wait`, `Citizen.Await`, `.await` calls and helpers that call them, and inside callbacks passed to `SetTimeout`, `CreateThread`, `PerformHttpRequest`, asynchronous SQL calls and client reply contracts. Callbacks of other calls are treated as running at once, and a yield inside an unresolved call is not seen.
+- State bag writes are recognized on `Player(...).state`, `Entity(...).state` and `GlobalState` directly; a state bag kept in a local, such as `local state = Player(src).state`, is not followed. Every client value written to a state bag is reported at the same severity; which keys other scripts rely on is not modeled.
 - State shared across events, resources, or restarts (cooldowns, business workflows) is not proved.
 
 ## Planned work

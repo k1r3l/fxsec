@@ -238,7 +238,7 @@ impl<'a> SinkCall<'a> {
 impl FlowVisitor<'_> {
     pub(super) fn report(
         &mut self,
-        call: &FunctionCall,
+        call: &impl Node,
         severity: Severity,
         category: &'static str,
         detail: &str,
@@ -294,9 +294,9 @@ impl FlowVisitor<'_> {
     /// operation is usually an intended administrative tool, but FXSEC cannot
     /// tell whether the permission is reserved for trusted staff, so the
     /// finding is kept at Low severity and asks for manual review.
-    fn report_asset(
+    pub(super) fn report_asset(
         &mut self,
-        call: &FunctionCall,
+        call: &impl Node,
         severity: Severity,
         category: &'static str,
         detail: &str,
@@ -485,7 +485,11 @@ impl FlowVisitor<'_> {
             return;
         }
 
-        if let Some(native) = NATIVE_SINKS.iter().find(|native| native.name == target) {
+        if let Some(native) = NATIVE_SINKS
+            .iter()
+            .find(|native| native.name == target)
+            .filter(|_| !self.local_names.contains(&target))
+        {
             self.inspect_native_sink(call, native, &arguments);
             return;
         }

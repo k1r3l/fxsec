@@ -115,6 +115,8 @@ A scan without findings means that FXSEC found none of the patterns it models; i
 
 FiveM server natives are sinks too. Client data reaching weapon and ammunition natives such as `GiveWeaponToPed`, health and armour natives, or the model of `CreateVehicle`, `CreatePed` or `CreateObject` is reported, and so is a weapon native with no authorization guard. A client-chosen entity, such as `NetworkGetEntityFromNetworkId(netId)`, reported as `[client-entity]`, may be deleted, moved or frozen only after a check that the client owns it, `NetworkGetEntityOwner(entity) == source`.
 
+State bags are sinks as well: client data written to `Player(id).state`, `Entity(entity).state` or `GlobalState`, with `:set` or by assigning a field, is reported, since other scripts trust what the server writes there, and so is a write to the state bag of a player or entity the client chose.
+
 `source` is a global that FiveM sets for each event, so after a handler yields, another event may have changed it. A read of `source` after `Wait`, `Citizen.Await` or a `.await` call, in a later iteration of a loop that waits, or inside a deferred callback such as `SetTimeout` or an asynchronous database callback, is reported as `[stale-source]`. A copy taken first, as `local src = source`, keeps naming the triggering player.
 
 Server commands registered with `RegisterCommand` are analyzed like network events: any player can run one, and its arguments are client data. A command registered with the literal `true` as its restricted flag runs only for players allowed its `command.<name>` ACE, so it is treated like a verified ACE check; FXSEC cannot see whether `server.cfg` grants that ACE broadly. Code that runs only when `source` is `0`, the server console, is treated the same way.

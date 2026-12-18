@@ -31,6 +31,7 @@ mod player_views;
 mod scopes;
 mod sinks;
 mod state;
+mod state_bags;
 mod syntax;
 use cooldowns::{cooldown_slot, elapsed_cooldown};
 use state::{Guards, ValueFact, join_branch_facts};
@@ -759,6 +760,7 @@ impl<'a> FlowVisitor<'a> {
             .map(|expression| self.table_field_facts(expression))
             .collect::<Vec<_>>();
         for (index, variable) in assignment.variables().iter().enumerate() {
+            self.inspect_state_bag_assignment(variable, assignment.expressions().iter().nth(index));
             let fact = values.get(index).copied().unwrap_or(ValueFact::Unknown);
             let definitely_replaces_native = assignment
                 .expressions()
@@ -1142,6 +1144,9 @@ impl<'a> FlowVisitor<'a> {
     }
 
     fn inspect_function_call(&mut self, call: &FunctionCall) {
+        if self.inspect_state_bag_call(call) {
+            return;
+        }
         let arguments = call_or_method_arguments(call)
             .iter()
             .map(|argument| self.fact(argument))
