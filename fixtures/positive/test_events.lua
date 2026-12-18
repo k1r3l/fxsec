@@ -846,6 +846,20 @@ do
   end)
 end
 
+-- @case id=E1.70 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- A global helper declared in a configuration branch is followed: if the
+-- branch did not run, the call fails instead.
+do
+  if Config.enablePayouts then
+    function SastPayE170(src, amount)
+      exports.qbx_core:AddMoney(src, 'cash', amount)
+    end
+  end
+  RegisterNetEvent('sast:E1.70:conditionalHelper', function(amount)
+    SastPayE170(source, amount)
+  end)
+end
+
 -- Class 2: client-controlled identity
 
 -- @case id=E2.01 class=2 expect=detect rule=client-identity severity=HIGH
@@ -1042,6 +1056,17 @@ end
 do
   RegisterNetEvent('sast:E2.20:otherPlayerState', function(target)
     Player(target).state:set('cuffed', true, true)
+  end)
+end
+
+-- @case id=E2.21 class=2 expect=detect rule=client-entity severity=MEDIUM
+-- A native redefined only in a debug branch may still be the native.
+do
+  if Config.debug then
+    function DeleteEntity(entity) print('delete', entity) end
+  end
+  RegisterNetEvent('sast:E2.21:conditionalNative', function(netId)
+    DeleteEntity(NetworkGetEntityFromNetworkId(netId))
   end)
 end
 
@@ -1375,6 +1400,19 @@ do
     local player = exports.qbx_core:GetPlayer(source)
     if not player or player.PlayerData.job.grade.level < 2 then return end
     exports.ox_inventory:AddItem(source, 'weapon_pistol', 1)
+  end)
+end
+
+-- @case id=E3.31 class=3 expect=detect rule=missing-authorization severity=MEDIUM
+-- A permission helper declared in a branch may not be the function called,
+-- so it proves no authorization.
+do
+  if Config.useAce then
+    function SastIsAdminE331(src) return IsPlayerAceAllowed(src, 'fxsec.admin') end
+  end
+  RegisterNetEvent('sast:E3.31:conditionalGuard', function()
+    if not SastIsAdminE331(source) then return end
+    GiveWeaponToPed(GetPlayerPed(source), 'WEAPON_PISTOL', 50, false, true)
   end)
 end
 
@@ -3485,6 +3523,24 @@ do
   RegisterNetEvent('gap4:pay', function(...)
     local args = { ... }
     exports.qbx_core:AddMoney(source, 'cash', args[1])
+  end)
+end
+
+-- @case id=G4.02 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL gap=4.2
+-- A global helper defined in each branch of an if/else is unknown, so
+-- neither definition is followed.
+do
+  if Config.useBank then
+    function SastPayG402(src, amount)
+      exports.qbx_core:AddMoney(src, 'bank', 100)
+    end
+  else
+    function SastPayG402(src, amount)
+      exports.qbx_core:AddMoney(src, 'cash', amount)
+    end
+  end
+  RegisterNetEvent('gap42:pay', function(amount)
+    SastPayG402(source, amount)
   end)
 end
 

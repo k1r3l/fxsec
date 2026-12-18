@@ -56,6 +56,7 @@ pub(super) fn analyze(model: &EventModel, policy: &Policy, resource_name: &str) 
                 core_aliases: handler.core_aliases.clone(),
                 local_names: handler.local_names.clone(),
                 path: handler.path.clone(),
+                conditional: false,
             });
     }
     let shared = Rc::new(cross_event::SharedState::default());
@@ -1233,7 +1234,13 @@ impl<'a> FlowVisitor<'a> {
             self.inspect_sink(call);
             return;
         };
+        let conditional = global.is_some_and(|global| global.conditional);
         self.follow_helper(call, target, helper, global, arguments, false);
+        if conditional {
+            // Without the branch that declared it, the name keeps what it
+            // held before, such as a native sink.
+            self.inspect_sink(call);
+        }
     }
 
     /// The export `name` that `call` invokes on this resource, as
@@ -1504,6 +1511,11 @@ impl<'a> FlowVisitor<'a> {
             return None;
         }
         let (helper, global) = self.resolve_helper(&target, call)?;
+        // A function declared in a branch may not be the one called, so it
+        // proves no guard.
+        if global.is_some_and(|global| global.conditional) {
+            return None;
+        }
         let mut active_helpers = self.active_helpers.clone();
         active_helpers.insert(target);
         let arguments = call_or_method_arguments(call)

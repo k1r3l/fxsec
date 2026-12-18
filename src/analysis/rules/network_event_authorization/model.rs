@@ -73,6 +73,10 @@ pub(crate) struct GlobalFunction {
     pub core_aliases: HashMap<String, String>,
     pub local_names: HashSet<String>,
     pub path: PathBuf,
+    /// Declared in a branch at file level, so the name may instead hold
+    /// whatever it held before, such as a native, if the branch did not
+    /// run.
+    pub conditional: bool,
 }
 
 #[derive(Default)]

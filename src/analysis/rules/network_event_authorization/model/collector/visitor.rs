@@ -170,9 +170,10 @@ impl Visitor for EventCollector {
             self.mark_native_field_write(&target);
         } else {
             let is_global = self.scopes.iter().all(|scope| !scope.contains_key(&target));
+            let defined_before = self.global_functions.contains_key(&target);
             self.assign(target.clone(), Binding::Unknown);
             if is_global {
-                self.record_global_function(target, function.body());
+                self.record_global_function(target, function.body(), defined_before);
             }
         }
     }

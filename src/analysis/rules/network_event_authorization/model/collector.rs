@@ -347,6 +347,7 @@ impl EventCollector {
             core_aliases: self.visible_core_aliases(),
             local_names: self.local_names(),
             path: self.path.clone(),
+            conditional: false,
         });
         // A field is either a function or a method; the other spelling is
         // gone once the field is written.
@@ -387,6 +388,7 @@ impl EventCollector {
             core_aliases: self.visible_core_aliases(),
             local_names: self.local_names(),
             path: self.path.clone(),
+            conditional: false,
         });
         self.global_functions
             .insert(own_export_key(&name), function);
@@ -401,18 +403,28 @@ impl EventCollector {
     }
 
     /// Records `function name(...) ... end` for a name with no visible local.
-    /// Only a declaration at file level, outside any branch, loop or
-    /// function, is sure to have run before an event arrives.
-    pub(super) fn record_global_function(&mut self, name: String, body: &FunctionBody) {
+    /// A declaration at file level, outside any branch, loop or function, is
+    /// sure to have run before an event arrives. One in a branch at file
+    /// level is kept as conditional when it is the name's only definition
+    /// so far: if the branch did not run, the name holds what it held
+    /// before, so a second definition makes it unknown.
+    pub(super) fn record_global_function(
+        &mut self,
+        name: String,
+        body: &FunctionBody,
+        defined_before: bool,
+    ) {
+        let in_branch = !self.branch_path.is_empty();
         let at_file_level = self.function_continues.is_empty()
-            && self.branch_path.is_empty()
-            && self.loop_depth == 0;
+            && self.loop_depth == 0
+            && !(in_branch && defined_before);
         let function = at_file_level.then(|| GlobalFunction {
             body: body.clone(),
             helpers: self.visible_functions(),
             core_aliases: self.visible_core_aliases(),
             local_names: self.local_names(),
             path: self.path.clone(),
+            conditional: in_branch,
         });
         self.global_functions.insert(name, function);
     }
