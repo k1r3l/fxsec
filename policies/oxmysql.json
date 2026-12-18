@@ -3,6 +3,15 @@
   "frameworks": [
     {
       "id": "oxmysql",
+      "sql_transactions": [
+        { "target": "MySQL.transaction", "arguments": { "queries": 1, "parameters": 2 } },
+        { "target": "MySQL.transaction.await", "arguments": { "queries": 1, "parameters": 2 } },
+        { "target": "MySQL.Async.transaction", "arguments": { "queries": 1, "parameters": 2 } },
+        { "target": "MySQL.Sync.transaction", "arguments": { "queries": 1, "parameters": 2 } },
+        { "target": "exports.oxmysql.transaction", "arguments": { "queries": 1, "parameters": 2 } },
+        { "target": "exports.oxmysql.transaction_async", "arguments": { "queries": 1, "parameters": 2 } },
+        { "target": "exports.oxmysql.transactionSync", "arguments": { "queries": 1, "parameters": 2 } }
+      ],
       "sql_queries": [
         { "target": "MySQL.query", "arguments": { "query": 1, "parameters": 2 } },
         { "target": "MySQL.query.await", "arguments": { "query": 1, "parameters": 2 } },

@@ -456,3 +456,25 @@ fn validates_clamp_contracts() {
         assert!(Policy::parse(invalid).is_err(), "{invalid}");
     }
 }
+
+#[test]
+fn validates_sql_transaction_contracts() {
+    let policy = Policy::parse(
+        r#"{"version":2,"frameworks":[{"id":"x","sql_transactions":[{"target":"Db.tx","arguments":{"queries":1,"parameters":2}}]}]}"#,
+    )
+    .unwrap();
+    let transaction = policy.sql_transaction("Db.tx").unwrap();
+    assert_eq!(
+        (
+            transaction.arguments.queries(),
+            transaction.arguments.parameters()
+        ),
+        (0, Some(1))
+    );
+    for invalid in [
+        r#"{"version":2,"frameworks":[{"id":"x","sql_transactions":[{"target":"Db.tx","arguments":{"queries":1,"parameters":1}}]}]}"#,
+        r#"{"version":2,"frameworks":[{"id":"x","sql_transactions":[{"target":"Db.tx","arguments":{}}]}]}"#,
+    ] {
+        assert!(Policy::parse(invalid).is_err(), "{invalid}");
+    }
+}

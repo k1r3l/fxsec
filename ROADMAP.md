@@ -6,7 +6,7 @@ This file tracks known gaps and planned work. FXSEC004 is a bounded analysis; th
 
 ### Framework coverage
 
-- **SQL transactions.** `MySQL.transaction` is not a SQL sink, because its argument mixes query text with parameter values. Modeling it requires reading the query fields of the transaction table separately.
+- **SQL transactions.** Statements of `MySQL.transaction` are read only from a table constructor in the call; a table of statements built elsewhere is reported only when the client supplies it.
 
 ### Analysis model
 

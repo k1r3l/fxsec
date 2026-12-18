@@ -21,7 +21,7 @@ pub use contracts::{
     CooldownSpec, CoreObjectSpec, CountArguments, CountSelector, InventoryCheckSpec,
     InventoryCountSpec, PermissionArguments, PermissionCheckSpec, PlayerMethodSpec,
     SensitiveColumnsSpec, ServerConfigSpec, SinkArguments, SinkKind, SinkSpec, SqlArguments,
-    SqlQuerySpec,
+    SqlQuerySpec, SqlTransactionArguments, SqlTransactionSpec,
 };
 use names::{valid_exclusion, valid_player_field, valid_resource, valid_target};
 
@@ -47,6 +47,7 @@ pub struct Policy {
     permission_checks: Vec<PermissionCheckSpec>,
     server_config: Vec<ServerConfigSpec>,
     sql_queries: Vec<SqlQuerySpec>,
+    sql_transactions: Vec<SqlTransactionSpec>,
     sensitive_columns: Vec<SensitiveColumnsSpec>,
     inventory_counts: Vec<InventoryCountSpec>,
     inventory_checks: Vec<InventoryCheckSpec>,
@@ -69,6 +70,7 @@ impl Default for Policy {
             permission_checks: Vec::new(),
             server_config: Vec::new(),
             sql_queries: Vec::new(),
+            sql_transactions: Vec::new(),
             sensitive_columns: Vec::new(),
             inventory_counts: Vec::new(),
             inventory_checks: Vec::new(),
@@ -144,6 +146,8 @@ struct FrameworkDocument {
     #[serde(default)]
     sql_queries: Vec<SqlQuerySpec>,
     #[serde(default)]
+    sql_transactions: Vec<SqlTransactionSpec>,
+    #[serde(default)]
     sensitive_columns: Vec<SensitiveColumnsSpec>,
     #[serde(default)]
     inventory_counts: Vec<InventoryCountSpec>,
@@ -164,6 +168,7 @@ impl FrameworkDocument {
             + self.player_group_fields.len()
             + self.permission_checks.len()
             + self.sql_queries.len()
+            + self.sql_transactions.len()
             + self.sensitive_columns.len()
             + self.inventory_counts.len()
             + self.inventory_checks.len()
@@ -287,6 +292,7 @@ impl Policy {
             + self.player_group_fields.len()
             + self.permission_checks.len()
             + self.sql_queries.len()
+            + self.sql_transactions.len()
             + self.sensitive_columns.len()
             + self.inventory_counts.len()
             + self.inventory_checks.len()
@@ -371,6 +377,9 @@ impl Policy {
         for query in framework.sql_queries {
             insert_contract(&mut self.sql_queries, query)?;
         }
+        for transaction in framework.sql_transactions {
+            insert_contract(&mut self.sql_transactions, transaction)?;
+        }
         for columns in framework.sensitive_columns {
             insert_contract(&mut self.sensitive_columns, columns)?;
         }
@@ -417,6 +426,11 @@ impl Policy {
                     .map(|spec| spec.target.as_str()),
             )
             .chain(self.sql_queries.iter().map(|spec| spec.target.as_str()))
+            .chain(
+                self.sql_transactions
+                    .iter()
+                    .map(|spec| spec.target.as_str()),
+            )
             .chain(
                 self.inventory_counts
                     .iter()
@@ -518,6 +532,11 @@ impl Policy {
                     .any(|known| known.eq_ignore_ascii_case(column))
         })
     }
+    pub fn sql_transaction(&self, target: &str) -> Option<&SqlTransactionSpec> {
+        self.sql_transactions
+            .iter()
+            .find(|known| known.target == target)
+    }
     pub fn sql_query(&self, target: &str) -> Option<&SqlQuerySpec> {
         self.sql_queries.iter().find(|known| known.target == target)
     }
@@ -567,6 +586,11 @@ impl Policy {
                     .map(|known| known.target.as_str()),
             )
             .chain(self.sql_queries.iter().map(|known| known.target.as_str()))
+            .chain(
+                self.sql_transactions
+                    .iter()
+                    .map(|known| known.target.as_str()),
+            )
             .chain(
                 self.inventory_counts
                     .iter()

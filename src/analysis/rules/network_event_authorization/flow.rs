@@ -1083,7 +1083,8 @@ impl<'a> FlowVisitor<'a> {
                             | "CreateThread"
                             | "Citizen.CreateThread"
                             | "PerformHttpRequest"
-                    ) || (self.policy.sql_query(target).is_some()
+                    ) || ((self.policy.sql_query(target).is_some()
+                        || self.policy.sql_transaction(target).is_some())
                         && !target.ends_with(".await")))
             });
         for (index, argument) in arguments.iter().enumerate() {

@@ -7,9 +7,9 @@
 use full_moon::ast::{Expression, Field, FunctionCall};
 
 use crate::analysis::{Severity, lua::constant_string};
-use crate::policy::SqlQuerySpec;
+use crate::policy::{SqlQuerySpec, SqlTransactionSpec};
 
-use super::FlowVisitor;
+use super::{FlowVisitor, syntax::without_parentheses};
 
 /// Where a column's value comes from in the bound parameters.
 #[derive(Debug, PartialEq)]
@@ -37,15 +37,111 @@ impl FlowVisitor<'_> {
         query: &SqlQuerySpec,
         arguments: &[&Expression],
     ) {
-        let (Some(text), Some(Expression::TableConstructor(parameters))) = (
-            arguments
-                .get(query.arguments.query())
-                .and_then(|text| constant_string(text)),
-            query
+        if let Some(text) = arguments.get(query.arguments.query()) {
+            let parameters = query
                 .arguments
                 .parameters()
-                .and_then(|index| arguments.get(index).copied()),
-        ) else {
+                .and_then(|index| arguments.get(index).copied());
+            self.inspect_sql_statement_write(call, text, parameters);
+        }
+    }
+
+    /// Checks each statement of a transaction: client data in its SQL text,
+    /// and client values it writes to sensitive columns.
+    pub(super) fn inspect_sql_transaction(
+        &mut self,
+        call: &FunctionCall,
+        transaction: &SqlTransactionSpec,
+        arguments: &[&Expression],
+    ) {
+        let Some(queries) = arguments.get(transaction.arguments.queries()).copied() else {
+            return;
+        };
+        let shared = transaction
+            .arguments
+            .parameters()
+            .and_then(|index| arguments.get(index).copied());
+        let Expression::TableConstructor(statements) = without_parentheses(queries) else {
+            // Statements built elsewhere: only a table the client supplies
+            // is known to be unsafe.
+            if self.fact(queries).is_client_influenced() {
+                self.report(
+                    call,
+                    Severity::Critical,
+                    "sqli",
+                    "Client-controlled statements run in an SQL transaction.",
+                );
+            }
+            return;
+        };
+        for field in statements.fields() {
+            let entry = match field {
+                Field::NoKey(value)
+                | Field::NameKey { value, .. }
+                | Field::ExpressionKey { value, .. } => value,
+                _ => continue,
+            };
+            let (text, parameters) = match without_parentheses(entry) {
+                // `{ query = sql, parameters = params }`, or `values`, or the
+                // pair `{ sql, params }`.
+                Expression::TableConstructor(statement) => {
+                    let mut keyed = std::collections::HashMap::new();
+                    let mut positional = Vec::new();
+                    for field in statement.fields() {
+                        match field {
+                            Field::NoKey(value) => positional.push(value),
+                            Field::NameKey { key, value, .. } => {
+                                keyed.insert(key.token().to_string(), value);
+                            }
+                            Field::ExpressionKey { key, value, .. } => {
+                                if let Some(key) = constant_string(key) {
+                                    keyed.insert(key, value);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    match keyed.get("query") {
+                        Some(text) => (
+                            Some(*text),
+                            keyed
+                                .get("parameters")
+                                .or_else(|| keyed.get("values"))
+                                .copied(),
+                        ),
+                        None => (positional.first().copied(), positional.get(1).copied()),
+                    }
+                }
+                // Plain SQL text uses the shared parameters.
+                text => (Some(text), shared),
+            };
+            let Some(text) = text else {
+                continue;
+            };
+            if self.fact(text).is_client_influenced() {
+                self.report(
+                    call,
+                    Severity::Critical,
+                    "sqli",
+                    "Client-controlled value is interpolated into an SQL query.",
+                );
+            }
+            self.inspect_sql_statement_write(call, text, parameters);
+        }
+    }
+
+    /// Reports client values that one parameterized statement, with static
+    /// SQL text `text` and the values `parameters`, writes to sensitive
+    /// columns.
+    fn inspect_sql_statement_write(
+        &mut self,
+        call: &FunctionCall,
+        text: &Expression,
+        parameters: Option<&Expression>,
+    ) {
+        let (Some(text), Some(Expression::TableConstructor(parameters))) =
+            (constant_string(text), parameters.map(without_parentheses))
+        else {
             return;
         };
         let Some(write) = parse_sql_write(&text) else {

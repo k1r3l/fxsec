@@ -522,6 +522,10 @@ impl FlowVisitor<'_> {
             self.inspect_sql_write(call, query, &arguments);
             return;
         }
+        if let Some(transaction) = self.policy.sql_transaction(&target) {
+            self.inspect_sql_transaction(call, transaction, &arguments);
+            return;
+        }
 
         if let Some(native) = NATIVE_SINKS
             .iter()

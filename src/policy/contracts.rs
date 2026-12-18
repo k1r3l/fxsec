@@ -247,6 +247,40 @@ impl SqlArguments {
     }
 }
 
+/// A database call that runs several statements in one transaction, as
+/// oxmysql's `MySQL.transaction(queries, parameters, cb)`. Each entry of
+/// the `queries` table is SQL text, which uses the shared `parameters`, a
+/// pair `{ sql, params }`, or a table `{ query = sql, parameters = params }`
+/// (or `values = params`).
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SqlTransactionSpec {
+    pub target: String,
+    pub arguments: SqlTransactionArguments,
+}
+
+/// One-based positions of a transaction's statements and, optionally, of
+/// the parameters they share.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct SqlTransactionArguments {
+    queries: ArgPosition,
+    #[serde(default)]
+    parameters: Option<ArgPosition>,
+}
+
+impl SqlTransactionArguments {
+    /// Zero-based index of the table of statements.
+    pub fn queries(&self) -> usize {
+        self.queries.index()
+    }
+
+    /// Zero-based index of the shared parameters, when declared.
+    pub fn parameters(&self) -> Option<usize> {
+        self.parameters.map(ArgPosition::index)
+    }
+}
+
 /// Columns of a database table that hold money, items, jobs, groups or
 /// similar player state, which a client must not choose directly.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -711,6 +745,24 @@ impl Contract for PermissionCheckSpec {
     fn validate(&self) -> Result<()> {
         if !valid_target(&self.target) || !self.arguments.is_valid() {
             bail!("invalid permission check contract `{}`", self.target);
+        }
+        Ok(())
+    }
+}
+
+impl Contract for SqlTransactionSpec {
+    const KIND: &'static str = "SQL transaction";
+    fn key(&self) -> &str {
+        &self.target
+    }
+    fn validate(&self) -> Result<()> {
+        if !valid_target(&self.target)
+            || !self.arguments.queries.is_supported()
+            || self.arguments.parameters.is_some_and(|parameters| {
+                !parameters.is_supported() || parameters == self.arguments.queries
+            })
+        {
+            bail!("invalid SQL transaction contract `{}`", self.target);
         }
         Ok(())
     }

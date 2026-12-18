@@ -71,6 +71,7 @@ MySQL = {
   query = sqlCall(),
   insert = sqlCall(),
   update = sqlCall(),
+  transaction = sqlCall(),
   Async = { execute = noop }
 }
 lib = {
@@ -857,6 +858,47 @@ do
   end
   RegisterNetEvent('sast:E1.70:conditionalHelper', function(amount)
     SastPayE170(source, amount)
+  end)
+end
+
+-- @case id=E1.71 class=1 expect=detect rule=client-value-to-sink severity=HIGH
+-- A transaction statement in the `{ query, parameters }` form writes the
+-- client's value to the money column.
+do
+  RegisterNetEvent('sast:E1.71:txObject', function(money)
+    MySQL.transaction({
+      { query = 'UPDATE players SET money = ? WHERE citizenid = ?', parameters = { money, 'abc' } }
+    })
+  end)
+end
+
+-- @case id=E1.72 class=1 expect=detect rule=client-value-to-sink severity=HIGH
+-- The pair form `{ sql, params }`.
+do
+  RegisterNetEvent('sast:E1.72:txPair', function(job)
+    MySQL.transaction({ { 'UPDATE users SET job = ? WHERE identifier = ?', { job, 'license:abc' } } })
+  end)
+end
+
+-- @case id=E1.73 class=1 expect=detect rule=client-value-to-sink severity=HIGH
+-- Plain statements share the parameters of the second argument.
+do
+  RegisterNetEvent('sast:E1.73:txShared', function(money)
+    MySQL.transaction({ 'UPDATE players SET money = @money WHERE citizenid = @id' }, {
+      ['@money'] = money,
+      ['@id'] = 'abc'
+    })
+  end)
+end
+
+-- @case id=E1.74 class=1 expect=clean rule=client-value-to-sink
+-- A transaction that writes the client's value only to columns no policy
+-- declares sensitive.
+do
+  RegisterNetEvent('sast:E1.74:txSkin', function(skin)
+    MySQL.transaction({
+      { query = 'UPDATE playerskins SET skin = ? WHERE citizenid = ?', values = { skin, 'abc' } }
+    })
   end)
 end
 
@@ -2396,6 +2438,26 @@ end
 do
   RegisterNetEvent('sast:E5.10:announce', function()
     TriggerClientEvent('chat:addMessage', -1, { args = { 'Server', Config.motd } })
+  end)
+end
+
+-- @case id=E5.11 class=5 expect=detect rule=sqli severity=CRITICAL
+-- Client text concatenated into a statement of a transaction.
+do
+  RegisterNetEvent('sast:E5.11:txInjection', function(note)
+    MySQL.transaction({
+      "UPDATE players SET metadata = '" .. note .. "' WHERE citizenid = 'abc'"
+    })
+  end)
+end
+
+-- @case id=E5.12 class=5 expect=clean rule=sqli
+-- A transaction whose statements bind the client value as a parameter.
+do
+  RegisterNetEvent('sast:E5.12:txParameters', function(note)
+    MySQL.transaction({
+      { query = 'UPDATE players SET charinfo = ? WHERE citizenid = ?', values = { note, 'abc' } }
+    })
   end)
 end
 

@@ -48,6 +48,7 @@ Each entry has an `id` and can contain these types of contracts:
 - `player_group_fields`
 - `permission_checks`
 - `sql_queries`
+- `sql_transactions`
 - `sensitive_columns`
 - `inventory_counts`
 - `inventory_checks`
@@ -287,7 +288,27 @@ The bundled profiles declare `exports['qb-inventory']:HasItem`, QBCore `QBCore.F
 
 Targets are matched exactly; there is no prefix matching. Export calls with a static bracket key, such as `exports['oxmysql']:query(...)`, match the dotted target `exports.oxmysql.query`.
 
-The bundled `oxmysql` profile covers the `MySQL` library (`query`, `single`, `scalar`, `update`, `insert`, `prepare`, and `rawExecute`, plain and `.await`), the mysql-async compatible `MySQL.Async.*` and `MySQL.Sync.*` functions (`fetchAll`, `fetchScalar`, `fetchSingle`, `execute`, `insert`, `prepare`), and the `exports.oxmysql` exports with their `_async` variants. Transactions are not modeled, because their single argument mixes query text with parameter values.
+The bundled `oxmysql` profile covers the `MySQL` library (`query`, `single`, `scalar`, `update`, `insert`, `prepare`, and `rawExecute`, plain and `.await`), the mysql-async compatible `MySQL.Async.*` and `MySQL.Sync.*` functions (`fetchAll`, `fetchScalar`, `fetchSingle`, `execute`, `insert`, `prepare`), and the `exports.oxmysql` exports with their `_async` variants. The profile also declares the transaction functions; see below.
+
+### SQL Transactions
+
+`sql_transactions` declares database calls that run several statements at once, such as oxmysql's `MySQL.transaction(queries, parameters, cb)`. `queries` is the position of the table of statements and `parameters`, optional, the position of the parameters they share. Each statement may be SQL text, which uses the shared parameters, a pair `{ sql, params }`, or a table `{ query = sql, parameters = params }`, where `values` may replace `parameters`. FXSEC reports `sqli` for client data in the text of a statement, or for a table of statements the client supplies, and checks each parameterized statement for client values written to [sensitive columns](#sensitive-columns). Statements in a table built elsewhere are not read.
+
+```json
+{
+    "version": 2,
+    "frameworks": [
+        {
+            "id": "my_database",
+            "sql_transactions": [
+                { "target": "Db.transaction", "arguments": { "queries": 1, "parameters": 2 } }
+            ]
+        }
+    ]
+}
+```
+
+The bundled `oxmysql` profile declares `MySQL.transaction` and `MySQL.transaction.await`, the compatible `MySQL.Async.transaction` and `MySQL.Sync.transaction`, and the exports `exports.oxmysql.transaction`, `transaction_async` and `transactionSync`, as oxmysql's source defines them.
 
 ### Sensitive Columns
 
