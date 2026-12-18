@@ -2375,6 +2375,30 @@ do
   end)
 end
 
+-- @case id=E5.08 class=5 expect=detect rule=client-broadcast severity=INFO
+-- A client message relayed to every player.
+do
+  RegisterNetEvent('sast:E5.08:shout', function(message)
+    TriggerClientEvent('chat:addMessage', -1, { args = { GetPlayerName(source), message } })
+  end)
+end
+
+-- @case id=E5.09 class=5 expect=clean rule=client-broadcast
+-- Client data sent back to the player who sent it.
+do
+  RegisterNetEvent('sast:E5.09:echo', function(message)
+    TriggerClientEvent('chat:addMessage', source, { args = { message } })
+  end)
+end
+
+-- @case id=E5.10 class=5 expect=clean rule=client-broadcast
+-- A server message to every player.
+do
+  RegisterNetEvent('sast:E5.10:announce', function()
+    TriggerClientEvent('chat:addMessage', -1, { args = { 'Server', Config.motd } })
+  end)
+end
+
 -- Class 6: callbacks
 
 -- @case id=E6.01 class=6 expect=detect rule=client-value-to-sink severity=CRITICAL

@@ -464,6 +464,32 @@ impl FlowVisitor<'_> {
             return;
         }
 
+        // `-1` sends a client event to every player. Client data relayed
+        // that way reaches every client that renders it, as a chat line or
+        // in NUI, so it is noted for review.
+        let payload_start = match target.as_str() {
+            "TriggerClientEvent" => Some(2),
+            "TriggerLatentClientEvent" => Some(3),
+            _ => None,
+        };
+        if let Some(payload_start) = payload_start
+            && arguments
+                .get(1)
+                .and_then(|recipient| static_number(recipient))
+                == Some(-1.0)
+            && arguments
+                .iter()
+                .skip(payload_start)
+                .any(|argument| self.fact(argument).is_client_influenced())
+        {
+            self.report(
+                call,
+                Severity::Info,
+                "client-broadcast",
+                "Client data is sent to every player. Check that receiving clients escape it before they display it, as in chat or NUI, and that the event cannot be used to spam.",
+            );
+        }
+
         if let Some((resource, export)) = target
             .strip_prefix("exports.")
             .and_then(|rest| rest.split_once('.'))
