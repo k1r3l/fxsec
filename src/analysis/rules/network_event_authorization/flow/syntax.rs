@@ -315,3 +315,33 @@ pub(super) fn block_contains_return(block: &Block) -> bool {
     block.visit(&mut finder);
     finder.found
 }
+
+/// Whether `block`, or any function it defines, assigns to `name` or
+/// declares a local of that name.
+pub(super) fn block_binds_name(block: &Block, name: &str) -> bool {
+    use full_moon::visitors::{Visit, Visitor};
+
+    struct BindingFinder<'a> {
+        name: &'a str,
+        found: bool,
+    }
+
+    impl Visitor for BindingFinder<'_> {
+        fn visit_assignment(&mut self, assignment: &full_moon::ast::Assignment) {
+            self.found |= assignment.variables().iter().any(|variable| {
+                matches!(variable, Var::Name(token) if token.token().to_string() == self.name)
+            });
+        }
+
+        fn visit_local_assignment(&mut self, assignment: &full_moon::ast::LocalAssignment) {
+            self.found |= assignment
+                .names()
+                .iter()
+                .any(|token| token.token().to_string() == self.name);
+        }
+    }
+
+    let mut finder = BindingFinder { name, found: false };
+    block.visit(&mut finder);
+    finder.found
+}

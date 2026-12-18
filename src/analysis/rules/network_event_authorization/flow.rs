@@ -1363,7 +1363,13 @@ impl<'a> FlowVisitor<'a> {
         if !child.terminated && !block_contains_return(helper.block()) {
             self.guards.state_token = child.guards.state_token;
             self.guards.state_consumed = child.guards.state_consumed;
-            self.guards.state_awaiting = child.guards.state_awaiting;
+            self.guards.state_awaiting = child.guards.state_awaiting.clone();
+            let proved = [
+                child.guards.authorization,
+                child.guards.ace_privilege,
+                child.guards.distance,
+            ];
+            self.adopt_helper_validation(helper, &child.facts, proved, call);
         }
         self.active_helpers.remove(&target);
     }

@@ -792,6 +792,60 @@ do
   end)
 end
 
+-- @case id=E1.67 class=1 expect=ambiguous rule=client-value-to-sink max=MEDIUM
+-- A helper that raises an error unless the amount is in range validates
+-- the caller's amount.
+do
+  local cooldowns = {}
+  local function validateAmount(value)
+    if type(value) ~= 'number' or value < 1 or value > 100 then
+      error('invalid amount')
+    end
+  end
+  RegisterNetEvent('sast:E1.67:pay', function(amount)
+    local src = source
+    validateAmount(amount)
+    if (cooldowns[src] or 0) > GetGameTimer() then return end
+    cooldowns[src] = GetGameTimer() + 10000
+    exports.qbx_core:AddMoney(src, 'cash', amount, 'pay')
+  end)
+end
+
+-- @case id=E1.68 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- The helper clamps its own copy, which leaves the caller's amount as the
+-- client sent it.
+do
+  local cooldowns = {}
+  local function validateAmount(value)
+    value = math.max(1, math.min(value, 100))
+  end
+  RegisterNetEvent('sast:E1.68:pay', function(amount)
+    local src = source
+    validateAmount(amount)
+    if (cooldowns[src] or 0) > GetGameTimer() then return end
+    cooldowns[src] = GetGameTimer() + 10000
+    exports.qbx_core:AddMoney(src, 'cash', amount, 'pay')
+  end)
+end
+
+-- @case id=E1.69 class=1 expect=detect rule=client-value-to-sink severity=CRITICAL
+-- The helper returns early on valid input and only logs invalid input, so
+-- the caller continues either way.
+do
+  local cooldowns = {}
+  local function validateAmount(value)
+    if type(value) == 'number' and value >= 1 and value <= 100 then return end
+    print('invalid amount')
+  end
+  RegisterNetEvent('sast:E1.69:pay', function(amount)
+    local src = source
+    validateAmount(amount)
+    if (cooldowns[src] or 0) > GetGameTimer() then return end
+    cooldowns[src] = GetGameTimer() + 10000
+    exports.qbx_core:AddMoney(src, 'cash', amount, 'pay')
+  end)
+end
+
 -- Class 2: client-controlled identity
 
 -- @case id=E2.01 class=2 expect=detect rule=client-identity severity=HIGH
@@ -2182,6 +2236,19 @@ do
     Wait(1000)
     if not ActiveJobs[src] then return end
     ActiveJobs[src] = nil
+  end)
+end
+
+-- @case id=E4.57 class=4 expect=clean rule=unguarded-reward
+-- A helper that raises an error unless the player holds an ACE protects
+-- what follows its call.
+do
+  local function ensureAllowed(src)
+    if not IsPlayerAceAllowed(src, 'fxsec.bonus') then error('not allowed') end
+  end
+  RegisterNetEvent('sast:E4.57:adminBonus', function()
+    ensureAllowed(source)
+    exports.qbx_core:AddMoney(source, 'cash', 500)
   end)
 end
 

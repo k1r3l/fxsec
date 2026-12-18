@@ -5,13 +5,13 @@
 
 use std::cell::RefCell;
 
-use full_moon::ast::{BinOp, Block, Expression, FunctionCall, Stmt, Var};
+use full_moon::ast::{BinOp, Block, Expression, FunctionBody, FunctionCall, Parameter, Stmt, Var};
 
 use super::{
     FlowVisitor, ValueFact,
     syntax::{
-        block_returns, call_or_method_arguments, call_or_method_target, condition_proves,
-        static_number, static_truth, without_parentheses,
+        block_binds_name, block_returns, call_or_method_arguments, call_or_method_target,
+        condition_proves, static_number, static_truth, without_parentheses,
     },
 };
 
@@ -59,6 +59,44 @@ impl FlowVisitor<'_> {
             }
             _ => {}
         }
+    }
+
+    /// Adopts what a helper with no `return` proved about the arguments
+    /// it was called with, as `validateAmount(amount)` raising an error
+    /// unless the amount is in range: its end is its only normal exit, so
+    /// the caller continues only where the helper's checks held. A
+    /// parameter the helper assigns or redeclares proves nothing about the
+    /// caller's value.
+    pub(super) fn adopt_helper_validation(
+        &mut self,
+        helper: &FunctionBody,
+        child_facts: &std::collections::HashMap<String, ValueFact>,
+        [authorization, ace_privilege, distance]: [bool; 3],
+        call: &FunctionCall,
+    ) {
+        for (parameter, argument) in helper
+            .parameters()
+            .iter()
+            .zip(call_or_method_arguments(call))
+        {
+            let (Parameter::Name(parameter), Expression::Var(Var::Name(argument))) =
+                (parameter, without_parentheses(argument))
+            else {
+                continue;
+            };
+            let (parameter, argument) =
+                (parameter.token().to_string(), argument.token().to_string());
+            if self.facts.get(&argument) == Some(&ValueFact::ClientControlled)
+                && child_facts.get(&parameter) == Some(&ValueFact::Bounded)
+                && !block_binds_name(helper.block(), &parameter)
+            {
+                // A narrowing, not an assignment: the value is the same.
+                self.facts.insert(argument, ValueFact::Bounded);
+            }
+        }
+        self.guards.authorization |= authorization;
+        self.guards.ace_privilege |= ace_privilege;
+        self.guards.distance |= distance;
     }
 
     /// Whether every path through `block` leaves the handler: it ends in
